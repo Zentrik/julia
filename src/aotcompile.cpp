@@ -1101,6 +1101,27 @@ static void reportWriterError(const ErrorInfoBase &E)
     jl_safe_printf("ERROR: failed to emit output file %s\n", err.c_str());
 }
 
+static bool uses_half_types(const Module &M)
+{
+    auto is_half = [](Type *T) {
+        T = T->getScalarType();
+        return T->isHalfTy() || T->isBFloatTy();
+    };
+    for (const Function &F : M) {
+        for (const BasicBlock &BB : F) {
+            for (const Instruction &I : BB) {
+                if (is_half(I.getType()))
+                    return true;
+                for (const Value *Op : I.operands()) {
+                    if (is_half(Op->getType()))
+                        return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 static void injectCRTAlias(Module &M, StringRef name, StringRef alias, FunctionType *FT)
 {
     // Leave an existing `name` alone: it was referenced on purpose, and creating
@@ -1738,16 +1759,8 @@ static AOTOutputs add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimer
             optimizer.run(M);
         }
         assert(!verifyLLVMIR(M));
-        bool inject_aliases = false;
-        for (auto &F : M.functions()) {
-            if (!F.isDeclaration() && F.getName() != "_DllMainCRTStartup") {
-                inject_aliases = true;
-                break;
-            }
-        }
-        // no need to inject aliases if we have no functions
-
-        if (inject_aliases) {
+        // only half and bfloat code calls these, and image units are many and small
+        if (uses_half_types(M)) {
             // We would like to emit an alias or an weakref alias to redirect these symbols
             // but LLVM doesn't let us emit a GlobalAlias to a declaration...
             // So for now we inject a definition of these functions that calls our runtime
@@ -1784,8 +1797,11 @@ static AOTOutputs add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimer
                     FunctionType::get(Type::getBFloatTy(M.getContext()), { Type::getFloatTy(M.getContext()) }, false));
             injectCRTAlias(M, "__truncdfbf2", "julia__truncdfbf2",
                     FunctionType::get(Type::getBFloatTy(M.getContext()), { Type::getDoubleTy(M.getContext()) }, false));
+        }
 
 #ifdef _OS_WINDOWS_
+        // no need for these if we have no functions
+        if (any_of(M.functions(), [](Function &F) { return !F.isDeclaration() && F.getName() != "_DllMainCRTStartup"; })) {
             // `llvm.fma` lowers to a libcall to fma/fmaf without hardware FMA, and the
             // mingw copies the linker would otherwise find are not correctly rounded.
             // Bind those libcalls to the local definitions, which forward to
@@ -1796,8 +1812,8 @@ static AOTOutputs add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimer
                     FunctionType::get(DoubleTy, {DoubleTy, DoubleTy, DoubleTy}, false));
             injectCRTAlias(M, "fmaf", "julia_fmaf",
                     FunctionType::get(FloatTy, {FloatTy, FloatTy, FloatTy}, false));
-#endif // _OS_WINDOWS_
         }
+#endif // _OS_WINDOWS_
         timers.optimize.stopTimer();
     }
 
