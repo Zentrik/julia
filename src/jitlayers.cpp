@@ -1776,6 +1776,14 @@ namespace {
             std::vector<uint8_t> Buf;
             bool ok = TPDE->compile_to_elf(M, Buf);
             jl_atomic_fetch_add_relaxed(ok ? &tpde_compiled : &tpde_rejected, 1);
+            // `JULIA_TPDE_DUMP_REJECTED=<dir>` keeps each module that TPDE rejects, to find out why.
+            static const char *rejdir = getenv("JULIA_TPDE_DUMP_REJECTED");
+            if (!ok && rejdir) {
+                std::error_code EC;
+                raw_fd_ostream OS((Twine(rejdir) + "/" + Twine((unsigned)uv_os_getpid()) + "-" + Twine(id) + ".bc").str(), EC);
+                if (!EC)
+                    WriteBitcodeToFile(M, OS);
+            }
             if (log)
                 jl_safe_printf("tpde: %s #%zu %s\n", ok ? "compiled" : "rejected", id, M.getModuleIdentifier().c_str());
             if (ok)
@@ -3055,6 +3063,12 @@ void JuliaOJIT::printTimers()
         jl_safe_printf("tpde: %zu modules compiled, %zu rejected\n",
                        (size_t)jl_atomic_load_relaxed(&tpde_compiled),
                        (size_t)jl_atomic_load_relaxed(&tpde_rejected));
+    if (const char *rejdir = getenv("JULIA_TPDE_DUMP_REJECTED")) {
+        std::error_code EC;
+        raw_fd_ostream OS((Twine(rejdir) + "/" + Twine((unsigned)uv_os_getpid()) + ".count").str(), EC);
+        if (!EC)
+            OS << jl_atomic_load_relaxed(&tpde_compiled) << " " << jl_atomic_load_relaxed(&tpde_rejected) << "\n";
+    }
 #endif
     for (auto &printer : PrintLLVMTimers) {
         printer();
