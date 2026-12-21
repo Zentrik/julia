@@ -1772,6 +1772,16 @@ namespace {
                 if (!TPDE)
                     return false;
             }
+            // TPDE reuses a value's stack slot once its liveness says the value is dead, and
+            // that liveness does not see the edge from a `longjmp` back to its `setjmp`: a
+            // value that a `catch` block reads can be overwritten inside the `try` block.
+            // LLVM compiles code with exception handlers until TPDE handles `returns_twice`.
+            for (auto &F : M) {
+                if (F.callsFunctionThatReturnsTwice()) {
+                    jl_atomic_fetch_add_relaxed(&tpde_rejected, 1);
+                    return false;
+                }
+            }
             static const char *dumpdir = getenv("JULIA_TPDE_DUMP");
             static int log = tpde_env_int("JULIA_TPDE_LOG", 0);
             size_t id = jl_atomic_load_relaxed(&tpde_compiled) + jl_atomic_load_relaxed(&tpde_rejected);
