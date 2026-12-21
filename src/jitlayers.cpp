@@ -56,6 +56,9 @@
 using namespace llvm;
 
 #include "jitlayers.h"
+#ifdef JL_USE_TPDE
+#include <tpde-llvm/LLVMCompiler.hpp>
+#endif
 #include "julia_assert.h"
 #include "processor.h"
 #include "julia-task-dispatcher.h"
@@ -718,6 +721,48 @@ static void selectOptLevel(Module &M) JL_NOTSAFEPOINT {
     M.addModuleFlag(Module::Warning, "julia.optlevel", opt_level);
 }
 
+#ifdef JL_USE_TPDE
+static int tpde_env_int(const char *name, int dflt) JL_NOTSAFEPOINT
+{
+    const char *s = getenv(name);
+    return s && *s ? atoi(s) : dflt;
+}
+
+int jl_tpde_mode(void) JL_NOTSAFEPOINT
+{
+    static int mode = []() JL_NOTSAFEPOINT {
+        const char *s = getenv("JULIA_TPDE");
+        if (!s || !*s || !strcmp(s, "0"))
+            return 0;
+        return !strcmp(s, "all") ? 2 : 1;
+    }();
+    return mode;
+}
+
+static _Atomic(size_t) tpde_selected{0};
+static _Atomic(size_t) tpde_compiled{0};
+static _Atomic(size_t) tpde_rejected{0};
+
+// Marks the modules that TPDE compiles, which also makes the back-end part of the object
+// cache's key. `JULIA_TPDE_LIMIT=N` stops after the first N modules, to bisect a miscompile.
+static void selectBackend(Module &M) JL_NOTSAFEPOINT
+{
+    int mode = jl_tpde_mode();
+    if (mode == 0)
+        return;
+    if (mode == 1) {
+        auto *optlevel = mdconst::extract_or_null<ConstantInt>(M.getModuleFlag("julia.optlevel"));
+        if (!optlevel || optlevel->getZExtValue() > 1)
+            return;
+    }
+    static int limit = tpde_env_int("JULIA_TPDE_LIMIT", -1);
+    size_t n = jl_atomic_fetch_add_relaxed(&tpde_selected, 1);
+    if (limit >= 0 && n >= (size_t)limit)
+        return;
+    M.addModuleFlag(Module::Warning, "julia.tpde", 1);
+}
+#endif
+
 static bool isJITLinkEHFrameSection(StringRef Name) JL_NOTSAFEPOINT
 {
     // Runtime EH-frame registration is owned by the EH-frame registration
@@ -1135,6 +1180,9 @@ public:
             // Embeds the optlevel, CPU, and features into the module, so they form part of
             // the cache key.
             selectOptLevel(*Out.module);
+#ifdef JL_USE_TPDE
+            selectBackend(*Out.module);
+#endif
             Out.module->addModuleFlag(Module::Warning, "julia.cpu",
                                       MDString::get(*Out.ctx, JIT.getTargetCPU()));
             Out.module->addModuleFlag(Module::Warning, "julia.cpu.features",
@@ -1272,6 +1320,9 @@ static Function *emitDeferredStub(jl_codegen_output_t &out, Function *F, jl_code
                                                      : deferred_stub_asm_aarch64;
     else if (TT.getArch() == Triple::x86_64)
         Code = deferred_stub_asm_x86_64;
+    // TPDE does not compile inline assembly: give it the stub written in IR.
+    if (jl_tpde_mode() != 0)
+        Code = nullptr;
     if (Code) {
         Stub->addFnAttr(Attribute::Naked);
         Stub->addFnAttr(Attribute::NoInline);
@@ -1555,6 +1606,9 @@ namespace {
             auto TM = cantFail(JTMB.createTargetMachine());
             fixupTM(*TM);
             auto options = OptimizationOptions::defaults();
+            // The inline thread-pointer read is inline assembly, which TPDE does not compile.
+            if (jl_tpde_mode() != 0)
+                options.tls_getters = true;
             auto NPM = std::make_unique<NewPM>(std::move(TM), O, options);
             // TODO this needs to be locked, as different resource pools may add to the printer vector at the same time
             {
@@ -1706,6 +1760,37 @@ namespace {
         SmallVector<char, 0> ObjBuffer;
         std::unique_ptr<raw_svector_ostream> ObjStream;
 
+#ifdef JL_USE_TPDE
+        // Not thread-safe, like the pass manager: one per emitter.
+        std::unique_ptr<tpde_llvm::LLVMCompiler> TPDE;
+
+        // Returns false if TPDE does not support something in the module. It may have
+        // rewritten constant expressions into instructions by then, which LLVM compiles alike.
+        bool emitTPDE(Module &M, SmallVector<char, 0> &Out) JL_NOTSAFEPOINT {
+            if (!TPDE) {
+                TPDE = tpde_llvm::LLVMCompiler::create(TM->getTargetTriple());
+                if (!TPDE)
+                    return false;
+            }
+            static const char *dumpdir = getenv("JULIA_TPDE_DUMP");
+            static int log = tpde_env_int("JULIA_TPDE_LOG", 0);
+            size_t id = jl_atomic_load_relaxed(&tpde_compiled) + jl_atomic_load_relaxed(&tpde_rejected);
+            if (dumpdir) {
+                std::error_code EC;
+                raw_fd_ostream OS((Twine(dumpdir) + "/" + Twine(id) + ".bc").str(), EC);
+                if (!EC)
+                    WriteBitcodeToFile(M, OS);
+            }
+            std::vector<uint8_t> Buf;
+            bool ok = TPDE->compile_to_elf(M, Buf);
+            jl_atomic_fetch_add_relaxed(ok ? &tpde_compiled : &tpde_rejected, 1);
+            if (log)
+                jl_safe_printf("tpde: %s #%zu %s\n", ok ? "compiled" : "rejected", id, M.getModuleIdentifier().c_str());
+            if (ok)
+                Out.assign(Buf.begin(), Buf.end());
+            return ok;
+        }
+#endif
         EmitterT(std::unique_ptr<TargetMachine> TM) JL_NOTSAFEPOINT : TM(std::move(TM)) {}
         ~EmitterT() JL_NOTSAFEPOINT = default;
 
@@ -1761,6 +1846,9 @@ namespace {
                 M.setDataLayout((*Emitter)->TM->createDataLayout());
 
             SmallVector<char, 0> ObjBufferSV;
+#ifdef JL_USE_TPDE
+            if (!M.getModuleFlag("julia.tpde") || !(*Emitter)->emitTPDE(M, ObjBufferSV))
+#endif
             if (Error Err = (*Emitter)->emit(M, ObjBufferSV))
                 return std::move(Err);
 
@@ -2970,6 +3058,12 @@ void JuliaOJIT::addBytes(size_t bytes)
 
 void JuliaOJIT::printTimers()
 {
+#ifdef JL_USE_TPDE
+    if (tpde_env_int("JULIA_TPDE_LOG", 0))
+        jl_safe_printf("tpde: %zu modules compiled, %zu rejected\n",
+                       (size_t)jl_atomic_load_relaxed(&tpde_compiled),
+                       (size_t)jl_atomic_load_relaxed(&tpde_rejected));
+#endif
     for (auto &printer : PrintLLVMTimers) {
         printer();
     }
