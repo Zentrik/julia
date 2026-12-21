@@ -1,0 +1,28 @@
+TPDE: Accept zeroext/signext on i128 call arguments
+
+TPDE gives up on a call that passes a two-word integer with zeroext or signext.
+The check dates from the change that made every integer of 65 to 128 bits a
+two-word value: for i65 to i127 the attribute asks for the unused high bits to
+be filled, which TPDE does not do. An i128 has no unused bits, so there the
+attribute asks for nothing, and before that change TPDE passed such arguments
+through. Julia puts one of the two attributes on every integer argument.
+
+The check stays for the narrower types.
+
+diff --git a/tpde-llvm/src/LLVMCompilerBase.hpp b/tpde-llvm/src/LLVMCompilerBase.hpp
+index 93c0f2c..200bb87 100644
+--- a/tpde-llvm/src/LLVMCompilerBase.hpp
++++ b/tpde-llvm/src/LLVMCompilerBase.hpp
+@@ -4070,8 +4070,10 @@ bool LLVMCompilerBase<Adaptor, Derived, Config>::handle_call(
+       break;
+     case LLVMBasicValType::i128:
+       arg.byval_align = 16;
+-      if (call->paramHasAttr(i, llvm::Attribute::AttrKind::ZExt) ||
+-          call->paramHasAttr(i, llvm::Attribute::AttrKind::SExt)) {
++      // Extension is a no-op for i128, which has no unused bits.
++      if (op->getType()->getIntegerBitWidth() != 128 &&
++          (call->paramHasAttr(i, llvm::Attribute::AttrKind::ZExt) ||
++           call->paramHasAttr(i, llvm::Attribute::AttrKind::SExt))) {
+         return false;
+       }
+       break;
