@@ -747,6 +747,9 @@ static void selectBackend(Module &M) JL_NOTSAFEPOINT
 {
     if (!jl_tpde_enabled())
         return;
+    // TPDE emits unwind info but no debug info, so `-g2` keeps LLVM's back-end.
+    if (jl_options.debug_level > 1)
+        return;
     static int limit = tpde_env_int("JULIA_TPDE_LIMIT", -1);
     size_t n = jl_atomic_fetch_add_relaxed(&tpde_selected, 1);
     if (limit >= 0 && n >= (size_t)limit)
