@@ -1760,7 +1760,9 @@ namespace {
         // rewritten constant expressions into instructions by then, which LLVM compiles alike.
         bool emitTPDE(Module &M, SmallVector<char, 0> &Out) JL_NOTSAFEPOINT {
             if (!TPDE) {
+#ifndef __clang_gcanalyzer__ // TPDE never calls into the runtime, which the analyzer cannot see
                 TPDE = tpde_llvm::LLVMCompiler::create(TM->getTargetTriple());
+#endif
                 if (!TPDE)
                     return false;
             }
@@ -1774,7 +1776,10 @@ namespace {
                     WriteBitcodeToFile(M, OS);
             }
             std::vector<uint8_t> Buf;
-            bool ok = TPDE->compile_to_elf(M, Buf);
+            bool ok = false;
+#ifndef __clang_gcanalyzer__ // as above
+            ok = TPDE->compile_to_elf(M, Buf);
+#endif
             jl_atomic_fetch_add_relaxed(ok ? &tpde_compiled : &tpde_rejected, 1);
             // `JULIA_TPDE_DUMP_REJECTED=<dir>` keeps each module that TPDE rejects, to find out why.
             static const char *rejdir = getenv("JULIA_TPDE_DUMP_REJECTED");
