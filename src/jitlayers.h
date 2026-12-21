@@ -472,11 +472,6 @@ public:
     {
         if (TargetTriple.isRISCV())
             use_swiftcc = false;
-#ifdef JL_USE_TPDE
-        // TPDE only implements the C calling convention, and the JIT's code has to agree
-        // with the images' about how `pgcstack` is passed.
-        use_swiftcc = false;
-#endif
     }
 
     jl_codegen_output_t(jl_codegen_output_t &&) JL_NOTSAFEPOINT = default;

@@ -41,7 +41,11 @@ $(TPDE_SRCDIR)/tpde-returns-twice.patch-applied: $(TPDE_SRCDIR)/source-extracted
 	cd $(dir $@) && patch -p1 -f < $(SRCDIR)/patches/tpde-returns-twice.patch
 	echo 1 > $@
 
-$(TPDE_BUILDDIR)/build-configured: $(TPDE_SRCDIR)/tpde-returns-twice.patch-applied | $(build_prefix)/manifest/llvm $(build_prefix)/manifest/llvm-tools $(build_prefix)/manifest/clang
+$(TPDE_SRCDIR)/tpde-swiftcc.patch-applied: $(TPDE_SRCDIR)/tpde-returns-twice.patch-applied
+	cd $(dir $@) && patch -p1 -f < $(SRCDIR)/patches/tpde-swiftcc.patch
+	echo 1 > $@
+
+$(TPDE_BUILDDIR)/build-configured: $(TPDE_SRCDIR)/tpde-swiftcc.patch-applied | $(build_prefix)/manifest/llvm $(build_prefix)/manifest/llvm-tools $(build_prefix)/manifest/clang
 	mkdir -p $(dir $@)
 	cd $(dir $@) && $(CMAKE) $(TPDE_SRCDIR) $(TPDE_CMAKE_OPTS)
 	echo 1 > $@
