@@ -125,6 +125,10 @@ WITH_NVTX := 0
 
 # Enable Tracy support
 WITH_TRACY := 0
+
+# Use the TPDE baseline back-end for JIT code compiled at -O0/-O1 (experimental; x86_64 and
+# aarch64 Linux only). See deps/tpde.mk for the build requirements.
+USE_TPDE ?= 0
 WITH_TRACY_CALLSTACKS := 0
 
 # Enable Apple Instruments support
@@ -1836,6 +1840,10 @@ JCPPFLAGS_COMMON += -DJULIA_NUM_THREADS=$(JULIA_THREADS)
 endif
 
 # Intel VTune Amplifier
+ifeq ($(USE_TPDE), 1)
+JCPPFLAGS_COMMON += -DJL_USE_TPDE
+endif
+
 ifeq ($(USE_INTEL_JITEVENTS), 1)
 JCPPFLAGS_COMMON += -DJL_USE_INTEL_JITEVENTS
 endif

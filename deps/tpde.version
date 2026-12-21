@@ -1,0 +1,4 @@
+# -*- makefile -*-
+## source build only (USE_TPDE=1); must be built against the same LLVM as libjulia-codegen
+TPDE_GIT_URL := https://github.com/tpde2/tpde.git
+TPDE_SHA1 := f0af16b920c301219422b36b6eadb9a479daef47
