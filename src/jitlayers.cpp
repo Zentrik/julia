@@ -728,15 +728,13 @@ static int tpde_env_int(const char *name, int dflt) JL_NOTSAFEPOINT
     return s && *s ? atoi(s) : dflt;
 }
 
-int jl_tpde_mode(void) JL_NOTSAFEPOINT
+int jl_tpde_enabled(void) JL_NOTSAFEPOINT
 {
-    static int mode = []() JL_NOTSAFEPOINT {
+    static int enabled = []() JL_NOTSAFEPOINT {
         const char *s = getenv("JULIA_TPDE");
-        if (!s || !*s || !strcmp(s, "0"))
-            return 0;
-        return !strcmp(s, "all") ? 2 : 1;
+        return s && *s && strcmp(s, "0") != 0;
     }();
-    return mode;
+    return enabled;
 }
 
 static _Atomic(size_t) tpde_selected{0};
@@ -747,14 +745,8 @@ static _Atomic(size_t) tpde_rejected{0};
 // cache's key. `JULIA_TPDE_LIMIT=N` stops after the first N modules, to bisect a miscompile.
 static void selectBackend(Module &M) JL_NOTSAFEPOINT
 {
-    int mode = jl_tpde_mode();
-    if (mode == 0)
+    if (!jl_tpde_enabled())
         return;
-    if (mode == 1) {
-        auto *optlevel = mdconst::extract_or_null<ConstantInt>(M.getModuleFlag("julia.optlevel"));
-        if (!optlevel || optlevel->getZExtValue() > 1)
-            return;
-    }
     static int limit = tpde_env_int("JULIA_TPDE_LIMIT", -1);
     size_t n = jl_atomic_fetch_add_relaxed(&tpde_selected, 1);
     if (limit >= 0 && n >= (size_t)limit)
@@ -1321,7 +1313,7 @@ static Function *emitDeferredStub(jl_codegen_output_t &out, Function *F, jl_code
     else if (TT.getArch() == Triple::x86_64)
         Code = deferred_stub_asm_x86_64;
     // TPDE does not compile inline assembly: give it the stub written in IR.
-    if (jl_tpde_mode() != 0)
+    if (jl_tpde_enabled())
         Code = nullptr;
     if (Code) {
         Stub->addFnAttr(Attribute::Naked);
@@ -1607,7 +1599,7 @@ namespace {
             fixupTM(*TM);
             auto options = OptimizationOptions::defaults();
             // The inline thread-pointer read is inline assembly, which TPDE does not compile.
-            if (jl_tpde_mode() != 0)
+            if (jl_tpde_enabled())
                 options.tls_getters = true;
             auto NPM = std::make_unique<NewPM>(std::move(TM), O, options);
             // TODO this needs to be locked, as different resource pools may add to the printer vector at the same time

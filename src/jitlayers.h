@@ -1016,12 +1016,12 @@ static inline const char *jl_symbol_prefix(jl_symbol_prefix_t type,
 
 CodeGenOptLevel CodeGenOptLevelFor(int optlevel) JL_NOTSAFEPOINT;
 
-// Which JIT modules the TPDE back-end compiles (`JULIA_TPDE`): 0 none (the default),
-// 1 those at opt level 0 or 1, 2 all of them. LLVM compiles whatever TPDE rejects.
+// Whether the TPDE back-end compiles JIT modules (`JULIA_TPDE` set to anything but 0; off by
+// default). LLVM still runs the IR passes, and compiles whatever TPDE rejects.
 #ifdef JL_USE_TPDE
-int jl_tpde_mode(void) JL_NOTSAFEPOINT;
+int jl_tpde_enabled(void) JL_NOTSAFEPOINT;
 #else
-static inline int jl_tpde_mode(void) JL_NOTSAFEPOINT { return 0; }
+static inline int jl_tpde_enabled(void) JL_NOTSAFEPOINT { return 0; }
 #endif
 
 void jl_jit_add_bytes(size_t bytes) JL_NOTSAFEPOINT;
