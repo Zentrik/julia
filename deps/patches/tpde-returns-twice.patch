@@ -84,11 +84,11 @@ index cd6429d..117098c 100644
 @@ -374,6 +379,10 @@ public:
    /// @{
  
-   /// Allocate a static stack slot.
 +  /// Whether the current function calls a function that can return twice
 +  /// (e.g., setjmp). Derived compilers can shadow this.
 +  static bool cur_func_calls_returns_twice() { return false; }
 +
+   /// Allocate a static stack slot.
    i32 allocate_stack_slot(u32 size);
    /// Free a static stack slot.
    void free_stack_slot(i32 slot, u32 size);
