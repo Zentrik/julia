@@ -36,7 +36,12 @@ $(TPDE_SRCDIR)/source-extracted:
 	git -C $(TPDE_SRCDIR) submodule -q update --init --depth 1 deps/fadec deps/disarm
 	echo 1 > $@
 
-$(TPDE_BUILDDIR)/build-configured: $(TPDE_SRCDIR)/source-extracted | $(build_prefix)/manifest/llvm $(build_prefix)/manifest/llvm-tools $(build_prefix)/manifest/clang
+# Patches that are not upstream yet, see the header of each.
+$(TPDE_SRCDIR)/tpde-returns-twice.patch-applied: $(TPDE_SRCDIR)/source-extracted
+	cd $(dir $@) && patch -p1 -f < $(SRCDIR)/patches/tpde-returns-twice.patch
+	echo 1 > $@
+
+$(TPDE_BUILDDIR)/build-configured: $(TPDE_SRCDIR)/tpde-returns-twice.patch-applied | $(build_prefix)/manifest/llvm $(build_prefix)/manifest/llvm-tools $(build_prefix)/manifest/clang
 	mkdir -p $(dir $@)
 	cd $(dir $@) && $(CMAKE) $(TPDE_SRCDIR) $(TPDE_CMAKE_OPTS)
 	echo 1 > $@
