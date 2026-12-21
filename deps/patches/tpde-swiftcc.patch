@@ -3,10 +3,10 @@ TPDE: Support the Swift calling convention on x86-64
 Julia passes `pgcstack` to its specialized functions as the `swiftself`
 argument of a `swiftcc` function. TPDE rejected such functions and calls.
 
-On x86-64, swiftcc differs from the C convention in two ways that matter here:
-the swiftself argument is passed in R13, which stays callee-saved, and up to
-four values per register bank are returned in registers (RAX, RDX, RCX, R8 and
-XMM0-3). Returns that do not fit make the assigner fail, as before, so LLVM
+On x86-64, swiftcc differs from the C convention in three ways that matter
+here: the swiftself argument is passed in R13, which stays callee-saved; the
+struct return pointer is passed in RAX; and up to four values per register bank
+are returned in registers (RAX, RDX, RCX, R8 and XMM0-3). Returns that do not fit make the assigner fail, as before, so LLVM
 compiles the module.
 
 A fixed assignment must not sit in R13 in a function that passes arguments in
@@ -163,7 +163,7 @@ index 117098c..4c85b55 100644
      derived()->prologue_assign_arg_part(std::move(vp), cca);
    }
 diff --git a/tpde/include/tpde/x64/CompilerX64.hpp b/tpde/include/tpde/x64/CompilerX64.hpp
-index ff1c03a..efcba50 100644
+index ff1c03a..cd9a1b0 100644
 --- a/tpde/include/tpde/x64/CompilerX64.hpp
 +++ b/tpde/include/tpde/x64/CompilerX64.hpp
 @@ -147,12 +147,16 @@ public:
@@ -184,19 +184,21 @@ index ff1c03a..efcba50 100644
  public:
    CCAssignerSysV(bool vararg = false) : CCAssigner(Info) {
      this->vararg = vararg;
-@@ -242,6 +246,53 @@ public:
+@@ -242,6 +246,59 @@ public:
    }
  };
  
 +/// Swift calling convention (LLVM's swiftcc): System V, except that the context
-+/// argument (swiftself) is passed in R13, which stays callee-saved, and that
-+/// up to four values per register bank are returned in registers.
++/// argument (swiftself) is passed in R13, which stays callee-saved, that the
++/// struct return pointer is passed in RAX, and that up to four values per
++/// register bank are returned in registers.
 +class CCAssignerSwift : public CCAssignerSysV {
 +public:
 +  static constexpr CCInfo Info{
 +      .allocatable_regs = CCAssignerSysV::Info.allocatable_regs,
 +      .callee_saved_regs = CCAssignerSysV::Info.callee_saved_regs,
-+      .arg_regs = CCAssignerSysV::Info.arg_regs | create_bitmask({AsmReg::R13}),
++      .arg_regs = CCAssignerSysV::Info.arg_regs |
++                  create_bitmask({AsmReg::R13, AsmReg::AX}),
 +      .red_zone_size = CCAssignerSysV::Info.red_zone_size,
 +  };
 +
@@ -206,6 +208,10 @@ index ff1c03a..efcba50 100644
 +    if (arg.swift_self) {
 +      assert(arg.bank == RegBank{0} && !arg.byval);
 +      arg.reg = Reg{AsmReg::R13};
++      return;
++    }
++    if (arg.sret) {
++      arg.reg = Reg{AsmReg::AX};
 +      return;
 +    }
 +    CCAssignerSysV::assign_arg(arg);
@@ -238,7 +244,7 @@ index ff1c03a..efcba50 100644
  struct PlatformConfig : CompilerConfigDefault {
    using Assembler = tpde::elf::AssemblerElfX64;
    using AsmReg = tpde::x64::AsmReg;
-@@ -444,6 +495,11 @@ struct CompilerX64 : BaseTy<Adaptor, Derived, Config> {
+@@ -444,6 +501,11 @@ struct CompilerX64 : BaseTy<Adaptor, Derived, Config> {
  
    AsmReg select_fixed_assignment_reg(AssignmentPartRef, IRValueRef);
  
@@ -250,7 +256,7 @@ index ff1c03a..efcba50 100644
    /// Jump conditions.
    enum class Jump {
      jo = 0, ///< Jump if overflow (OF=1).
-@@ -1325,6 +1381,7 @@ AsmReg
+@@ -1325,6 +1387,7 @@ AsmReg
    assert(bank.id() <= Config::NUM_BANKS);
    auto reg_mask = this->register_file.bank_regs(bank);
    reg_mask &= ~fixed_assignment_nonallocatable_mask;
