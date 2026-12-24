@@ -18,6 +18,11 @@ extern "C" {
 uv_mutex_t symtab_lock;
 static _Atomic(jl_sym_t*) symtab = NULL;
 
+// The symbols looked up last, by hash. Finding a symbol here takes two memory accesses, instead
+// of one for each of the 20 or so levels of the tree, which are rarely in the CPU's cache.
+#define SYMCACHE_SIZE 1024
+static _Atomic(jl_sym_t*) symcache[SYMCACHE_SIZE];
+
 #define MAX_SYM_LEN ((size_t)INTPTR_MAX - sizeof(jl_taggedvalue_t) - sizeof(jl_sym_t) - 1)
 
 static uintptr_t hash_symbol(const char *str, size_t len) JL_NOTSAFEPOINT
@@ -49,10 +54,9 @@ static jl_sym_t *mk_symbol(const char *str, size_t len) JL_NOTSAFEPOINT
     return sym;
 }
 
-static jl_sym_t *symtab_lookup(_Atomic(jl_sym_t*) *ptree, const char *str, size_t len, _Atomic(jl_sym_t*) **slot) JL_NOTSAFEPOINT
+static jl_sym_t *symtab_lookup(_Atomic(jl_sym_t*) *ptree, uintptr_t h, const char *str, size_t len, _Atomic(jl_sym_t*) **slot) JL_NOTSAFEPOINT
 {
     jl_sym_t *node = jl_atomic_load_relaxed(ptree); // consume
-    uintptr_t h = hash_symbol(str, len);
 
     while (node != NULL) {
         int x = jl_symbol_order(h, str, len, node);
@@ -81,19 +85,23 @@ jl_sym_t *_jl_symbol(const char *str, size_t len) JL_NOTSAFEPOINT // (or throw)
         jl_exceptionf(jl_argumenterror_type, "Symbol name too long");
 #endif
     assert(!memchr(str, 0, len));
+    uintptr_t h = hash_symbol(str, len);
+    _Atomic(jl_sym_t*) *cached = &symcache[h % SYMCACHE_SIZE];
+    jl_sym_t *node = jl_atomic_load_relaxed(cached); // consume
+    if (node != NULL && jl_symbol_order(h, str, len, node) == 0)
+        return node;
     _Atomic(jl_sym_t*) *slot;
-    jl_sym_t *node = symtab_lookup(&symtab, str, len, &slot);
+    node = symtab_lookup(&symtab, h, str, len, &slot);
     if (node == NULL) {
         uv_mutex_lock(&symtab_lock);
         // Someone might have updated it, check and look up again
-        if (jl_atomic_load_relaxed(slot) != NULL && (node = symtab_lookup(slot, str, len, &slot))) {
-            uv_mutex_unlock(&symtab_lock);
-            return node;
+        if (jl_atomic_load_relaxed(slot) == NULL || !(node = symtab_lookup(slot, h, str, len, &slot))) {
+            node = mk_symbol(str, len);
+            jl_atomic_store_release(slot, node);
         }
-        node = mk_symbol(str, len);
-        jl_atomic_store_release(slot, node);
         uv_mutex_unlock(&symtab_lock);
     }
+    jl_atomic_store_release(cached, node);
     return node;
 }
 
@@ -104,7 +112,8 @@ JL_DLLEXPORT jl_sym_t *jl_symbol(const char *str) JL_NOTSAFEPOINT // (or throw)
 
 JL_DLLEXPORT jl_sym_t *jl_symbol_lookup(const char *str) JL_NOTSAFEPOINT
 {
-    return symtab_lookup(&symtab, str, strlen(str), NULL);
+    size_t len = strlen(str);
+    return symtab_lookup(&symtab, hash_symbol(str, len), str, len, NULL);
 }
 
 JL_DLLEXPORT jl_sym_t *jl_symbol_n(const char *str, size_t len)
