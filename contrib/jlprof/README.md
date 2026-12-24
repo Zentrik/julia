@@ -45,3 +45,11 @@ Times are ns since the start of the run. JIT frames are shown as `[jit]`.
 * Codegen workloads set `JULIA_OBJCACHE=0`, otherwise the persistent object cache hides the cost.
 * No hardware counters are used, so there is no IPC or cache-miss data.
 * The phase is that of the leaf-most frame matching a rule; GC during inference counts as GC.
+
+## Parallelism of package builds
+
+- `alone.py OUT ENVDIR DEPOT PACKAGE...` builds single packages whose dependencies are ready, and shows how much of
+  each build keeps one core or more busy, and what it does while only one is.
+- `separate_installs.py images.csv ENVDIR [PACKAGE...]` simulates installing each package of an environment on its own.
+- `workloads/loop_kernels.jl` times small loops, to check that a cheaper compiler setting (for example
+  `JULIA_LLVM_ARGS=-disable-lsr`) does not make code slower.
