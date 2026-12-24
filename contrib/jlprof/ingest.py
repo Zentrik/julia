@@ -34,7 +34,7 @@ def symbolize_dso(path, addrs):
         for a, line in zip(todo, p.stdout.splitlines()):
             sy = json.loads(line).get("Symbol", [])
             cache[a] = [(clean(s["FunctionName"]) or f"[{os.path.basename(path)}]", s["FileName"], s["Line"]) for s in sy] or [(f"[{os.path.basename(path)}]", "", 0)]
-        json.dump(cache, open(cf, "w"))
+        tmp = f"{cf}.{os.getpid()}"; json.dump(cache, open(tmp, "w")); os.replace(tmp, cf)  # atomic: several ingests may share the cache
     return {a: [tuple(x) for x in cache.get(a, [("?", "", 0)])] for a in addrs}
 
 def tsv(d, n, cols):
