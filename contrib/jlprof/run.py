@@ -27,6 +27,13 @@ oc = f"{WORK}/pc/objcache"
 W["objcache_miss"] = ([J, "--startup-file=no", f"{HERE}/workloads/jit_many_small.jl"], {"JULIA_OBJCACHE_PATH": oc}, fresh(oc))
 W["objcache_hit"] = ([J, "--startup-file=no", f"{HERE}/workloads/jit_many_small.jl"], {"JULIA_OBJCACHE_PATH": oc}, None)
 for n in (1, 2, 4): W[f"jit_parallel@t{n}"] = ([J, "--startup-file=no", f"-t{n}", f"{HERE}/workloads/jit_parallel.jl"], NC, None)
+# The corpus from build_corpus.jl. "isolated" builds one package at a time (each with all image threads), for
+# per-package statistics without contention; "par" is what users get.
+for mode, extra in (("par", {}), ("isolated", {"JULIA_NUM_PRECOMPILE_TASKS": "1"})):
+    pc = f"{WORK}/pc/top_{mode}"  # kept separate: ingest.py needs the images to symbolize the run
+    W[f"precompile_top@{mode}"] = ([J, "--startup-file=no", "-e", "using Pkg; Pkg.precompile()"], {
+        "JULIA_DEPOT_PATH": f"{pc}:{WORK}/depot:", "JULIA_PROJECT": f"{WORK}/envs/top", "JULIA_CONDAPKG_BACKEND": "Null",
+        "JULIA_PYTHONCALL_EXE": sys.executable, **extra}, fresh(pc))
 for t in ("broadcast", "ranges", "sorting", "numbers"): W[f"test_{t}"] = ([J, "--startup-file=no", f"{HERE}/workloads/base_tests.jl", t], NC, None)
 for e, (pk, code) in ENVS.items():
     pc = f"{WORK}/pc/{e}"; env = {"JULIA_DEPOT_PATH": f"{pc}:{WORK}/depot:", "JULIA_PROJECT": f"{WORK}/envs/{e}"}

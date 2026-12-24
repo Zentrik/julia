@@ -31,3 +31,26 @@ def phase(funcs):
     for f in funcs:
         if p := _match(f): return p
     return "other"
+
+# Stage of a precompile worker, i.e. *why* the time is spent. Unlike phase(), the outermost structure decides.
+_ANY = lambda rx: re.compile(rx).search
+_CODEGEN = _ANY(r"add_output_impl|^jl_dump_native|add_output<|partitionModule|serializeModule")
+_EMIT = _ANY(r"^(i?jl_create_native\w*|jl_emit_native\w*)$"); _OUT = _ANY(r"^(i?jl_)?write_compiler_output$")
+_INNER = [(n, _ANY(r)) for n, r in [
+    ("inference", r"^i?jl_type_infer$"),
+    ("JIT", r"^JuliaOJIT::|^i?jl_compile_codeinst\w*$|^jl_generate_fptr\w*$|^jl_emit_codeinst"),
+    ("load deps", r"^#?(__require\w*|_require\w*|_include_from_serialized)(#\d+)?$"),
+    ("lowering+macros", r"^(expand_forms_\w+|expand_macro|lower_step|i?jl_(expand|lower|parse)\w*|fl_applyn|_?parse\w*!?)(#.*)?$")]]
+STAGES = ["startup/exit", "load deps", "lowering+macros", "inference", "JIT", "run code", "image: emit IR", "image: serialize", "image: codegen", "objcache writer", "gc threads", "link"]
+def stage(funcs):
+    fs = set(funcs)
+    if any(map(_CODEGEN, fs)): return "image: codegen"
+    if any(map(_OUT, fs)) or any(map(_EMIT, fs)): return "image: emit IR" if any(map(_EMIT, fs)) else "image: serialize"
+    if "ObjCache::writerThread()" in fs: return "objcache writer"
+    if any(f.startswith(("jl_parallel_gc", "jl_concurrent_gc")) for f in fs): return "gc threads"
+    if "include_package_for_output" in fs:
+        for f in funcs:  # leaf first
+            for n, m in _INNER:
+                if m(f): return n
+        return "run code"
+    return "startup/exit"

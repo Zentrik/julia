@@ -5,7 +5,7 @@ import bisect, json, os, re, subprocess, sys, hashlib
 from concurrent.futures import ThreadPoolExecutor
 import duckdb, pandas as pd
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from phases import phase
+from phases import phase, stage
 
 KINDS = {0: "cpu", 1: "off", 3: "fault"}
 CACHE = os.environ.get("JLPROF_SYMCACHE", os.path.expanduser("~/.cache/jlprof"))
@@ -42,7 +42,7 @@ def tsv(d, n, cols):
     if not os.path.getsize(f): return pd.DataFrame(columns=cols)
     return pd.read_csv(f, sep="\t", names=cols, quoting=3, dtype_backend="numpy_nullable")
 
-def load(d):
+def load(d, sink):
     run = os.path.basename(d.rstrip("/")); meta = json.load(open(f"{d}/meta.json"))
     dsos = {0: "[kernel]", 0xffff: "[jit]", 0xfffe: "[unmapped]"}
     for l in open(f"{d}/dsos.tsv"): i, p = l.rstrip("\n").split("\t"); dsos[int(i)] = p
@@ -64,13 +64,15 @@ def load(d):
     F = pd.DataFrame(frames, columns=["run", "frame_id", "inl", "func", "file", "line", "dso"])
     nm = {}
     for r in frames: nm.setdefault(r[1], []).append((r[3], r[6]))
-    stacks = []
+    stacks, S = [], []; cols = ["run", "stack_id", "phase", "stage", "funcs", "dsos"]
     for l in open(f"{d}/stacks.tsv"):
         i, s = l.rstrip("\n").split("\t"); fs = [x for q in s.split() for x in nm[int(q)]]
         t = [k for k, f in enumerate(fs[:8]) if f[0].startswith("bpf_trace_run")]  # our own probe
         if t: fs = fs[t[0] + 1:]
-        stacks.append((run, int(i), phase([f[0] for f in fs]), [f[0] for f in fs], [f[1] for f in fs]))
-    S = pd.DataFrame(stacks, columns=["run", "stack_id", "phase", "funcs", "dsos"])
+        fns = [f[0] for f in fs]
+        stacks.append((run, int(i), phase(fns), stage(fns), fns, [f[1] for f in fs]))
+        if len(stacks) == 50000: sink("stacks", pd.DataFrame(stacks, columns=cols)); stacks = []  # bound memory
+    S = pd.DataFrame(stacks, columns=cols)
     E = tsv(d, "events", ["kind", "ts", "pid", "tid", "cpu", "comm", "stack_id", "arg", "unwind_end", "stack_bytes"])
     I = tsv(d, "simple", ["kind", "ts", "pid", "tid", "cpu", "comm", "a", "b", "c", "d"])
     E["ts"] -= meta["t0"]; I["ts"] -= meta["t0"]
@@ -93,9 +95,10 @@ if __name__ == "__main__":
     out = sys.argv[1]
     if os.path.exists(out): os.unlink(out)
     db = duckdb.connect(out)
+    def sink(name, df):
+        db.register("df", df)
+        db.execute(f"CREATE TABLE IF NOT EXISTS {name} AS SELECT * FROM df LIMIT 0")
+        db.execute(f"INSERT INTO {name} BY NAME SELECT * FROM df"); db.unregister("df")
     for d in sys.argv[2:]:
-        for name, df in load(d).items():
-            db.register("df", df)
-            db.execute(f"CREATE TABLE IF NOT EXISTS {name} AS SELECT * FROM df LIMIT 0")
-            db.execute(f"INSERT INTO {name} BY NAME SELECT * FROM df"); db.unregister("df")
+        for name, df in load(d, sink).items(): sink(name, df)
         print("loaded", d, flush=True)

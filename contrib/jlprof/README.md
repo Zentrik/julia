@@ -13,6 +13,11 @@ compile time goes, on and off CPU, across all threads and all precompile worker 
 
     python3 run.py RUNDIR [regex]                    # the whole suite, one workload at a time
 
+The precompile corpus: `build_corpus.jl` installs the top N packages of a ranked list into one environment
+(rank by `request_addrs` for user clients, status 200 or 302, from the public
+`julialang-logs` `package_requests_by_date.csv.gz`), `run.py RUNDIR precompile_top` profiles it in parallel and one
+package at a time, and `precompile_stats.py` computes per-package statistics and what-if schedules.
+
 `run.py` expects a Julia at `$JULIA_BIN` and package environments in `$JLPROF_WORK/envs/<name>`
 (see `ENVS`), installed into `$JLPROF_WORK/depot`. `loadcold_*` and `startup_cold` drop the page cache.
 `X@serial` / `X@par` and `X@tN` are the same work with different parallelism.
