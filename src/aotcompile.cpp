@@ -1652,7 +1652,13 @@ static void emit_native(Module &M, TargetMachine &TM, SmallVectorImpl<char> &buf
     legacy::PassManager emitter;
     addTargetPasses(&emitter, TM.getTargetTriple(), TM.getTargetIRAnalysis());
     auto type = asm_ ? CodeGenFileType::AssemblyFile : CodeGenFileType::ObjectFile;
-    if (TM.addPassesToEmitFile(emitter, OS, nullptr, type, false))
+    // As with `assert(!verifyLLVMIR(M))`, only verify when assertions are enabled.
+#ifdef NDEBUG
+    const bool disable_verify = true;
+#else
+    const bool disable_verify = false;
+#endif
+    if (TM.addPassesToEmitFile(emitter, OS, nullptr, type, disable_verify))
         jl_safe_printf("ERROR: target does not support generation of %s files\n",
                        asm_ ? "assembly" : "object");
     emitter.run(M);
