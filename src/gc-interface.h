@@ -138,6 +138,10 @@ typedef enum {
     JL_GC_FULL = 1, // force a full collection
     JL_GC_INCREMENTAL = 2, // force an incremental collection
 } jl_gc_collection_t;
+// Returns whether a collection could clear a `WeakRef`, or run a finalizer that code outside
+// of the system image registered. May return 1 if it could not.
+// Must not be called while other threads are running Julia code.
+JL_DLLEXPORT int jl_gc_has_external_finalizers_or_weakrefs(void) JL_NOTSAFEPOINT;
 // Enables or disables (depending on the value of the argument) the collector. Returns
 // whether GC was previously enabled.
 JL_DLLEXPORT int jl_gc_enable(int on);

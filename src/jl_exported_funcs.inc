@@ -150,6 +150,7 @@
     XX(jl_gc_enable_finalizers) \
     XX(jl_gc_find_taggedvalue_pool) \
     XX(jl_gc_get_total_bytes) \
+    XX(jl_gc_has_external_finalizers_or_weakrefs) \
     XX(jl_gc_get_max_memory) \
     XX(jl_gc_internal_obj_base_ptr) \
     XX(jl_gc_is_enabled) \

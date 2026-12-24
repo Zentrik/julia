@@ -539,6 +539,42 @@ STATIC_INLINE int weak_ref_is_old(jl_weakref_t *wr) JL_NOTSAFEPOINT
            jl_astaggedvalue(jl_atomic_load_relaxed(&wr->value))->bits.gc == GC_OLD_MARKED;
 }
 
+// Whether the type of `v` is defined in the system image.
+static int is_sysimage_type(jl_value_t *v) JL_NOTSAFEPOINT
+{
+    return jl_external_blob_index((jl_value_t*)((jl_datatype_t*)jl_typeof(v))->name) == 0;
+}
+
+static int has_external_finalizers(arraylist_t *list) JL_NOTSAFEPOINT
+{
+    for (size_t i = 0; i < list->len; i += 2) {
+        void *v0 = list->items[i];
+        if (v0 == NULL || gc_ptr_tag(v0, GC_FIN_COBJ_TAG))
+            continue; // already finalized, or an object of the runtime
+        if (!is_sysimage_type((jl_value_t*)gc_ptr_clear_tag(v0, GC_FIN_TAG_MASK)))
+            return 1;
+        if (!gc_ptr_tag(v0, GC_FIN_CFUNC_TAG) && !is_sysimage_type((jl_value_t*)list->items[i + 1]))
+            return 1;
+    }
+    return 0;
+}
+
+JL_DLLEXPORT int jl_gc_has_external_finalizers_or_weakrefs(void)
+{
+    if (has_external_finalizers(&finalizer_list_marked) || has_external_finalizers(&to_finalize))
+        return 1;
+    int nthreads = jl_atomic_load_acquire(&jl_n_threads);
+    jl_ptls_t *all_tls_states = jl_atomic_load_relaxed(&jl_all_tls_states);
+    for (int i = 0; i < nthreads; i++) {
+        jl_ptls_t ptls2 = all_tls_states[i];
+        if (ptls2 != NULL && (ptls2->gc_tls_common.heap.weak_refs.len != 0 ||
+                              ptls2->gc_tls.heap.old_weak_refs.len != 0 ||
+                              has_external_finalizers(&ptls2->finalizers)))
+            return 1;
+    }
+    return 0;
+}
+
 static void sweep_weak_refs(void) JL_NOTSAFEPOINT
 {
     assert(gc_n_threads != 0);

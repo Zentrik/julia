@@ -1087,6 +1087,11 @@ JL_DLLEXPORT jl_weakref_t *jl_gc_new_weakref_th(jl_ptls_t ptls, jl_value_t *valu
     return wr;
 }
 
+JL_DLLEXPORT int jl_gc_has_external_finalizers_or_weakrefs(void)
+{
+    return 1; // MMTk does not say how many `WeakRef`s there are
+}
+
 JL_DLLEXPORT void* jl_gc_get_thread_finalizer_list(void* ptls_raw) {
     jl_ptls_t ptls = (jl_ptls_t) ptls_raw;
     return (void*)&ptls->finalizers;

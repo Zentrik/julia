@@ -671,8 +671,13 @@ enable_finalizers(b::Bool) =
 
 function wait_and_disable_finalizers()
     wait_for_other_tasks() # wait for most work to finish (except possibly finalizers)
-    ccall(:jl_gc_collect, Cvoid, (Cint,), 1) # full
-    ccall(:jl_gc_collect, Cvoid, (Cint,), 2) # incremental, to sweep finalizers
+    # Run the finalizers of dead objects and clear the weak references to them, so that neither
+    # changes what is reachable later. The finalizers of the system image do not, and most
+    # processes that precompile a package have no others.
+    if ccall(:jl_gc_has_external_finalizers_or_weakrefs, Cint, ()) != 0
+        ccall(:jl_gc_collect, Cvoid, (Cint,), 1) # full
+        ccall(:jl_gc_collect, Cvoid, (Cint,), 2) # incremental, to sweep finalizers
+    end
     enable_finalizers(false) # disable finalizers, which could otherwise schedule new tasks
     wait_for_other_tasks()   # then make sure we have finished all existing work
     return nothing
