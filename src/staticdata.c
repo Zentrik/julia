@@ -394,6 +394,7 @@ static htable_t memory_trims;
 static jl_genericmemory_t *content_dedup_list;
 static jl_genericmemory_t *content_dedup_keyset;
 static size_t content_dedup_max;
+static arraylist_t content_dedup_hashes; // the hash of each object in `content_dedup_list`
 
 // Strings and plain immutables are interchangeable with any egal copy. Types and
 // singletons are excluded, since the runtime relies on their identity.
@@ -402,6 +403,40 @@ static int dedup_by_content(jl_value_t *v, jl_datatype_t *t) JL_NOTSAFEPOINT
     if (t == jl_string_type)
         return 1;
     return !t->name->mutabl && !jl_is_type(v) && !jl_is_vararg(v) && !jl_is_datatype_singleton(t);
+}
+
+// Hashing by content can walk a large object, so do it once per object and not each time
+// that the set grows.
+static uint_t content_dedup_hash(size_t idx, jl_value_t *data) JL_NOTSAFEPOINT
+{
+    return (uint_t)(uintptr_t)content_dedup_hashes.items[idx];
+}
+
+static int content_dedup_eq(size_t idx, const void *y, jl_value_t *data, uint_t hv) JL_NOTSAFEPOINT
+{
+    return content_dedup_hash(idx, data) == hv &&
+        jl_egal(jl_genericmemory_ptr_ref(data, idx), (jl_value_t*)y);
+}
+
+static jl_value_t *content_dedup_get(jl_value_t *v, uint_t hv) JL_NOTSAFEPOINT
+{
+    ssize_t idx = smallintset_lookup_(content_dedup_keyset, content_dedup_eq, v,
+                                      (jl_value_t*)content_dedup_list, hv, 0);
+    return idx == -1 ? NULL : jl_genericmemory_ptr_ref(content_dedup_list, idx);
+}
+
+static void content_dedup_put(jl_value_t *v, uint_t hv) JL_CANSAFEPOINT
+{
+    ssize_t idx;
+    content_dedup_list = jl_idset_put_key(content_dedup_list, v, &content_dedup_max, &idx);
+    // objects are never removed, so inserting one does not move the others
+    assert(idx >= 0 && (size_t)idx == content_dedup_hashes.len);
+    arraylist_push(&content_dedup_hashes, (void*)(uintptr_t)hv);
+    _Atomic(jl_genericmemory_t*) keyset = content_dedup_keyset;
+    JL_GC_PUSH1(&keyset);
+    jl_smallintset_insert(&keyset, NULL, content_dedup_hash, idx, (jl_value_t*)content_dedup_list);
+    JL_GC_POP();
+    content_dedup_keyset = jl_atomic_load_relaxed(&keyset);
 }
 
 
@@ -1273,11 +1308,10 @@ static void jl_queue_for_serialization_(jl_serializer_state *s, jl_value_t *v, i
         jl_error("Cannot serialize instances of foreign datatypes");
     }
     if (dedup_by_content(v, t)) {
-        jl_value_t *dup = jl_idset_get(content_dedup_list, content_dedup_keyset, v);
+        uint_t hv = jl_object_id(v);
+        jl_value_t *dup = content_dedup_get(v, hv);
         if (dup == NULL) {
-            ssize_t idx;
-            content_dedup_list = jl_idset_put_key(content_dedup_list, v, &content_dedup_max, &idx);
-            content_dedup_keyset = jl_idset_put_idx(content_dedup_list, content_dedup_keyset, idx);
+            content_dedup_put(v, hv);
         }
         else if (dup != v) {
             // an egal object is already queued: _backref_id redirects references to it
@@ -1456,7 +1490,7 @@ static jl_value_t *written_object(jl_value_t *v) JL_NOTSAFEPOINT
     if (replacement != HT_NOTFOUND)
         return written_object(replacement);
     if (dedup_by_content(v, (jl_datatype_t*)jl_typeof(v))) {
-        jl_value_t *dup = jl_idset_get(content_dedup_list, content_dedup_keyset, v);
+        jl_value_t *dup = content_dedup_get(v, jl_object_id(v));
         if (dup != NULL)
             return dup;
     }
@@ -3304,6 +3338,7 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
     content_dedup_list = jl_alloc_memory_any(0);
     content_dedup_keyset = jl_alloc_memory_any(0);
     content_dedup_max = 0;
+    arraylist_new(&content_dedup_hashes, 0);
     htable_new(&nullptrs, 0);
     arraylist_new(&object_worklist, 0);
     arraylist_new(&serialization_queue, 0);
@@ -3604,6 +3639,7 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
     htable_free(&serialization_order);
     content_dedup_list = NULL;
     content_dedup_keyset = NULL;
+    arraylist_free(&content_dedup_hashes);
     htable_free(&nullptrs);
     htable_free(&fptr_to_id);
     htable_free(&new_methtables);
