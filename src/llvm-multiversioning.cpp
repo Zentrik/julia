@@ -278,7 +278,6 @@ static void set_target_specs(Module &M, ArrayRef<TargetSpec> specs) {
 
 static void annotate_module_clones(Module &M) {
     auto TT = Triple(M.getTargetTriple());
-    CallGraph CG(M);
     SmallVector<Function *, 0> orig_funcs;
     for (auto &F: M) {
         if (F.isDeclaration())
@@ -303,6 +302,13 @@ static void annotate_module_clones(Module &M) {
         jl_free_clone_targets(&full);
         set_target_specs(M, specs);
     }
+    // With only one target, as when precompiling a package, there is nothing to clone and no
+    // need to look for what would have to be.
+    if (specs.size() == 1) {
+        M.addModuleFlag(Module::Error, "julia.mv.annotated", 1);
+        return;
+    }
+    CallGraph CG(M);
     SmallVector<APInt, 0> clones(orig_funcs.size(), APInt(specs.size(), 0));
     BitVector subtarget_cloned(orig_funcs.size());
 
