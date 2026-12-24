@@ -1,4 +1,4 @@
-From fd016f9fef77ee8dfb3729be2599eb5f59174f69 Mon Sep 17 00:00:00 2001
+From 964bcec33eae8e6a476e2459510e36f862ce38e2 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Thu, 24 Dec 2026 12:40:04 +0000
 Subject: [PATCH] [LLVM] Add support for llvm.minimum/maximum
@@ -7,7 +7,6 @@ Clang has no builtins that lower to these intrinsics for scalars, so write
 the snippets in encode_template.ll instead of encode_template.c.
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_01SRs8kzTMLmNXjnXzTgMXvp
 ---
  tpde-llvm/src/LLVMCompilerBase.hpp        |   6 ++
  tpde-llvm/src/encode_template.ll          |   6 ++

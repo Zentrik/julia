@@ -1,4 +1,4 @@
-From 2df029b74a472000b2cfb9bca2a6dcfb7b163865 Mon Sep 17 00:00:00 2001
+From 20321f32fe711139ce8813e23b89e8e4182428ae Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Thu, 24 Dec 2026 12:39:05 +0000
 Subject: [PATCH] [LLVM] Accept zeroext/signext on i128 call arguments
@@ -7,7 +7,6 @@ i65-i127 with an extension attribute are unsupported, as the unused bits
 are not filled. i128 has no unused bits, so the attribute is a no-op there.
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_01SRs8kzTMLmNXjnXzTgMXvp
 ---
  tpde-llvm/src/LLVMCompilerBase.hpp |  6 +++--
  tpde-llvm/test/filetest/call.ll    | 37 ++++++++++++++++++++++++++++++

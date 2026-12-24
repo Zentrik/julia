@@ -1,4 +1,4 @@
-From 7422b85f544d146d4a9b02eb71b420a6d86e3a6c Mon Sep 17 00:00:00 2001
+From 14182bc26619986b6090b7cb9cd3ac7504bca513 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Thu, 24 Dec 2026 12:38:19 +0000
 Subject: [PATCH] [TPDE,LLVM] Do not reuse stack slots in functions calling
@@ -13,7 +13,6 @@ returns_twice call, similar to LLVM, which disables stack slot sharing for
 such functions.
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_01SRs8kzTMLmNXjnXzTgMXvp
 ---
  tpde-llvm/src/LLVMAdaptor.cpp      |  7 ++++
  tpde-llvm/src/LLVMAdaptor.hpp      |  2 +

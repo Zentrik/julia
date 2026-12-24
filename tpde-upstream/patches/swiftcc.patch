@@ -1,4 +1,4 @@
-From dab2ee5d088ec676d059b90a5e89eba9a7d8bf47 Mon Sep 17 00:00:00 2001
+From af7e81f0bd758cc24fca58b7c76fca89a9ca6b84 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Thu, 24 Dec 2026 12:41:53 +0000
 Subject: [PATCH] [TPDE,LLVM,X64] Support swiftcc
@@ -13,7 +13,6 @@ assignments in functions that are swiftcc or contain a swiftcc call.
 swifterror, swiftasync and AArch64 are not supported.
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_01SRs8kzTMLmNXjnXzTgMXvp
 ---
  tpde-llvm/src/LLVMAdaptor.cpp               |   7 ++
  tpde-llvm/src/LLVMAdaptor.hpp               |   8 ++
