@@ -58,6 +58,17 @@ precompile(Tuple{typeof(Base.getindex), Type{Pair{Base.PkgId, UInt128}}, Pair{Ba
 precompile(Tuple{typeof(Base.Compiler.ir_to_codeinf!), Base.Compiler.OptimizationState{Base.Compiler.NativeInterpreter}, Core.SimpleVector})
 precompile(Base.include_package_for_output, (Base.PkgId, String, Tuple{Int, Int}, Vector{String}, Vector{String}, Vector{String}, Nothing, Vector{Base.PreresolvedPkg}))
 precompile(Base.include_package_for_output, (Base.PkgId, String, Tuple{Int, Int}, Vector{String}, Vector{String}, Vector{String}, String, Vector{Base.PreresolvedPkg}))
+# Called in precompile workers, mostly by the script that `Base.create_expr_cache` passes them
+precompile(Tuple{Type{Vector{Base.PkgId}}, Vector{Any}})
+precompile(Tuple{Type{Vector{Base.PreresolvedPkg}}, Vector{Any}})
+precompile(Tuple{Type{Vector{Pair{String, Vector{Base.PkgId}}}}, Vector{Any}})
+precompile(Tuple{Type{Pair{A, B} where B where A}, String, Vector{Base.PkgId}})
+precompile(Base.PreresolvedPkg, (Base.PkgId, Vector{Base.PkgId}, Base.PkgLoadSpec, String, UInt128, Vector{Pair{String, Vector{Base.PkgId}}}))
+precompile(Base.PreresolvedPkg, (Base.PkgId, Vector{Base.PkgId}, Base.PkgLoadSpec, Nothing, UInt128, Vector{Pair{String, Vector{Base.PkgId}}}))
+precompile(Tuple{typeof(Base.setproperty!), Module, Symbol, Vector{Base.PkgId}})
+precompile(Base.Iterators.flatten, (Tuple{Tuple{String}, typeof(Base.lazy_cachefile_candidates(Base.PkgId("Base"), "", String[]))},))
+precompile(Tuple{typeof(Base.print), Base.PipeEndpoint, String})
+precompile(Tuple{typeof(Base.hashindex), Tuple{Module, String, UInt64, UInt32, Float64}, Int})
 precompile(Base.create_expr_cache, (Base.PkgId, Base.PkgLoadSpec, String, String, Cmd, Base.CacheFlags, Base.Redirectable, Base.Redirectable))
 precompile(Base.create_expr_cache, (Base.PkgId, Base.PkgLoadSpec, String, Nothing, Cmd, Base.CacheFlags, Base.Redirectable, Base.Redirectable))
 

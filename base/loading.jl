@@ -3903,11 +3903,13 @@ function include_package_for_output(pkg::PkgId, input::String, edition::Tuple{In
         cumulative_compile_timing(false)
         _precompile_track_dep_load[] = false
         if Base.get_bool_env("JULIA_PRECOMP_REPORT_TIMING", false) === true
-            println(stderr, PRECOMPILE_VERBOSE_TIMING_MARKER,
-                    " include_ns=", t_include_end -% t_include_start,
-                    " deps_ns=", _precompile_dep_load_ns[],
-                    " compilation_ns=", t_comp_after -% t_comp_before,
-                    " methods=", length(newly_inferred))
+            # Build the line first: printing the parts to `stderr`, whose type is not known
+            # here, would compile a method for them in every worker.
+            print(stderr, string(PRECOMPILE_VERBOSE_TIMING_MARKER,
+                                 " include_ns=", t_include_end -% t_include_start,
+                                 " deps_ns=", _precompile_dep_load_ns[],
+                                 " compilation_ns=", t_comp_after -% t_comp_before,
+                                 " methods=", length(newly_inferred), "\n"))
         end
         ccall(:jl_set_newly_inferred, Cvoid, (Any,), nothing)
     end
@@ -3932,9 +3934,13 @@ end
 
 # protects against PkgId and UUID being imported and losing Base prefix
 _pkg_str(_pkg::PkgId) = (_pkg.uuid === nothing) ? "Base.PkgId($(repr(_pkg.name)))" : "Base.PkgId(Base.UUID(\"$(_pkg.uuid)\"), $(repr(_pkg.name)))"
-_pkg_str(_pkg::Vector) = sprint(show, eltype(_pkg); context = :module=>nothing) * "[" * join(map(_pkg_str, _pkg), ",") * "]"
+_pkg_str(_pkg::Vector) = _vector_str(eltype(_pkg), join(map(_pkg_str, _pkg), ","))
 _pkg_str(_pkg::Pair{PkgId}) = _pkg_str(_pkg.first) * " => " * repr(_pkg.second)
 _pkg_str(_pkg::Nothing) = "nothing"
+
+# `T[a, b, ...]` calls a method that is specialized on the number of elements, which the
+# worker would have to compile. `Any[...]` is not specialized.
+_vector_str(T::Type, elements::String) = "Vector{" * sprint(show, T; context = :module=>nothing) * "}(Any[" * elements * "])"
 
 # Every PkgId is spelled once and referred to by index, which keeps this short to parse.
 function _preresolved_str(entries::Vector{PreresolvedPkg})
@@ -3942,26 +3948,23 @@ function _preresolved_str(entries::Vector{PreresolvedPkg})
     ids = PkgId[]
     index = Dict{PkgId,Int}()
     idx(pkg) = get!(() -> length(push!(ids, pkg)), index, pkg)
-    idxs(pkgs) = "P[Int[" * join(map(idx, pkgs), ",") * "]]"
+    idxs(pkgs) = "V(Any[" * join(("P[$(idx(pkg))]" for pkg in pkgs), ",") * "])"
     io = IOBuffer()
     for e in entries
         print(io, "Base.PreresolvedPkg(P[", idx(e.pkg), "],", idxs(e.deps), ",")
         spec = e.spec
         spec === nothing ? print(io, "nothing") : print(io, "Base.PkgLoadSpec(", repr(spec.path), ",", repr(spec.julia_edition), ")")
-        print(io, ",", repr(e.cachefile), ",", e.build_id == 0 ? "0" : repr(e.build_id), ",")
+        print(io, ",", repr(e.cachefile), ",", e.build_id == 0 ? "UInt128(0)" : repr(e.build_id), ",")
         exts = e.exts
         if exts === nothing
             print(io, "nothing")
         else
-            print(io, "Base.Pair{String,Vector{Base.PkgId}}[")
-            for (ext, triggers) in exts
-                print(io, repr(ext), "=>", idxs(triggers), ",")
-            end
-            print(io, "]")
+            pairs = String[repr(ext) * "=>" * idxs(triggers) for (ext, triggers) in exts]
+            print(io, _vector_str(Pair{String,Vector{PkgId}}, join(pairs, ",")))
         end
         print(io, "),\n")
     end
-    return "let P = " * _pkg_str(ids) * "\nBase.PreresolvedPkg[\n" * String(take!(io)) * "]\nend"
+    return "let P = " * _pkg_str(ids) * ", V = Vector{Base.PkgId}\n" * _vector_str(PreresolvedPkg, "\n" * String(take!(io))) * "\nend"
 end
 
 const PRECOMPILE_TRACE_COMPILE = Ref{String}()
