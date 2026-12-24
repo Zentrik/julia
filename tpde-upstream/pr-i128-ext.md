@@ -6,6 +6,8 @@
 
 **Change:** accepts the attributes for exactly 128 bits, where there are no unused bits to fill. i65 to i127 are still rejected.
 
+**Alternative:** Julia could stop emitting the attribute on `i128`.
+
 **Tested:** `check-tpde` passes on x86-64 with LLVM 23.1.
 
 🤖 Generated with [Claude Code](https://claude.com/claude-code)
