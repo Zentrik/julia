@@ -1,0 +1,195 @@
+From 7422b85f544d146d4a9b02eb71b420a6d86e3a6c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 24 Dec 2026 12:38:19 +0000
+Subject: [PATCH] [TPDE,LLVM] Do not reuse stack slots in functions calling
+ returns_twice
+
+A value that is live at a setjmp can be read after the second return.
+Liveness has no edge for this, so a block that ends in longjmp could reuse
+the value's stack slot when it was laid out after the last use.
+
+Keep freed slots out of the free lists in functions that contain a
+returns_twice call, similar to LLVM, which disables stack slot sharing for
+such functions.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01SRs8kzTMLmNXjnXzTgMXvp
+---
+ tpde-llvm/src/LLVMAdaptor.cpp      |  7 ++++
+ tpde-llvm/src/LLVMAdaptor.hpp      |  2 +
+ tpde-llvm/src/LLVMCompilerBase.hpp |  4 ++
+ tpde-llvm/test/lli/setjmp.ll       | 64 ++++++++++++++++++++++++++++++
+ tpde/include/tpde/CompilerBase.hpp | 12 ++++++
+ 5 files changed, 89 insertions(+)
+ create mode 100644 tpde-llvm/test/lli/setjmp.ll
+
+diff --git a/tpde-llvm/src/LLVMAdaptor.cpp b/tpde-llvm/src/LLVMAdaptor.cpp
+index a766575..b97a770 100644
+--- a/tpde-llvm/src/LLVMAdaptor.cpp
++++ b/tpde-llvm/src/LLVMAdaptor.cpp
+@@ -203,6 +203,12 @@ llvm::Instruction *LLVMAdaptor::handle_inst_in_block(llvm::Instruction *inst) {
+     func_has_dynamic_alloca = true;
+   }
+ 
++  if (const auto *call = llvm::dyn_cast<llvm::CallBase>(inst)) {
++    if (call->hasFnAttr(llvm::Attribute::ReturnsTwice)) [[unlikely]] {
++      func_calls_returns_twice = true;
++    }
++  }
++
+   // Check operands for constants; PHI nodes are handled by predecessors.
+   if (!llvm::isa<llvm::PHINode>(inst)) {
+     for (llvm::Use &use : inst->operands()) {
+@@ -270,6 +276,7 @@ bool LLVMAdaptor::switch_func(const IRFuncRef function) {
+   block_succ_ranges.clear();
+   initial_stack_slot_indices.clear();
+   func_has_dynamic_alloca = false;
++  func_calls_returns_twice = false;
+   values.clear();
+ 
+   const size_t arg_count = function->arg_size();
+diff --git a/tpde-llvm/src/LLVMAdaptor.hpp b/tpde-llvm/src/LLVMAdaptor.hpp
+index 3ab7728..a655170 100644
+--- a/tpde-llvm/src/LLVMAdaptor.hpp
++++ b/tpde-llvm/src/LLVMAdaptor.hpp
+@@ -222,6 +222,8 @@ struct LLVMAdaptor {
+   llvm::Function *cur_func = nullptr;
+   bool func_unsupported = false;
+   bool func_has_dynamic_alloca = false;
++  /// Whether the function contains a call marked returns_twice.
++  bool func_calls_returns_twice = false;
+ 
+   tpde::util::SmallVector<BlockInfo, 128> blocks;
+   tpde::util::SmallVector<u32, 256> block_succ_indices;
+diff --git a/tpde-llvm/src/LLVMCompilerBase.hpp b/tpde-llvm/src/LLVMCompilerBase.hpp
+index 88b40a0..dbda4f2 100644
+--- a/tpde-llvm/src/LLVMCompilerBase.hpp
++++ b/tpde-llvm/src/LLVMCompilerBase.hpp
+@@ -289,6 +289,10 @@ struct LLVMCompilerBase : public LLVMCompiler,
+   // TODO(ts): check if it helps to check this
+   static bool cur_func_may_emit_calls() { return true; }
+ 
++  bool cur_func_calls_returns_twice() const {
++    return this->adaptor->func_calls_returns_twice;
++  }
++
+   SymRef cur_personality_func() const;
+ 
+   static bool try_force_fixed_assignment(IRValueRef) { return false; }
+diff --git a/tpde-llvm/test/lli/setjmp.ll b/tpde-llvm/test/lli/setjmp.ll
+new file mode 100644
+index 0000000..b905064
+--- /dev/null
++++ b/tpde-llvm/test/lli/setjmp.ll
+@@ -0,0 +1,64 @@
++; NOTE: Do not autogenerate
++; SPDX-FileCopyrightText: 2026 Contributors to TPDE <https://tpde.org>
++; SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++
++; RUN: tpde-lli %s | FileCheck %s
++
++; Values that are live at a setjmp must survive until the second return, even
++; if control flow alone makes them look dead in the block that calls longjmp.
++
++; CHECK: 10045
++; CHECK-NEXT: 36
++
++@buf = internal global [64 x i64] zeroinitializer, align 16
++@fmt = private constant [4 x i8] c"%d\0A\00"
++declare i32 @printf(ptr, ...)
++declare i32 @_setjmp(ptr) returns_twice
++declare void @longjmp(ptr, i32) noreturn
++declare i32 @abs(i32)
++define i32 @main(i32 %argc, ptr %argv) {
++  %x0 = call i32 @abs(i32 -1)
++  %x1 = call i32 @abs(i32 -2)
++  %x2 = call i32 @abs(i32 -3)
++  %x3 = call i32 @abs(i32 -4)
++  %x4 = call i32 @abs(i32 -5)
++  %x5 = call i32 @abs(i32 -6)
++  %x6 = call i32 @abs(i32 -7)
++  %x7 = call i32 @abs(i32 -8)
++  %r = call i32 @_setjmp(ptr @buf) returns_twice
++  %c = icmp ne i32 %r, 0
++  br i1 %c, label %catch, label %try
++catch:
++  %xs1 = add i32 %x0, %x1
++  %xs2 = add i32 %xs1, %x2
++  %xs3 = add i32 %xs2, %x3
++  %xs4 = add i32 %xs3, %x4
++  %xs5 = add i32 %xs4, %x5
++  %xs6 = add i32 %xs5, %x6
++  %xs7 = add i32 %xs6, %x7
++  call i32 (ptr, ...) @printf(ptr @fmt, i32 %xs7)
++  ret i32 0
++try:
++  %t0 = call i32 @abs(i32 -1000)
++  %t1 = call i32 @abs(i32 -1001)
++  %t2 = call i32 @abs(i32 -1002)
++  %t3 = call i32 @abs(i32 -1003)
++  %t4 = call i32 @abs(i32 -1004)
++  %t5 = call i32 @abs(i32 -1005)
++  %t6 = call i32 @abs(i32 -1006)
++  %t7 = call i32 @abs(i32 -1007)
++  %t8 = call i32 @abs(i32 -1008)
++  %t9 = call i32 @abs(i32 -1009)
++  %ts1 = add i32 %t0, %t1
++  %ts2 = add i32 %ts1, %t2
++  %ts3 = add i32 %ts2, %t3
++  %ts4 = add i32 %ts3, %t4
++  %ts5 = add i32 %ts4, %t5
++  %ts6 = add i32 %ts5, %t6
++  %ts7 = add i32 %ts6, %t7
++  %ts8 = add i32 %ts7, %t8
++  %ts9 = add i32 %ts8, %t9
++  call i32 (ptr, ...) @printf(ptr @fmt, i32 %ts9)
++  call void @longjmp(ptr @buf, i32 1)
++  unreachable
++}
+diff --git a/tpde/include/tpde/CompilerBase.hpp b/tpde/include/tpde/CompilerBase.hpp
+index cd6429d..b8677a9 100644
+--- a/tpde/include/tpde/CompilerBase.hpp
++++ b/tpde/include/tpde/CompilerBase.hpp
+@@ -138,6 +138,11 @@ struct CompilerBase {
+     /// can be converted into dynamic allocas, this is only valid after static
+     /// allocas were processed.
+     bool has_dynamic_alloca;
++    /// Whether freed stack slots may be given to other values. Cleared for
++    /// functions that call a function which can return twice (setjmp): a value
++    /// that is live at such a call can be read after the second return, which
++    /// liveness does not see, so its slot must keep its contents.
++    bool reuse_slots;
+     /// Whether the function is guaranteed to be a leaf function. Throughout the
+     /// entire function, the compiler may assume the absence of function calls.
+     bool is_leaf_function;
+@@ -373,6 +378,10 @@ public:
+   /// \name Stack Slots
+   /// @{
+ 
++  /// Whether the current function calls a function that can return twice
++  /// (e.g., setjmp). Derived compilers can shadow this.
++  static bool cur_func_calls_returns_twice() { return false; }
++
+   /// Allocate a static stack slot.
+   i32 allocate_stack_slot(u32 size);
+   /// Free a static stack slot.
+@@ -1158,6 +1167,8 @@ void CompilerBase<Adaptor, Derived, Config>::free_stack_slot(i32 slot,
+   if (size == 0) [[unlikely]] {
+     assert(slot == 0 && "unexpected slot for zero-sized stack-slot?");
+     // Do nothing.
++  } else if (!stack.reuse_slots) [[unlikely]] {
++    // Keep the slot's contents, see reuse_slots.
+   } else if (size <= 16) [[likely]] {
+     u32 free_list_idx = size == 1 ? 0 : 32 - util::cnt_lz<u32>(size - 1);
+     stack.fixed_free_lists[free_list_idx].push_back(slot);
+@@ -2337,6 +2348,7 @@ bool CompilerBase<Adaptor, Derived, Config>::compile_func(const IRFuncRef func,
+   // TODO: sort out the inconsistency about adaptor vs. compiler methods.
+   stack.has_dynamic_alloca = this->adaptor->cur_has_dynamic_alloca();
+   stack.is_leaf_function = !derived()->cur_func_may_emit_calls();
++  stack.reuse_slots = !derived()->cur_func_calls_returns_twice();
+   stack.generated_call = false;
+   stack.frame_used = false;
+ 
+-- 
+2.43.0
+
