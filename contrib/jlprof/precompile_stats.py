@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Statistics over all package images built in one precompile run, plus what-if scheduling simulation.
-usage: precompile_stats.py db.duckdb RUN MANIFEST [--ranked ranked.txt] [--csv images.csv] [--sim]"""
-import argparse, heapq, re, tomllib, duckdb, numpy as np, pandas as pd
+usage: precompile_stats.py db.duckdb RUN MANIFEST [--ranked ranked.txt] [--csv images.csv] [--sim --compiled DEPOT/compiled]"""
+import argparse, glob, heapq, os, re, subprocess, tomllib, duckdb, numpy as np, pandas as pd
 from phases import STAGES
 pd.set_option("display.width", 200, "display.max_columns", 30, "display.max_rows", 100, "display.float_format", lambda v: f"{v:.2f}")
 SERIAL = ["startup/exit", "load deps", "lowering+macros", "inference", "JIT", "run code", "image: emit IR", "image: serialize"]
@@ -52,9 +52,18 @@ def graph(manifest, pkgs):
     # ordering constraints between images that were actually built, ignoring self references
     return {p: {d for d in close(p) if d in pkgs and d != p} for p in pkgs}
 
-def simulate(jobs, deps, P, policy="fcfs", overlap=False):
+def shard_counts(compiled):
+    """package -> number of codegen shards its image was split into"""
+    out = {}
+    for d in glob.glob(f"{compiled}/v*/*"):
+        so = sorted(glob.glob(f"{d}/*.so"), key=os.path.getsize)
+        if so: out[os.path.basename(d)] = len(set(re.findall(r"\bjl_fvar_ptrs\w*", subprocess.run(["nm", so[-1]], capture_output=True, text=True).stdout)))
+    return out
+
+def simulate(jobs, deps, P, rng, policy="random", overlap=False):
     """List scheduling on P cores. job = (serial_before, [codegen shards], serial_after).
-    Every running job holds one core; idle cores go to jobs with unclaimed shards, by `policy`."""
+    Processes start in critical-path order. Every running job holds one core; idle cores go to a job with
+    unclaimed shards: any one ("random": the jobserver is a race) or the one with the longest path below it."""
     users = {p: [] for p in jobs}; missing = {p: len(deps[p]) for p in jobs}
     for p in jobs:
         for d in deps[p]: users[d].append(p)
@@ -73,7 +82,7 @@ def simulate(jobs, deps, P, policy="fcfs", overlap=False):
             progress = False
             # new processes start before surplus codegen threads, as in base/precompilation.jl
             open_ = [p for p in shards if shards[p]]
-            pick = min(open_, key=(lambda p: -H[p]) if policy == "critical" else (lambda p: order[p])) if open_ else None
+            pick = min(open_, key=(lambda p: -H[p]) if policy == "critical" else (lambda p: rng.random())) if open_ else None
             if ready and not (policy == "critical" and pick is not None and -H[pick] < ready[0][0]):
                 _, p = heapq.heappop(ready); free -= 1; order[p] = t; progress = True; push(jobs[p][0], "serial", p)
                 if overlap and jobs[p][1]:  # codegen of finished methods can start during the workload
@@ -101,7 +110,7 @@ def simulate(jobs, deps, P, policy="fcfs", overlap=False):
     return t
 
 def main():
-    ap = argparse.ArgumentParser(); ap.add_argument("db"); ap.add_argument("run"); ap.add_argument("manifest"); ap.add_argument("--ranked"); ap.add_argument("--csv"); ap.add_argument("--sim", action="store_true")
+    ap = argparse.ArgumentParser(); ap.add_argument("db"); ap.add_argument("run"); ap.add_argument("manifest"); ap.add_argument("--ranked"); ap.add_argument("--csv"); ap.add_argument("--sim", action="store_true"); ap.add_argument("--compiled", help="compiled/ directory of the run, for shard counts"); ap.add_argument("--reps", type=int, default=20)
     A = ap.parse_args(); db = duckdb.connect(A.db, read_only=True); I = images(db, A.run)
     wall, hz = db.execute("SELECT wall_s, hz FROM runs WHERE run=?", [A.run]).fetchone()
     if A.ranked:
@@ -123,22 +132,36 @@ def main():
     small = I[I.cpu < I.cpu.quantile(.25)]; print(f"\nfixed cost: cheapest quartile of images averages {small.cpu.mean() * 1000:.0f} ms CPU; x {len(I)} images = {small.cpu.mean() * len(I):.0f}s ({100 * small.cpu.mean() * len(I) / I.cpu.sum():.0f}% of all CPU)")
     if not A.sim: return
     deps = graph(A.manifest, set(I.pkg)); K = I.drop_duplicates("pkg").set_index("pkg")
-    def jobs(scale={}):
+    n4 = shard_counts(A.compiled) if A.compiled else {}
+    per_shard = max(K["image: codegen"].get(p, 0) / n for p, n in n4.items() if n > 4) if any(n > 4 for n in n4.values()) else 13.0
+    print(f"\nshards: {pd.Series(n4).value_counts().to_dict()} (count -> images); a full shard is up to {per_shard:.0f}s of CPU")
+    def jobs(P, rng, scale={}):
         J = {}
         for p, r in K.iterrows():
-            ser = sum(r[s] * scale.get(s, 1.0) for s in SERIAL); w = r["image: codegen"] * scale.get("image: codegen", 1.0)
-            n = max(int(r.cg_threads or 0) if r.cg_threads == r.cg_threads else 0, 1, int(np.ceil(w / 1.5)))
-            J[p] = (ser, [w / n] * n if w > 0.02 else [], (r["link_wall"] * scale.get("link", 1.0) + 0.02))
+            noise = rng.lognormal(0, 0.1); ser = noise * sum(r[s] * scale.get(s, 1.0) for s in SERIAL); w = noise * r["image: codegen"]
+            # compute_image_shard_count: at least one shard per thread if there is enough work, else by maximum size
+            n = max(int(np.ceil(w / per_shard)), min(P, int(w / 0.5)), 1)
+            if P == 4 and p in n4: n = max(n4[p], 1)
+            part = rng.dirichlet(np.full(n, 20.0)) if n > 1 else np.ones(1)  # shards are not perfectly balanced
+            J[p] = (ser, list(w * scale.get("image: codegen", 1.0) * part) if w > 0.02 else [], r["link_wall"] * scale.get("link", 1.0) + 0.02)
         return J
-    base = {P: simulate(jobs(), deps, P) for P in (4, 8, 16, 32, 64)}
-    print("\nsimulated wall (s) by core count:", {k: round(v, 1) for k, v in base.items()}, f"| measured on 4 cores: {wall:.0f}")
+    REPS, cores = A.reps, (4, 8, 16, 32)
+    def run(P, sc={}, jll_free=False, **kw):
+        out = []
+        for k in range(REPS):
+            J = jobs(P, np.random.default_rng(k), sc)  # same noise for every variant: paired comparison
+            if jll_free: J = {p: (0.0, [], 0.0) if p.endswith("_jll") else j for p, j in J.items()}
+            out.append(simulate(J, deps, P, np.random.default_rng(1000 + k), **kw))
+        return np.array(out)
+    base = {P: run(P) for P in cores}
+    print("\nsimulated wall (s), mean +- sd:", ", ".join(f"{P} cores {v.mean():.0f}+-{v.std():.0f}" for P, v in base.items()), f"| measured on 4 cores: {wall:.0f}")
     rows = []
     for name, sc, kw in [(f"{s} 2x faster", {s: .5}, {}) for s in SERIAL + ["image: codegen", "link"]] + [
             ("codegen threads go to critical path first", {}, dict(policy="critical")), ("codegen overlaps workload", {}, dict(overlap=True)),
-            ("both of the above", {}, dict(policy="critical", overlap=True)), ("fixed cost: JLL images free", "jll", {})]:
-        J = jobs({} if sc == "jll" else sc)
-        if sc == "jll": J = {p: (0.0, [], 0.0) if p.endswith("_jll") else j for p, j in J.items()}
-        rows.append([name] + [100 * (1 - simulate(J, deps, P, **kw) / base[P]) for P in base])
-    print("\nwhat-if: % wall time saved, by core count\n", pd.DataFrame(rows, columns=["change"] + [f"{P} cores" for P in base]).to_string(index=False))
+            ("both of the above", {}, dict(policy="critical", overlap=True)), ("JLL images free", {}, dict(jll_free=True))]:
+        row = [name]
+        for P in cores: g = 100 * (1 - run(P, sc, **kw) / base[P]); row.append(f"{g.mean():5.1f} +-{1.96 * g.std() / REPS ** .5:4.1f}")
+        rows.append(row)
+    print("\nwhat-if: % wall time saved (mean +- 95% CI of the mean), by core count\n", pd.DataFrame(rows, columns=["change"] + [f"{P} cores" for P in cores]).to_string(index=False))
 
 if __name__ == "__main__": main()

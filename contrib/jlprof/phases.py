@@ -48,7 +48,7 @@ def stage(funcs):
     if any(map(_OUT, fs)) or any(map(_EMIT, fs)): return "image: emit IR" if any(map(_EMIT, fs)) else "image: serialize"
     if "ObjCache::writerThread()" in fs: return "objcache writer"
     if any(f.startswith(("jl_parallel_gc", "jl_concurrent_gc")) for f in fs): return "gc threads"
-    if "include_package_for_output" in fs:
+    if "include_package_for_output" in fs or "start_task" in fs:  # workloads often run in their own Tasks
         for f in funcs:  # leaf first
             for n, m in _INNER:
                 if m(f): return n
