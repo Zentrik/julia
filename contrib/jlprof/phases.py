@@ -4,6 +4,7 @@ RULES = [(p, re.compile(r)) for p, r in [
     ("gc", r"^(_?jl_gc_collect|gc_mark_\w+|gc_sweep_\w+|jl_(parallel|concurrent)_gc_\w+|gc_drain\w*)$"),
     ("objcache", r"ObjCache|^mdb_"),
     ("jit link", r"llvm::jitlink::|llvm::orc::(ObjectLinkingLayer|JITDylib|ExecutionSession)|JLJITLinkMemoryManager|JITLink"),
+    ("tpde", r"tpde::|tpde_llvm::|emitTPDE"),
     ("llvm machine codegen", r"llvm::(MachineFunctionPass::runOnFunction|SelectionDAGISel|MachineFunctionPassManager|AsmPrinter|FPPassManager::runOnFunction|legacy::PassManager)"),
     ("llvm opt", r"^llvm::(PassManager<|detail::PassModel<|ModuleToFunctionPassAdaptor|FunctionToLoopPassAdaptor)|^NewPM::run|optimizeModule|add_output_impl.*opt"),
     ("llvm module split/IO", r"^llvm::(CloneModule|WriteBitcode\w*|parseBitcodeFile|getLazyBitcodeModule|Linker::|IRMover|GlobalDCE|lto::)|multiversioning|materializePreserved|serializeModule"),
