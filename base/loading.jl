@@ -3934,13 +3934,13 @@ end
 
 # protects against PkgId and UUID being imported and losing Base prefix
 _pkg_str(_pkg::PkgId) = (_pkg.uuid === nothing) ? "Base.PkgId($(repr(_pkg.name)))" : "Base.PkgId(Base.UUID(\"$(_pkg.uuid)\"), $(repr(_pkg.name)))"
-_pkg_str(_pkg::Vector) = _vector_str(eltype(_pkg), join(map(_pkg_str, _pkg), ","))
+_pkg_str(_pkg::Vector) = _vector_str(sprint(show, eltype(_pkg); context = :module=>nothing), join(map(_pkg_str, _pkg), ","))
 _pkg_str(_pkg::Pair{PkgId}) = _pkg_str(_pkg.first) * " => " * repr(_pkg.second)
 _pkg_str(_pkg::Nothing) = "nothing"
 
 # `T[a, b, ...]` calls a method that is specialized on the number of elements, which the
 # worker would have to compile. `Any[...]` is not specialized.
-_vector_str(T::Type, elements::String) = "Vector{" * sprint(show, T; context = :module=>nothing) * "}(Any[" * elements * "])"
+_vector_str(T::String, elements::String) = "Vector{" * T * "}(Any[" * elements * "])"
 
 # Every PkgId is spelled once and referred to by index, which keeps this short to parse.
 function _preresolved_str(entries::Vector{PreresolvedPkg})
@@ -3960,11 +3960,11 @@ function _preresolved_str(entries::Vector{PreresolvedPkg})
             print(io, "nothing")
         else
             pairs = String[repr(ext) * "=>" * idxs(triggers) for (ext, triggers) in exts]
-            print(io, _vector_str(Pair{String,Vector{PkgId}}, join(pairs, ",")))
+            print(io, _vector_str("Base.Pair{String,Vector{Base.PkgId}}", join(pairs, ",")))
         end
         print(io, "),\n")
     end
-    return "let P = " * _pkg_str(ids) * ", V = Vector{Base.PkgId}\n" * _vector_str(PreresolvedPkg, "\n" * String(take!(io))) * "\nend"
+    return "let P = " * _pkg_str(ids) * ", V = Vector{Base.PkgId}\n" * _vector_str("Base.PreresolvedPkg", "\n" * String(take!(io))) * "\nend"
 end
 
 const PRECOMPILE_TRACE_COMPILE = Ref{String}()
