@@ -320,8 +320,9 @@ static GlobalVariable *emit_plt_thunk(
             // Ref https://bugs.llvm.org/show_bug.cgi?id=47058
             // LLVM, as of 10.0.1 emits wrong/worse code when musttail is set
             // Apple silicon macs give an LLVM ERROR if musttail is set here #44107.
+            // TPDE rejects the whole module for a `musttail` call, so only hint at it there.
             if (!attrs.hasAttrSomewhere(Attribute::ByVal))
-                ret->setTailCallKind(CallInst::TCK_MustTail);
+                ret->setTailCallKind(jl_tpde_enabled() ? CallInst::TCK_Tail : CallInst::TCK_MustTail);
         }
         if (functype->getReturnType() == getVoidTy(irbuilder.getContext())) {
             irbuilder.CreateRetVoid();
