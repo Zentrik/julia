@@ -33,7 +33,7 @@ using u64 = unsigned long long; using i64 = long long; using u32 = unsigned;
 
 // ---- unwinding ----------------------------------------------------------------------
 // DWARF numbering: 3=rbx 6=rbp 7=rsp 12..15 16=ra
-struct Rule { enum K : char { SAME, CFA_OFF, UNDEF } k = SAME; int off = 0; };
+struct Rule { enum K : char { SAME, CFA_OFF, REG_OFF, UNDEF } k = SAME; char reg = 0; int off = 0; };
 struct Row {
     bool ok = false;
     std::vector<Dwarf_Op> cfa;
@@ -61,6 +61,9 @@ struct Dso {
                 Dwarf_Op mem[3], *o; size_t m;
                 if (dwarf_frame_register(f, i, mem, &o, &m)) { R.r[i].k = Rule::UNDEF; continue; }
                 if (m == 0) R.r[i].k = o == mem ? Rule::UNDEF : Rule::SAME;
+                // functions with a realigned stack: DW_CFA_expression(breg), after the CFA that libdw pushes
+                else if (m == 2 && o[0].atom == DW_OP_call_frame_cfa && o[1].atom >= DW_OP_breg0 && o[1].atom <= DW_OP_breg16)
+                    R.r[i] = {Rule::REG_OFF, (char)(o[1].atom - DW_OP_breg0), (int)(i64)o[1].number};
                 else if (o[0].atom == DW_OP_call_frame_cfa) {
                     R.r[i].k = Rule::CFA_OFF;
                     if (m > 1 && o[1].atom == DW_OP_plus_uconst) R.r[i].off = (int)(i64)o[1].number;
@@ -182,7 +185,8 @@ static int do_stack(const stack_event *e, End &end) {
                 if (R.r[16].k != Rule::CFA_OFF) break;  // ra undefined: outermost frame
                 bool bad = false;
                 for (int i : {3, 6, 12, 13, 14, 15, 16})
-                    if (R.r[i].k == Rule::CFA_OFF && !m.rd(cfa + R.r[i].off, n.r[i]) && i == 16) bad = true;
+                    if (R.r[i].k == Rule::REG_OFF) m.rd(g.r[(int)R.r[i].reg] + R.r[i].off, n.r[i]);
+                    else if (R.r[i].k == Rule::CFA_OFF && !m.rd(cfa + R.r[i].off, n.r[i]) && i == 16) bad = true;
                 if (bad) { end = TRUNC; break; }
                 n.r[7] = cfa;
             }
