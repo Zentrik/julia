@@ -32,7 +32,3 @@ Compiled with `clang -O1 -fPIC -S -emit-llvm` and then `tpde-llc`, the second li
 **Open question:** is this the right level, or should the analyzer extend liveness instead, or TPDE just reject such functions?
 
 **Tested:** `check-tpde` passes on x86-64 with LLVM 23.1. The new `lli/setjmp.ll` prints 3018 instead of 36 without the change.
-
-🤖 Generated with [Claude Code](https://claude.com/claude-code)
-
-https://claude.ai/code/session_01SRs8kzTMLmNXjnXzTgMXvp

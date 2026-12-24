@@ -9,7 +9,3 @@
 **Alternative:** Julia could stop emitting the attribute on `i128`.
 
 **Tested:** `check-tpde` passes on x86-64 with LLVM 23.1.
-
-🤖 Generated with [Claude Code](https://claude.com/claude-code)
-
-https://claude.ai/code/session_01SRs8kzTMLmNXjnXzTgMXvp

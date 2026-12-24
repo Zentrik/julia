@@ -13,7 +13,3 @@
 **Open question:** would a hook for embedders to supply their own `CCAssigner` be a better fit? Failing both, Julia can turn `swiftcc` off, at the cost of a different ABI for TPDE builds.
 
 **Tested:** `check-tpde` passes on x86-64 with LLVM 23.1. Caller and callee objects from TPDE, LLVM `-O0` and LLVM `-O2` were linked in all nine combinations and gave identical output.
-
-🤖 Generated with [Claude Code](https://claude.com/claude-code)
-
-https://claude.ai/code/session_01SRs8kzTMLmNXjnXzTgMXvp
