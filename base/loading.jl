@@ -4945,13 +4945,13 @@ end
 function get_preferences_blob()
     isempty(COMPILETIME_PREFERENCES) && return ""
     observed = Dict{String, Any}()
-    unset = Dict{String, Any}()
+    unset = Dict{String, Set{Any}}()
     for (uuid, pref_keys) in COMPILETIME_PREFERENCES
         uuid_prefs = get_preferences(uuid)
         uuid_str = string(uuid)
         for key in pref_keys
             if haskey(uuid_prefs, key)
-                uuid_observed = get!(Dict{String, Any}, observed, uuid_str)
+                uuid_observed = get!(Dict{String, Any}, observed, uuid_str)::Dict{String, Any}
                 uuid_observed[key] = uuid_prefs[key]
             else
                 # preferences that were not set are tracked in a
@@ -4961,11 +4961,10 @@ function get_preferences_blob()
             end
         end
     end
-    for (uuid, uuid_unset) in pairs(unset)
-        unset[uuid] = sort!(collect(uuid_unset))
-    end
     if !isempty(unset)
-        observed["unset"] = unset
+        # Give `sort!` a known type: a package that adds a method to it would invalidate
+        # this function otherwise.
+        observed["unset"] = Dict{String, Any}(uuid => sort!(collect(uuid_unset)) for (uuid, uuid_unset) in unset)
     end
     buf = IOBuffer()
     TOML.Printer.print(buf, observed; sorted=true)
