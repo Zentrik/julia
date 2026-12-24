@@ -61,6 +61,13 @@
 #define JL_USE_JITLINK
 #endif
 
+// Platforms where the JIT uses the small code model.  On x86_64 this needs JITLink, and it
+// is only used for ELF.
+#if defined(_CPU_AARCH64_) || (defined(_CPU_X86_64_) && defined(JL_USE_JITLINK) && \
+                               !defined(_OS_WINDOWS_) && !defined(_OS_DARWIN_))
+#define JL_JIT_SMALL_CODE_MODEL
+#endif
+
 # include <llvm/ExecutionEngine/Orc/ObjectLinkingLayer.h>
 # include <llvm/ExecutionEngine/RTDyldMemoryManager.h>
 # include <llvm/ExecutionEngine/Orc/RTDyldObjectLinkingLayer.h>

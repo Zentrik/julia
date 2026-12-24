@@ -9819,7 +9819,7 @@ static jl_llvm_functions_t
 
     // Add strong stack protection for debug builds only when using the large code model,
     // otherwise LLVM might try to relocate the stack canary out of range (see e.g. #59303)
-#if defined(JL_DEBUG_BUILD) && !defined(_CPU_AARCH64_)
+#if defined(JL_DEBUG_BUILD) && !defined(JL_JIT_SMALL_CODE_MODEL)
     FnAttrs.addAttribute(Attribute::StackProtectStrong);
 #endif
 

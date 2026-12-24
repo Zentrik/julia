@@ -1484,15 +1484,16 @@ namespace {
         }
         // Allocate a target...
         std::optional<CodeModel::Model> codemodel =
-#ifdef _P64
+#if defined(JL_JIT_SMALL_CODE_MODEL)
+            // JITLink adds a GOT and stubs for symbols that are out of range.
+            CodeModel::Small;
+#elif defined(_P64)
             // Make sure we are using the large code model on 64bit
             // Let LLVM pick a default suitable for jitting on 32bit
             CodeModel::Large;
 #else
             std::nullopt;
 #endif
-        if (TheTriple.isAArch64())
-            codemodel = CodeModel::Small;
         // Generate simpler code for JIT
         Reloc::Model relocmodel = Reloc::Static;
         if (TheTriple.isRISCV()) {
@@ -1500,6 +1501,11 @@ namespace {
             // both load external addresses indirectly.
             relocmodel = Reloc::PIC_;
         }
+#if defined(JL_JIT_SMALL_CODE_MODEL) && defined(_CPU_X86_64_)
+        // With static relocation, the small code model assumes that everything in the same
+        // object is in the low 2 GiB of the address space.
+        relocmodel = Reloc::PIC_;
+#endif
         auto optlevel = CodeGenOptLevelFor(jl_options.opt_level);
         auto TM = TheTarget->createTargetMachine(
                 TheTriple,
