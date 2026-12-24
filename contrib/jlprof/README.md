@@ -53,3 +53,5 @@ Times are ns since the start of the run. JIT frames are shown as `[jit]`.
 - `separate_installs.py images.csv ENVDIR [PACKAGE...]` simulates installing each package of an environment on its own.
 - `workloads/loop_kernels.jl` times small loops, to check that a cheaper compiler setting (for example
   `JULIA_LLVM_ARGS=-disable-lsr`) does not make code slower.
+- `replay_scheduler.jl images.csv CORES SCALE` runs the real precompile scheduler with builds that only sleep, as if the
+  machine had CORES cores. Replaying a run for the 4 cores it was measured on gave 530 s, against 500 s in reality.
