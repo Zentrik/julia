@@ -8,10 +8,10 @@ To get there I needed four patches to TPDE. **They are vibe-coded: an LLM wrote 
 
 | | Problem | Importance for Julia | Sketch (without tests) |
 |---|---|---|---|
-| 1 | `setjmp` miscompile | **Blocker**, and affects C too | [PR](LINK_RETURNS_TWICE), +25 lines |
-| 2 | No `swiftcc` | **High**, but there is a workaround | [PR](LINK_SWIFTCC), +107 lines |
-| 3 | No `llvm.minimum`/`maximum` | Medium, causes fallbacks | [PR](LINK_MINIMUM), +12 lines |
-| 4 | `zeroext`/`signext` on `i128` arguments rejected | Medium, causes fallbacks | [PR](LINK_I128), +4 lines |
+| 1 | `setjmp` miscompile | **Blocker**, and affects C too | [PR](https://github.com/Zentrik/tpde/pull/1), +25 lines |
+| 2 | No `swiftcc` | **High**, but there is a workaround | [PR](https://github.com/Zentrik/tpde/pull/2), +107 lines |
+| 3 | No `llvm.minimum`/`maximum` | Medium, causes fallbacks | [PR](https://github.com/Zentrik/tpde/pull/3), +12 lines |
+| 4 | `zeroext`/`signext` on `i128` arguments rejected | Medium, causes fallbacks | [PR](https://github.com/Zentrik/tpde/pull/4), +4 lines |
 
 **1. Values live across `setjmp` can be overwritten.** Liveness has no edge from `longjmp` back to `setjmp`, so a stack slot can be reused while the second return still needs it. Julia's `try`/`catch` is built on `setjmp`, so this crashed our GC. It also happens with plain C on current master (0f48fc6):
 
