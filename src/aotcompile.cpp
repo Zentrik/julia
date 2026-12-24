@@ -661,21 +661,11 @@ static void *aot_emit_native(jl_array_t *codeinfos, LLVMOrcThreadSafeModuleRef l
                              const jl_cgparams_t *cgparams, int external_linkage,
                              const jl_aot_params_t &params) JL_CANSAFEPOINT;
 
-// this builds the object file portion of the sysimage files for fast startup
-// `external_linkage` create linkages between pkgimages.
-// `foreign_link_policy` lists the foreign calls to link natively, as svec(owner, k, symbol, mode)
-// with mode `:dynamic` or `:static`. Other foreign calls are looked up at runtime.
-extern "C" JL_DLLEXPORT_CODEGEN
-void *jl_create_native_impl(jl_array_t *codeinfos, int external_linkage, int reuse_method_roots,
-                            jl_array_t *foreign_link_policy)
+static void internalize_code(jl_native_code_desc_t &data)
 {
-    uint64_t start = jl_typeinf_timing_begin();
-    auto data = (jl_native_code_desc_t *)aot_emit_native(codeinfos, NULL, NULL, external_linkage ? 1 : 0,
-                                                         {reuse_method_roots, foreign_link_policy});
-
     // move everything inside, now that we've merged everything
     // (before adding the exported headers)
-    data->TSM_ref->withModuleDo([&](Module &M) {
+    data.TSM_ref->withModuleDo([&](Module &M) {
         auto TT = Triple(M.getTargetTriple());
         Function *juliapersonality_func = nullptr;
         if (TT.isOSWindows() && TT.getArch() == Triple::x86_64) {
@@ -709,7 +699,20 @@ void *jl_create_native_impl(jl_array_t *codeinfos, int external_linkage, int reu
             }
         }
     });
+}
 
+// this builds the object file portion of the sysimage files for fast startup
+// `external_linkage` create linkages between pkgimages.
+// `foreign_link_policy` lists the foreign calls to link natively, as svec(owner, k, symbol, mode)
+// with mode `:dynamic` or `:static`. Other foreign calls are looked up at runtime.
+extern "C" JL_DLLEXPORT_CODEGEN
+void *jl_create_native_impl(jl_array_t *codeinfos, int external_linkage, int reuse_method_roots,
+                            jl_array_t *foreign_link_policy)
+{
+    uint64_t start = jl_typeinf_timing_begin();
+    auto data = (jl_native_code_desc_t *)aot_emit_native(codeinfos, NULL, NULL, external_linkage ? 1 : 0,
+                                                         {reuse_method_roots, foreign_link_policy});
+    internalize_code(*data);
     jl_typeinf_timing_end(start, 0);
     return data;
 }
@@ -1106,10 +1109,11 @@ static void injectCRTAlias(Module &M, StringRef name, StringRef alias, FunctionT
 }
 
 // See src/processor.h for documentation about this table. Corresponds to jl_image_shard_t.
-static GlobalVariable *emit_shard_table(Module &M, Type *T_size, Type *T_psize, unsigned threads) {
+static GlobalVariable *emit_shard_table(Module &M, Type *T_size, Type *T_psize, ArrayRef<std::string> suffixes) {
+    unsigned threads = suffixes.size();
     SmallVector<Constant *, 0> tables(sizeof(jl_image_shard_t) / sizeof(void *) * threads);
     for (unsigned i = 0; i < threads; i++) {
-        auto suffix = "_" + std::to_string(i);
+        auto &suffix = suffixes[i];
         auto create_gv = [&](StringRef name, bool constant) {
             auto gv = new GlobalVariable(M, T_size, constant,
                                          GlobalValue::ExternalLinkage, nullptr, name + suffix);
@@ -2261,21 +2265,12 @@ static unsigned compute_image_shard_count(const ModuleInfo &info, unsigned worke
 
 jl_emission_params_t default_emission_params = { 1 };
 
-static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fname,
-                           const char *unopt_bc_fname, const char *obj_fname,
-                           const char *asm_fname, ios_t *z, uint32_t checksum,
-                           const char *unpack_func, jl_emission_params_t *params,
-                           Module &dataM)
+static std::unique_ptr<TargetMachine> create_image_target_machine(Triple TheTriple)
 {
-    // `data` is deleted when the text outputs finish compiling, well before
-    // the metadata module is built, so take what the coverage table needs now.
-    auto coverage_entries = std::move(data->jl_coverage_entries);
-
     // We don't want to use MCJIT's target machine because
     // it uses the large code model and we may potentially
     // want less optimizations there.
     // make sure to emit the native object format, even if FORCE_ELF was set in codegen
-    Triple TheTriple = data->out->TargetTriple;
     if (TheTriple.isOSWindows()) {
         TheTriple.setObjectFormat(Triple::COFF);
     } else if (TheTriple.isOSDarwin()) {
@@ -2302,7 +2297,7 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
     std::string Features = jl_ExecutionEngine->getTargetFeatureString().str();
     if (TheTriple.isRISCV())
         Features += ",+relax"; // provide the optimization for functions which themselves don't have a target string
-    std::unique_ptr<TargetMachine> SourceTM(
+    std::unique_ptr<TargetMachine> TM(
         jl_ExecutionEngine->getTarget().createTargetMachine(
             TheTriple,
             jl_ExecutionEngine->getTargetCPU(),
@@ -2312,7 +2307,33 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
             CMModel,
             CodeGenOptLevelFor(jl_options.opt_level) // respect the command-line -O flag
             ));
-    fixupTM(*SourceTM);
+    fixupTM(*TM);
+    return TM;
+}
+
+// let the compiler know we are going to internalize a copy of this,
+// if it has a current usage with ExternalLinkage
+static void hide_small_typeof(Module &M)
+{
+    if (GlobalVariable *GV = M.getGlobalVariable("jl_small_typeof")) {
+        GV->setVisibility(GlobalValue::HiddenVisibility);
+        GV->setDSOLocal(true);
+        GV->setDLLStorageClass(GlobalValue::DLLStorageClassTypes::DefaultStorageClass);
+    }
+}
+
+static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fname,
+                           const char *unopt_bc_fname, const char *obj_fname,
+                           const char *asm_fname, ios_t *z, uint32_t checksum,
+                           const char *unpack_func, jl_emission_params_t *params,
+                           Module &dataM)
+{
+    // `data` is deleted when the text outputs finish compiling, well before
+    // the metadata module is built, so take what the coverage table needs now.
+    auto coverage_entries = std::move(data->jl_coverage_entries);
+
+    std::unique_ptr<TargetMachine> SourceTM = create_image_target_machine(data->out->TargetTriple);
+    Triple TheTriple = SourceTM->getTargetTriple();
     auto DL = jl_create_datalayout(*SourceTM);
     std::string StackProtectorGuard = dataM.getStackProtectorGuard().str();
     unsigned OverrideStackAlignment = dataM.getOverrideStackAlignment();
@@ -2444,34 +2465,22 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
             ngvars = data->jl_sysimg_gvars.size();
             emit_table(dataM, data->jl_sysimg_gvars, "jl_gvars", T_psize);
             emit_table(dataM, data->jl_sysimg_fvars, "jl_fvars", T_psize);
-            SmallVector<uint32_t, 0> idxs;
-            idxs.resize(data->jl_sysimg_gvars.size());
+            auto emit_idxs = [&](ArrayRef<uint32_t> idxs, const Twine &name) {
+                auto init = ConstantDataArray::get(Context, idxs);
+                auto GV = new GlobalVariable(dataM, init->getType(), true,
+                                             GlobalVariable::ExternalLinkage, init, name);
+                GV->setVisibility(GlobalValue::HiddenVisibility);
+                GV->setDSOLocal(true);
+            };
+            SmallVector<uint32_t, 0> idxs(ngvars);
             std::iota(idxs.begin(), idxs.end(), 0);
-            auto gidxs = ConstantDataArray::get(Context, idxs);
-            auto gidxs_var = new GlobalVariable(dataM, gidxs->getType(), true,
-                                                GlobalVariable::ExternalLinkage,
-                                                gidxs, "jl_gvar_idxs");
-            gidxs_var->setVisibility(GlobalValue::HiddenVisibility);
-            gidxs_var->setDSOLocal(true);
-            idxs.clear();
-            idxs.resize(data->jl_sysimg_fvars.size());
+            emit_idxs(idxs, "jl_gvar_idxs");
+            idxs.resize(nfvars);
             std::iota(idxs.begin(), idxs.end(), 0);
-            auto fidxs = ConstantDataArray::get(Context, idxs);
-            auto fidxs_var = new GlobalVariable(dataM, fidxs->getType(), true,
-                                                GlobalVariable::ExternalLinkage,
-                                                fidxs, "jl_fvar_idxs");
-            fidxs_var->setVisibility(GlobalValue::HiddenVisibility);
-            fidxs_var->setDSOLocal(true);
+            emit_idxs(idxs, "jl_fvar_idxs");
             dataM.addModuleFlag(Module::Error, "julia.mv.suffix", MDString::get(Context, "_0"));
 
-            // let the compiler know we are going to internalize a copy of this,
-            // if it has a current usage with ExternalLinkage
-            auto jl_small_typeof_copy = dataM.getGlobalVariable("jl_small_typeof");
-            if (jl_small_typeof_copy) {
-                jl_small_typeof_copy->setVisibility(GlobalValue::HiddenVisibility);
-                jl_small_typeof_copy->setDSOLocal(true);
-                jl_small_typeof_copy->setDLLStorageClass(GlobalValue::DLLStorageClassTypes::DefaultStorageClass);
-            }
+            hide_small_typeof(dataM);
         }
 
     };
@@ -2534,7 +2543,10 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
             auto target_ids = new GlobalVariable(metadataM, value->getType(), true,
                                         GlobalVariable::InternalLinkage,
                                         value, "jl_dispatch_target_ids");
-            auto shard_table = emit_shard_table(metadataM, T_size, T_psize, shards);
+            SmallVector<std::string, 0> suffixes;
+            for (unsigned i = 0; i < shards; i++)
+                suffixes.push_back("_" + std::to_string(i));
+            auto shard_table = emit_shard_table(metadataM, T_size, T_psize, suffixes);
             auto ptls = emit_ptls_table(metadataM, T_size, T_ptr);
             auto header = emit_image_header(metadataM, shards, nfvars, ngvars);
             auto AT = ArrayType::get(T_size, sizeof(jl_small_typeof) / sizeof(void*));
