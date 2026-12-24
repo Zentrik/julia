@@ -1802,6 +1802,28 @@ static auto serializeModule(const Module &M) {
     return ClonedModuleBuffer;
 }
 
+// While this is alive, reading bitcode does not upgrade its debug info. The upgrade runs the
+// verifier over the whole module, which is wasted on bitcode this process has just written.
+class SkipDebugInfoUpgrade {
+#ifdef NDEBUG
+    cl::opt<bool> *Opt;
+    bool Old;
+public:
+    SkipDebugInfoUpgrade() JL_NOTSAFEPOINT
+        : Opt(static_cast<cl::opt<bool>*>(cl::getRegisteredOptions().lookup("disable-auto-upgrade-debug-info"))),
+          Old(Opt && *Opt)
+    {
+        if (Opt)
+            *Opt = true;
+    }
+    ~SkipDebugInfoUpgrade() JL_NOTSAFEPOINT
+    {
+        if (Opt)
+            *Opt = Old;
+    }
+#endif
+};
+
 // Modules are deserialized lazily by LLVM, to avoid deserializing
 // unnecessary functions. We take advantage of this by serializing
 // the entire module once, then deleting the bodies of functions
@@ -2073,6 +2095,7 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, Stri
     // token as soon as its thread runs out of work.
     {
         JL_TIMING(NATIVE_AOT, NATIVE_Opt);
+        [[maybe_unused]] SkipDebugInfoUpgrade skip_upgrade;
         std::atomic<unsigned> next_partition{0};
         std::mutex pool_mutex; // guards held_tokens and live_threads
         unsigned held_tokens = 0;
