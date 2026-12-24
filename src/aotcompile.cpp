@@ -48,6 +48,7 @@
 using namespace llvm;
 
 #include <atomic>
+#include <condition_variable>
 #include <mutex>
 
 #include "jitlayers.h"
@@ -157,6 +158,10 @@ static void addComdat(GlobalValue *G, Triple &T)
     }
 }
 
+namespace {
+struct early_image_code_t;
+}
+
 typedef struct {
     orc::ThreadSafeModule TSM;
     orc::ThreadSafeModule *TSM_ref;
@@ -172,6 +177,8 @@ typedef struct {
     // coverage counters emitted into the image: (file, line, flags, symbol),
     // serialized as the `jl_image_coverage` table
     SmallVector<std::tuple<std::string, int32_t, uint32_t, std::string>, 0> jl_coverage_entries;
+    // the part of the image that was compiled early, if any
+    std::shared_ptr<early_image_code_t> early;
 } jl_native_code_desc_t;
 
 extern "C" JL_DLLEXPORT_CODEGEN
@@ -651,11 +658,50 @@ static bool isHelper(const Function &F)
 }
 
 namespace {
+// Code of a package image that is compiled while the package is still being loaded (see
+// jl_compile_image_code_early). It becomes a shard of the image. It calls other code of the
+// image through slots, which are defined when the rest of the image is emitted, so it does not
+// matter whether, or how, that code is compiled.
+struct early_shard_t {
+    std::string name; // the suffix of the symbols it defines
+    jl_native_code_desc_t data; // the module is deleted once it is compiled
+    SmallVector<std::tuple<jl_code_instance_t *, jl_invoke_api_t, std::string>, 0> slots;
+    SmallVector<char, 0> obj;
+    // number of functions, and where its functions and values start in the tables of the image
+    uint32_t nfvars, first_fvar, first_value, first_external;
+};
+
+struct early_image_code_t {
+    struct function_t {
+        early_shard_t *shard;
+        jl_invoke_api_t api;
+        std::string specptr;
+    };
+    DenseMap<jl_code_instance_t *, function_t> functions;
+
+    std::mutex mutex; // guards the fields below
+    std::condition_variable cond;
+    std::vector<std::unique_ptr<early_shard_t>> shards;
+    size_t next = 0; // the first shard that no thread has claimed
+    bool finished = false; // whether no more shards will be added
+    std::vector<uv_thread_t> threads;
+    JobserverClient jobserver;
+
+    ~early_image_code_t() { finish(true); }
+    void add(std::unique_ptr<early_shard_t> shard);
+    bool compile_next(std::unique_lock<std::mutex> &lock);
+    void run_thread();
+    void finish(bool cancel);
+};
+
 struct jl_aot_params_t {
     int reuse_method_roots;
     jl_array_t *foreign_link_policy; // svec(owner, k, symbol, mode) per foreign call linked natively, or NULL
+    early_shard_t *early_shard = nullptr; // the early shard this is for, if any
 };
 } // namespace
+
+static std::shared_ptr<early_image_code_t> early_image_code;
 
 static void *aot_emit_native(jl_array_t *codeinfos, LLVMOrcThreadSafeModuleRef llvmmod,
                              const jl_cgparams_t *cgparams, int external_linkage,
@@ -678,6 +724,8 @@ static void internalize_code(jl_native_code_desc_t &data)
         }
         for (GlobalObject &G : M.global_objects()) {
             if (!G.isDeclaration()) {
+                if (G.hasHiddenVisibility())
+                    continue; // a slot of an early shard
                 if (isCoverageCounter(G)) {
                     // Coverage counters are referenced by name from the image
                     // coverage table in the separately-compiled metadata module,
@@ -741,9 +789,11 @@ const char *plt_asm_riscv32 =
     "    lw    t3, %pcrel_lo(1b)(t3)\n"
     "    jalr  t1, t3";
 
-// Emit a thunk that calls a compiled CodeInstance from an external image.
+// Emit a thunk that calls a compiled CodeInstance from an external image, or, in an early shard,
+// from another part of the same image.
 static Function *emit_pkg_plt_thunk(jl_codegen_output_t &out, jl_code_instance_t *ci,
-                                    Function *CallSite)
+                                    Function *CallSite, early_shard_t *early_shard = nullptr,
+                                    jl_invoke_api_t api = JL_INVOKE_SPECSIG)
 {
     auto &M = out.get_module();
     auto &Ctx = out.get_context();
@@ -804,7 +854,15 @@ static Function *emit_pkg_plt_thunk(jl_codegen_output_t &out, jl_code_instance_t
     }
     F->addFnAttrs(Attrs);
 
-    out.external_fns.emplace_back(ci, GV);
+    if (early_shard) {
+        GV->setName("jl_early_slot_" + Twine(early_shard->slots.size()) + early_shard->name);
+        GV->setVisibility(GlobalValue::HiddenVisibility);
+        GV->setDSOLocal(true);
+        early_shard->slots.emplace_back(ci, api, GV->getName());
+    }
+    else {
+        out.external_fns.emplace_back(ci, GV);
+    }
     return F;
 }
 
@@ -856,15 +914,29 @@ static jl_code_instance_t *jl_get_ci_equiv_range(jl_code_instance_t *ci JL_PROPA
 
 
 // Static version of JuliaOJIT::linkOutput
-static void aot_link_output(jl_codegen_output_t &out) JL_CANSAFEPOINT
+static void aot_link_output(jl_codegen_output_t &out, early_image_code_t *early, early_shard_t *early_shard) JL_CANSAFEPOINT
 {
     jl_compiled_by_mi_t by_mi;
     for (auto &[call, target] : out.call_targets) {
         auto [ci, api] = call;
         assert(api == JL_INVOKE_ARGS || api == JL_INVOKE_SPECSIG);
         JL_GC_PROMISE_ROOTED(ci);
-        if (!target.decl->isDeclaration())
+        if (!target.decl->isDeclaration()) {
+            // emitted for inlining, but the function it stands for has another name
+            if ((early || early_shard) && target.decl->hasAvailableExternallyLinkage())
+                target.decl->setLinkage(GlobalValue::PrivateLinkage);
             continue;
+        }
+
+        if (early) {
+            auto it = early->functions.find(ci);
+            if (it != early->functions.end() && it->second.api == api) {
+                target.decl->setName(it->second.specptr);
+                target.decl->setVisibility(GlobalValue::HiddenVisibility);
+                target.decl->setDSOLocal(true);
+                continue;
+            }
+        }
 
         auto it = out.ci_funcs.find(ci);
         // Prefer a equivalent CodeInstance that we are compiling.
@@ -886,6 +958,10 @@ static void aot_link_output(jl_codegen_output_t &out) JL_CANSAFEPOINT
             Function *f = emit_pkg_plt_thunk(out, ci, target.decl);
             funcs = {JL_INVOKE_SPECSIG, nullptr, f};
         }
+        else if (early_shard) {
+            Function *f = emit_pkg_plt_thunk(out, ci, target.decl, early_shard, (jl_invoke_api_t)api);
+            funcs = {(jl_invoke_api_t)api, nullptr, f};
+        }
         else {
             Function *f = emit_tojlinvoke(ci, StringRef(), out);
             f->setLinkage(GlobalValue::InternalLinkage);
@@ -901,6 +977,43 @@ static void aot_link_output(jl_codegen_output_t &out) JL_CANSAFEPOINT
 
         target.decl->replaceAllUsesWith(funcs.specptr);
         target.decl->eraseFromParent();
+    }
+}
+
+// Define the slots that early shards call the rest of the image through
+static void emit_early_slots(jl_codegen_output_t &out, early_image_code_t &early) JL_CANSAFEPOINT
+{
+    for (auto &shard : early.shards) {
+        for (auto &[ci, api, name] : shard->slots) {
+            out.get_call_target(ci, api == JL_INVOKE_SPECSIG, false);
+            auto GV = new GlobalVariable(out.get_module(), PointerType::getUnqual(out.get_context()), false,
+                                         GlobalVariable::ExternalLinkage, out.call_targets[{ci, api}].decl, name);
+            GV->setVisibility(GlobalValue::HiddenVisibility);
+            GV->setDSOLocal(true);
+        }
+    }
+}
+
+// Number the functions and values of early shards after those in `data`, and add those of `cis`
+static void add_early_shards(jl_native_code_desc_t *data, ArrayRef<jl_code_instance_t *> cis)
+{
+    uint32_t nfvars = data->jl_sysimg_fvars.size();
+    for (auto &shard : data->early->shards) {
+        shard->first_fvar = nfvars;
+        nfvars += shard->nfvars;
+        shard->first_value = data->jl_value_to_llvm.size();
+        data->jl_value_to_llvm.append(shard->data.jl_value_to_llvm);
+        shard->first_external = data->jl_external_to_llvm.size();
+        data->jl_external_to_llvm.append(shard->data.jl_external_to_llvm);
+    }
+    for (jl_code_instance_t *ci : cis) {
+        early_shard_t &shard = *data->early->functions.find(ci)->second.shard;
+        auto [invoke_id, specptr_id] = shard.data.jl_fvar_map.find(ci)->second;
+        if ((int32_t)invoke_id > 0) // otherwise a jl_invoke_api_t
+            invoke_id += shard.first_fvar;
+        if (specptr_id)
+            specptr_id += shard.first_fvar;
+        data->jl_fvar_map[ci] = {invoke_id, specptr_id};
     }
 }
 
@@ -933,6 +1046,8 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
     }
     out.temporary_roots = jl_alloc_array_1d(jl_array_any_type, 0);
     bool safepoint_on_entry = out.safepoint_on_entry;
+    early_image_code_t *early = data->early.get();
+    SmallVector<jl_code_instance_t *, 0> early_cis;
     JL_GC_PUSH3(&out.temporary_roots, &method_roots.list, &method_roots.keyset);
     size_t i, l;
     for (i = 0, l = jl_array_nrows(codeinfos); i < l; i++) {
@@ -952,6 +1067,10 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
             jl_code_info_t *src = (jl_code_info_t*)jl_array_ptr_ref(codeinfos, ++i);
             assert(jl_is_code_info(src));
             ci_infos[codeinst] = src;
+            if (early && early->functions.contains(codeinst)) {
+                early_cis.push_back(codeinst);
+                continue;
+            }
             if (jl_ir_inlining_cost((jl_value_t*)src) < UINT16_MAX)
                 out.safepoint_on_entry = false; // ensure we don't block ExpandAtomicModifyPass from inlining this code if applicable
             if (out.ci_funcs.contains(codeinst))
@@ -975,10 +1094,15 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
     }
 
     emit_always_inline(out,
-                       [&ci_infos](jl_code_instance_t *ci) { return ci_infos.lookup(ci); });
+                       [&](jl_code_instance_t *ci) JL_CANSAFEPOINT {
+                           jl_code_info_t *src = ci_infos.lookup(ci);
+                           return src || !params.early_shard ? src : jl_get_method_ir(ci);
+                       });
     emit_llvmcall_modules(out);
+    if (early)
+        emit_early_slots(out, *early);
     // finally, make sure all referenced methods get fixed up, particularly if the user declined to compile them
-    aot_link_output(out);
+    aot_link_output(out, early, params.early_shard);
     // including generating cfunction thunks
     generate_cfunc_thunks(out);
     aot_optimize_roots(out, method_roots, params.reuse_method_roots);
@@ -1032,6 +1156,8 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
         }
         data->jl_fvar_map[ci] = {invoke_id, specptr_id};
     }
+    if (early)
+        add_early_shards(data, early_cis);
 }
 
 // also be used by extern consumers like GPUCompiler.jl to obtain a module containing
@@ -1051,7 +1177,9 @@ static void *aot_emit_native(jl_array_t *codeinfos, LLVMOrcThreadSafeModuleRef l
     CreateNativeMax.updateMax(jl_array_nrows(codeinfos));
     if (cgparams == NULL)
         cgparams = &jl_default_cgparams;
-    jl_native_code_desc_t *data = new jl_native_code_desc_t;
+    jl_native_code_desc_t *data = params.early_shard ? &params.early_shard->data : new jl_native_code_desc_t;
+    if (external_linkage && !params.early_shard && jl_array_nrows(codeinfos) > 0)
+        data->early = std::move(early_image_code);
     if (llvmmod) {
         data->TSM_ref = unwrap(llvmmod);
     } else {
@@ -1204,7 +1332,8 @@ static void get_fvars_gvars(Module &M, DenseMap<GlobalValue *, unsigned> &fvars,
         auto gv = cast<GlobalValue>(gvars_init->getOperand(i)->stripPointerCasts());
         assert(gv && gv->hasName() && "gvar must be a named global");
         assert(!gvars.count(gv) && "Duplicate gvar");
-        gvars[gv] = i;
+        // not `i`, if early shards have gvars too
+        gvars[gv] = cast<ConstantInt>(gvars_idxs->getInitializer()->getAggregateElement(i))->getZExtValue();
     }
     assert(gvars.size() == gvars_init->getNumOperands());
     fvars_gv->eraseFromParent();
@@ -1302,7 +1431,9 @@ static inline bool verify_partitioning(const SmallVectorImpl<Partition> &partiti
     bool bad = false;
 #ifndef JL_NDEBUG
     size_t fvars_size = fvars.size();
-    size_t gvars_size = gvars.size();
+    size_t gvars_size = 0;
+    for (auto &gvar : gvars)
+        gvars_size = std::max<size_t>(gvars_size, gvar.second + 1);
     SmallVector<uint32_t, 0> fvars_partition(fvars_size);
     SmallVector<uint32_t, 0> gvars_partition(gvars_size);
     StringMap<uint32_t> GVNames;
@@ -1369,10 +1500,10 @@ static inline bool verify_partitioning(const SmallVectorImpl<Partition> &partiti
             dbgs() << "fvar " << gv->first->getName() << " at " << i << " not in any partition\n";
         }
     }
-    for (uint32_t i = 0; i < gvars_size; i++) {
-        if (gvars_partition[i] == 0) {
+    for (auto &gvar : gvars) {
+        if (gvars_partition[gvar.second] == 0) {
             bad = true;
-            dbgs() << "gvar " << i << " not in any partition\n";
+            dbgs() << "gvar " << gvar.second << " not in any partition\n";
         }
     }
 #endif
@@ -2322,6 +2453,134 @@ static void hide_small_typeof(Module &M)
     }
 }
 
+static void compile_early_shard(early_shard_t &shard)
+{
+    jl_native_code_desc_t &data = shard.data;
+    Module &M = *data.TSM.getModuleUnlocked();
+    Type *T_psize = PointerType::getUnqual(M.getContext());
+    std::unique_ptr<TargetMachine> TM = create_image_target_machine(data.out->TargetTriple);
+    M.setDataLayout(jl_create_datalayout(*TM));
+    M.setPICLevel(PICLevel::BigPIC);
+    multiversioning_preannotate(M);
+    emit_table(M, data.jl_sysimg_fvars, "jl_fvars", T_psize);
+    SmallVector<Constant *, 0> gvars(data.jl_sysimg_gvars.begin(), data.jl_sysimg_gvars.end());
+    emit_offset_table(M, M.getDataLayout().getIntPtrType(M.getContext()), gvars, "jl_gvar", shard.name);
+    M.addModuleFlag(Module::Error, "julia.mv.suffix", MDString::get(M.getContext(), shard.name));
+    hide_small_typeof(M);
+    ShardTimers timers;
+    shard.obj = std::move(add_output_impl(M, *TM, timers, false, false, true, false).obj);
+    data.out.reset();
+    data.TSM = orc::ThreadSafeModule();
+}
+
+// Compile the next shard, or return false if there is none left
+bool early_image_code_t::compile_next(std::unique_lock<std::mutex> &lock)
+{
+    if (next == shards.size())
+        return false;
+    early_shard_t &shard = *shards[next++];
+    lock.unlock();
+    compile_early_shard(shard);
+    lock.lock();
+    return true;
+}
+
+void early_image_code_t::run_thread()
+{
+    std::unique_lock<std::mutex> lock(mutex);
+    while (next < shards.size() || !finished) {
+        if (next < shards.size() && (!jobserver.active() || jobserver.acquire(1))) {
+            compile_next(lock);
+            jobserver.release(1);
+        }
+        else {
+            cond.wait_for(lock, std::chrono::milliseconds(100)); // for a shard, or for a token
+        }
+    }
+}
+
+void early_image_code_t::add(std::unique_ptr<early_shard_t> shard)
+{
+    std::unique_lock<std::mutex> lock(mutex);
+    shards.push_back(std::move(shard));
+    if (threads.size() + 1 < compute_image_thread_count()) {
+        threads.emplace_back();
+        schedule_uv_thread(&threads.back(), [this]() { run_thread(); });
+    }
+    cond.notify_one();
+    // Modules use much memory, so do not let them pile up when all processors are in use
+    while (shards.size() - next > 8)
+        compile_next(lock);
+}
+
+// Wait until all shards are compiled, or, with `cancel`, only those that were started
+void early_image_code_t::finish(bool cancel)
+{
+    std::unique_lock<std::mutex> lock(mutex);
+    finished = true;
+    if (cancel)
+        next = shards.size();
+    while (compile_next(lock))
+        ;
+    lock.unlock();
+    cond.notify_all();
+    for (auto &thread : threads)
+        uv_thread_join(&thread);
+    threads.clear();
+    jobserver.close();
+}
+
+// How many statements to compile at a time for the image of this process while it still runs,
+// or 0 to compile the whole image at the end
+extern "C" JL_DLLEXPORT_CODEGEN int jl_early_image_shard_size_impl(void)
+{
+    static int size = [] {
+        const char *env = getenv("JULIA_IMAGE_EARLY");
+        int size = env ? atoi(env) : 0;
+        if (size <= 0)
+            return 0;
+        if (!jl_options.incremental || !jl_options.outputo || jl_options.outputbc ||
+            jl_options.outputunoptbc || jl_options.outputasm || jl_options.strip_ir ||
+            jl_image_coverage_config() != 0 || compute_image_thread_count() < 2)
+            return 0;
+        jl_clone_targets_t targets = jl_get_llvm_clone_targets(jl_options.cpu_target);
+        bool single = targets.nspecs == 1;
+        jl_free_clone_targets(&targets);
+        return single ? size : 0;
+    }();
+    return size;
+}
+
+// Start to compile `codeinfos` (as for jl_create_native) for the package image that this process
+// writes. If the image does not include all of it in the end, the rest is not used.
+extern "C" JL_DLLEXPORT_CODEGEN void jl_compile_image_code_early_impl(jl_array_t *codeinfos)
+{
+    if (!early_image_code) {
+        early_image_code = std::make_shared<early_image_code_t>();
+        early_image_code->jobserver.open();
+    }
+    early_image_code_t &early = *early_image_code;
+    auto shard = std::make_unique<early_shard_t>();
+    shard->name = "_early" + std::to_string(early.shards.size());
+    aot_emit_native(codeinfos, NULL, NULL, 1, {1, nullptr, shard.get()});
+    internalize_code(shard->data);
+    shard->nfvars = shard->data.jl_sysimg_fvars.size();
+    for (auto &[ci, funcs] : shard->data.out->ci_funcs) {
+        if (Function *F = funcs.specptr) {
+            F->setName(F->getName() + shard->name);
+            F->setLinkage(GlobalValue::ExternalLinkage);
+            F->setVisibility(GlobalValue::HiddenVisibility);
+        }
+        early.functions[ci] = {shard.get(), funcs.invoke_api, funcs.specptr ? funcs.specptr->getName().str() : ""};
+    }
+    early.add(std::move(shard));
+}
+
+void jl_cancel_early_image_code(void)
+{
+    early_image_code.reset();
+}
+
 static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fname,
                            const char *unopt_bc_fname, const char *obj_fname,
                            const char *asm_fname, ios_t *z, uint32_t checksum,
@@ -2331,6 +2590,7 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
     // `data` is deleted when the text outputs finish compiling, well before
     // the metadata module is built, so take what the coverage table needs now.
     auto coverage_entries = std::move(data->jl_coverage_entries);
+    auto early = std::move(data->early);
 
     std::unique_ptr<TargetMachine> SourceTM = create_image_target_machine(data->out->TargetTriple);
     Triple TheTriple = SourceTM->getTargetTriple();
@@ -2461,8 +2721,12 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
                 text_jobserver = &jobserver;
             }
             LLVM_DEBUG(dbgs() << "Using " << shards << " shards and up to " << workers << " threads to emit aot image\n");
+            uint32_t nvalues = data->jl_value_to_llvm.size(); // the other gvars are external functions
             nfvars = data->jl_sysimg_fvars.size();
-            ngvars = data->jl_sysimg_gvars.size();
+            ngvars = nvalues + data->jl_external_to_llvm.size();
+            if (early)
+                for (auto &shard : early->shards)
+                    nfvars += shard->nfvars;
             emit_table(dataM, data->jl_sysimg_gvars, "jl_gvars", T_psize);
             emit_table(dataM, data->jl_sysimg_fvars, "jl_fvars", T_psize);
             auto emit_idxs = [&](ArrayRef<uint32_t> idxs, const Twine &name) {
@@ -2472,12 +2736,27 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
                 GV->setVisibility(GlobalValue::HiddenVisibility);
                 GV->setDSOLocal(true);
             };
-            SmallVector<uint32_t, 0> idxs(ngvars);
-            std::iota(idxs.begin(), idxs.end(), 0);
-            emit_idxs(idxs, "jl_gvar_idxs");
-            idxs.resize(nfvars);
-            std::iota(idxs.begin(), idxs.end(), 0);
-            emit_idxs(idxs, "jl_fvar_idxs");
+            // Number the functions and values of each shard, from the last one to the first
+            uint32_t end_fvar = nfvars, end_value = nvalues, end_external = ngvars;
+            auto emit_shard_idxs = [&](StringRef suffix, uint32_t fvar, uint32_t value, uint32_t external) {
+                SmallVector<uint32_t, 0> idxs;
+                for (uint32_t i = value; i < end_value; i++)
+                    idxs.push_back(i);
+                for (uint32_t i = external; i < end_external; i++)
+                    idxs.push_back(i);
+                emit_idxs(idxs, "jl_gvar_idxs" + suffix);
+                idxs.clear();
+                for (uint32_t i = fvar; i < end_fvar; i++)
+                    idxs.push_back(i);
+                emit_idxs(idxs, "jl_fvar_idxs" + suffix);
+                end_fvar = fvar;
+                end_value = value;
+                end_external = external;
+            };
+            if (early)
+                for (auto &shard : reverse(early->shards))
+                    emit_shard_idxs(shard->name, shard->first_fvar, shard->first_value, nvalues + shard->first_external);
+            emit_shard_idxs("", 0, 0, nvalues);
             dataM.addModuleFlag(Module::Error, "julia.mv.suffix", MDString::get(Context, "_0"));
 
             hide_small_typeof(dataM);
@@ -2492,6 +2771,8 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
             delete data;
         });
     }
+    if (early)
+        early->finish(false);
 
     // All imaging tokens were returned to the shared pool as add_output's
     // worker threads ran out of work.
@@ -2546,9 +2827,12 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
             SmallVector<std::string, 0> suffixes;
             for (unsigned i = 0; i < shards; i++)
                 suffixes.push_back("_" + std::to_string(i));
+            if (early)
+                for (auto &shard : early->shards)
+                    suffixes.push_back(shard->name);
             auto shard_table = emit_shard_table(metadataM, T_size, T_psize, suffixes);
             auto ptls = emit_ptls_table(metadataM, T_size, T_ptr);
-            auto header = emit_image_header(metadataM, shards, nfvars, ngvars);
+            auto header = emit_image_header(metadataM, suffixes.size(), nfvars, ngvars);
             auto AT = ArrayType::get(T_size, sizeof(jl_small_typeof) / sizeof(void*));
             auto jl_small_typeof_copy = new GlobalVariable(metadataM, AT, false,
                                                         GlobalVariable::ExternalLinkage,
@@ -2638,6 +2922,10 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
         for (size_t i = 0; i < shards; i++) { \
             filenames.push_back((StringRef("text") + prefix + "#" + Twine(i) + suffix).str()); \
             buffers.push_back(StringRef(data_outputs[i].field.data(), data_outputs[i].field.size())); \
+        } \
+        for (size_t i = 0; early && fname == obj_fname && i < early->shards.size(); i++) { \
+            filenames.push_back("text" + early->shards[i]->name + suffix); \
+            buffers.push_back(StringRef(early->shards[i]->obj.data(), early->shards[i]->obj.size())); \
         } \
         filenames.push_back("metadata" prefix suffix); \
         buffers.push_back(StringRef(metadata_outputs[0].field.data(), metadata_outputs[0].field.size())); \

@@ -501,6 +501,7 @@ jl_code_info_t *jl_get_method_ir(jl_code_instance_t *ci) JL_CANSAFEPOINT;
 void emit_always_inline(jl_codegen_output_t &out,
                         unique_function<jl_code_info_t *(jl_code_instance_t *)> get_src) JL_CANSAFEPOINT;
 void emit_llvmcall_modules(jl_codegen_output_t &out) JL_NOTSAFEPOINT;
+void jl_cancel_early_image_code(void) JL_NOTSAFEPOINT;
 
 enum CompilationPolicy {
     Default = 0,

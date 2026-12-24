@@ -1033,7 +1033,8 @@ void CloneCtx::emit_metadata()
 
     // Store back the information about exported functions.
     emit_table(M, T_size, ArrayRef<Constant*>((Constant* const*)fvars.data(), fvars.size()), "jl_fvar", suffix);
-    M.getGlobalVariable("jl_fvar_idxs")->setName("jl_fvar_idxs" + suffix);
+    if (auto idxs = M.getGlobalVariable("jl_fvar_idxs")) // defined elsewhere for early shards
+        idxs->setName("jl_fvar_idxs" + suffix);
 
     uint32_t ntargets = specs.size();
 

@@ -7271,6 +7271,66 @@ end
     end
 end
 
+# Code of a package image that is compiled while the package is still being loaded
+precompile_test_harness("early image code") do load_path
+    dep = "EarlyCodeDep"; pkg = "EarlyCode"
+    write(joinpath(load_path, "$dep.jl"), """
+        module $dep
+        @noinline external(x) = x + length(string(x))
+        external(1)
+        end
+        """)
+    write(joinpath(load_path, "$pkg.jl"), """
+        module $pkg
+        using $dep
+        struct Item{T}; x::T; end
+        const TABLE = Dict{Symbol,Any}(:a => [1, 2, 3])
+        const COUNT = Ref(0)
+        @noinline inner(x) = x
+        @noinline outer(x) = inner(x) + one(x)
+        plus(x::Cint) = x + Cint(COUNT[] * 0 + 1)
+        call_c() = ccall(@cfunction(plus, Cint, (Cint,)), Cint, (Cint,), 41)
+        call_c()
+        # Every loop is compiled after the previous ones, and calls what they compiled
+        for i in 1:20
+            f, g = Symbol(:f, i), Symbol(:f, i - 1)
+            @eval begin
+                @noinline function \$f(x::Item, y; kw = \$i)
+                    COUNT[] += 1
+                    v = \$(i == 1 ? :(sum(TABLE[:a]::Vector{Int})) : :(\$g(x, y; kw)))
+                    return try
+                        $dep.external(v) + kw + sum(t -> t * x.x, y)
+                    catch
+                        0
+                    end
+                end
+                \$f(Item(\$i), [1, 2])
+                \$f(Item(1.5), (1.0, 2.0))
+                outer(\$i)
+            end
+        end
+        # the code of `outer` that was compiled above is not valid any more
+        @noinline inner(x::Int) = -x
+        run() = (f20(Item(3), [1, 2]), f20(Item(1.5), (1.0, 2.0); kw = 2), outer(1), call_c())
+        const EXPECTED = run()
+        end
+        """)
+    results = map(("0", "1", "200")) do size
+        withenv("JULIA_IMAGE_EARLY" => size, "JULIA_IMAGE_THREADS" => "3") do
+            Base.compilecache(Base.PkgId(dep))
+            Base.compilecache(Base.PkgId(pkg))
+        end
+        script = """
+            pushfirst!(LOAD_PATH, $(repr(load_path))); pushfirst!(DEPOT_PATH, $(repr(first(DEPOT_PATH))))
+            using $pkg
+            $pkg.run() === $pkg.EXPECTED || error("wrong result")
+            print($pkg.EXPECTED)
+            """
+        readchomp(`$(Base.julia_cmd()) --startup-file=no --compiled-modules=strict -e $script`)
+    end
+    @test allequal(results)
+end
+
 finish_precompile_test!()
 if original_num_precompile_tasks === nothing
     delete!(ENV, "JULIA_NUM_PRECOMPILE_TASKS")

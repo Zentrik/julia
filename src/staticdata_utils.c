@@ -81,6 +81,31 @@ JL_DLLEXPORT jl_array_t* jl_compute_new_used_ci(void) JL_CANSAFEPOINT
     return new_used;
 }
 
+// The same for what was inferred after the first `*seen` entries, once there are at least `min`
+// of them. Otherwise return `nothing`.
+JL_DLLEXPORT jl_value_t *jl_compute_new_used_ci_since(size_t *seen, size_t min) JL_CANSAFEPOINT
+{
+    jl_array_t *list = NULL;
+    JL_GC_PUSH1(&list);
+    JL_LOCK(&newly_inferred_mutex);
+    size_t end = newly_inferred == NULL ? 0 : jl_array_nrows(newly_inferred);
+    if (end >= *seen + min) {
+        list = jl_alloc_vec_any(end - *seen);
+        for (size_t i = *seen; i < end; i++)
+            jl_array_ptr_set(list, i - *seen, jl_array_ptr_ref(newly_inferred, i));
+        *seen = end;
+    }
+    JL_UNLOCK(&newly_inferred_mutex);
+    if (list != NULL) {
+        jl_query_cache query_cache;
+        init_query_cache(&query_cache);
+        list = queue_used(list, &query_cache);
+        destroy_query_cache(&query_cache);
+    }
+    JL_GC_POP();
+    return list == NULL ? jl_nothing : (jl_value_t*)list;
+}
+
 JL_DLLEXPORT void jl_push_newly_inferred(jl_value_t* ci)
 {
     if (!newly_inferred)

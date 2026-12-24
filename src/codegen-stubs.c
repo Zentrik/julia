@@ -175,6 +175,13 @@ JL_DLLEXPORT void *jl_get_llvm_function_fallback(void *native_code, uint32_t idx
 
 JL_DLLEXPORT LLVMOrcThreadSafeModuleRef jl_get_llvm_module_fallback(void *native_code) UNAVAILABLE
 
+JL_DLLEXPORT int jl_early_image_shard_size_fallback(void)
+{
+    return 0;
+}
+
+JL_DLLEXPORT void jl_compile_image_code_early_fallback(jl_array_t *codeinfos) UNAVAILABLE
+
 JL_DLLEXPORT void jl_free_native_fallback(void *native_code) UNAVAILABLE
 
 JL_DLLEXPORT int jl_native_code_is_empty_fallback(void *native_code) UNAVAILABLE

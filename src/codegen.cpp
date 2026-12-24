@@ -11876,6 +11876,7 @@ extern "C" JL_DLLEXPORT_CODEGEN void jl_init_codegen_impl(void)
 
 extern "C" JL_DLLEXPORT_CODEGEN void jl_teardown_codegen_impl() JL_NOTSAFEPOINT
 {
+    jl_cancel_early_image_code();
     if (jl_ExecutionEngine) {
         jl_ExecutionEngine->shutdown();
         // output LLVM timings and statistics
