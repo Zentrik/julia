@@ -409,9 +409,12 @@ public:
     // outputs
     // See the note on jl_linker_info_t::call_targets: keyed on the enum's
     // underlying integer type so DenseMapInfo has valid sentinel keys.
-    DenseMap<std::pair<jl_code_instance_t *, std::underlying_type_t<jl_invoke_api_t>>, jl_codegen_call_target_t>
+    // Insertion-ordered: linking an output emits code for these, with names numbered in
+    // the order they are visited in, and an image lists its functions in that order too.
+    // Neither may depend on where the CodeInstances are in memory.
+    MapVector<std::pair<jl_code_instance_t *, std::underlying_type_t<jl_invoke_api_t>>, jl_codegen_call_target_t>
         call_targets;
-    DenseMap<jl_code_instance_t *, jl_llvm_functions_t> ci_funcs;
+    MapVector<jl_code_instance_t *, jl_llvm_functions_t> ci_funcs;
     SmallVector<std::pair<jl_code_instance_t *, GlobalVariable *>, 0> external_fns;
 
     SmallVector<cfunc_decl_t,0> cfuncs;

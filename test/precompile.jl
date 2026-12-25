@@ -2701,6 +2701,71 @@ precompile_test_harness("Test flags") do load_path
     end
 end
 
+precompile_test_harness("Image code is the same in every build") do load_path
+    write(joinpath(load_path, "SameCode.jl"),
+          """
+          module SameCode
+          struct A
+              x::Vector{Any}
+          end
+          # Calls that are not inlined, to code in this image and in others, and
+          # values that the code refers to.
+          @noinline f(x) = string(x, :a, 0x01, "b")
+          @noinline g(a, y) = (push!(a.x, y); a)
+          @noinline h(x) = sum(abs2, x; init=zero(eltype(x)))
+          k(x) = (g(A(Any[]), f(x)); h(Float32[1, 2]) + h(BigFloat[1, 2]) + length(repr(x)))
+          for T in (Int8, Int16, Int32, Int64, UInt8, Float32, Float64, String, Symbol, Char)
+              precompile(f, (T,))
+              precompile(g, (A, T))
+              precompile(h, (Vector{T},))
+              precompile(k, (T,))
+          end
+          end
+          """)
+    # The members of an archive, by name.
+    function members(path)
+        data = read(path)
+        @test String(data[1:8]) == "!<arch>\n"
+        files = Dict{String,Vector{UInt8}}()
+        longnames = UInt8[]
+        pos = 8
+        while pos + 60 <= length(data)
+            name = rstrip(String(data[pos+1:pos+16]))
+            size = parse(Int, String(data[pos+49:pos+58]))
+            body = data[pos+61:pos+60+size]
+            pos += 60 + size + isodd(size)
+            if name == "//" # GNU table of long names
+                longnames = body
+                continue
+            elseif name == "/" || startswith(name, "__.SYMDEF") # symbol table
+                continue
+            elseif startswith(name, "#1/") # BSD long name, stored before the contents
+                n = parse(Int, name[4:end])
+                name = rstrip(String(body[1:n]), '\0')
+                body = body[n+1:end]
+                startswith(name, "__.SYMDEF") && continue
+            elseif startswith(name, "/") # GNU long name, by its offset in the table
+                start = parse(Int, name[2:end]) + 1
+                name = String(longnames[start:findnext(==(UInt8('\n')), longnames, start)-1])
+            end
+            files[rstrip(name, '/')] = body
+        end
+        return files
+    end
+    # The code of the image and its tables as bitcode, but not its heap, which holds
+    # things like the time of the build.
+    function code(n)
+        bc = joinpath(load_path, "SameCode$n.a")
+        Base.compilecache(Base.PkgId("SameCode"); flags=`--output-unopt-bc $bc`)
+        files = members(bc)
+        @test haskey(files, "sysimg_unopt.bc") && haskey(files, "metadata_unopt.bc")
+        delete!(files, "sysimg_unopt.bc")
+        @test any(startswith("text_unopt"), keys(files))
+        return files
+    end
+    @test code(1) == code(2)
+end
+
 if Base.get_bool_env("CI", false) && (Sys.ARCH === :x86_64 || Sys.ARCH === :aarch64)
     @testset "Multiversioning" begin # This test isn't the most robust because it relies on being in CI,
         pkg = Base.identify_package("Test")  # but we need better target reflection to make a better one.

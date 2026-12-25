@@ -478,7 +478,7 @@ public:
 };
 }
 using ::egal_set;
-typedef DenseMap<jl_code_instance_t*, jl_llvm_functions_t> jl_compiled_functions_t;
+typedef MapVector<jl_code_instance_t*, jl_llvm_functions_t> jl_compiled_functions_t;
 
 static void record_method_roots(egal_set &method_roots, jl_method_instance_t *mi) JL_CANSAFEPOINT
 {
@@ -863,7 +863,7 @@ static void aot_link_output(jl_codegen_output_t &out) JL_CANSAFEPOINT
         if (!target.decl->isDeclaration())
             continue;
 
-        auto it = out.ci_funcs.find(ci);
+        auto it = out.ci_funcs.find(call.first);
         // Prefer a equivalent CodeInstance that we are compiling.
         if (it == out.ci_funcs.end()) {
             auto equiv = get_ci_equiv_compiled(ci, out.ci_funcs, by_mi);
@@ -991,10 +991,20 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
     data->jl_value_to_llvm.reserve(out.global_targets.size());
     data->jl_sysimg_gvars.reserve(out.global_targets.size() + out.external_fns.size());
 
-    for (auto &[val, gv] : out.global_targets) {
-        data->jl_value_to_llvm.push_back(val);
-        data->jl_sysimg_gvars.push_back(gv);
+    // List the globals in the order codegen made them, which is that of the module, and
+    // not in that of global_targets, which depends on where the values are in memory.
+    DenseMap<GlobalVariable *, void *> global_values;
+    global_values.reserve(out.global_targets.size());
+    for (auto &[val, gv] : out.global_targets)
+        global_values[gv] = val;
+    for (GlobalVariable &gv : out.get_module().globals()) {
+        auto it = global_values.find(&gv);
+        if (it == global_values.end())
+            continue;
+        data->jl_value_to_llvm.push_back(it->second);
+        data->jl_sysimg_gvars.push_back(&gv);
     }
+    assert(data->jl_value_to_llvm.size() == out.global_targets.size());
     for (auto &[ci, gv] : out.external_fns) {
         data->jl_sysimg_gvars.push_back(gv);
         data->jl_external_to_llvm.push_back(ci);

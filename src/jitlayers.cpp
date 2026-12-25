@@ -490,13 +490,8 @@ static void emit_deferred_trampolines(jl_codegen_output_t &out) JL_CANSAFEPOINT
             continue;
         calls.push_back({ci, static_cast<jl_invoke_api_t>(api)});
     }
-    // In the order codegen named the calls, not that of call_targets, which depends on where
-    // CodeInstances are in memory: the object cache can only reuse a module that is emitted
-    // the same way in every session.
-    std::sort(calls.begin(), calls.end(), [&](auto &a, auto &b) JL_NOTSAFEPOINT {
-        return out.call_targets.find(a)->second.decl->getName() <
-               out.call_targets.find(b)->second.decl->getName();
-    });
+    // call_targets is in the order codegen first saw the calls, which is the same in every
+    // session, as it must be for the object cache to reuse a module with these in it.
     for (auto [ci, api] : calls) {
         Function *F = emit_tojlinvoke(ci, "jl_invoke_deferred", out); // may safepoint
         markSlowPath(F);
@@ -512,8 +507,9 @@ static void emit_deferred_trampolines(jl_codegen_output_t &out) JL_CANSAFEPOINT
         Stub->setName(out.make_name("deferred"));
         Decl->replaceAllUsesWith(Stub);
         Decl->eraseFromParent();
-        out.call_targets.erase(It);
+        It->second.decl = nullptr; // linked here, so dropped below
     }
+    out.call_targets.remove_if([](auto &target) JL_NOTSAFEPOINT { return !target.second.decl; });
 }
 
 extern "C" JL_DLLEXPORT_CODEGEN void
