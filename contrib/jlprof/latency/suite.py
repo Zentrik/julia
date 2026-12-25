@@ -89,11 +89,11 @@ def suite():
     add(_repl("help", [("mode", "?", r"help\?> "), ("help", "sin\r", r"sine|Compute")]))
     add(_repl("tab", [("tab", "printl\t", r"println")]))
     add(_repl("tab.path", [("tab", "Base.Iterators.par\t", r"partition")]))
-    add(_repl("pkg", [("mode", "]", r"pkg> "), ("status", "st\r", r"Status|empty|No packages")]))
-    add(_repl("shell", [("mode", ";", r"shell> "), ("run", "echo hi_$((6*7))\r", r"hi_42")]))
+    add(_repl("pkg", [("mode", "]", r"pkg> "), ("status", "st\r", r"(Status|empty|No packages)[\s\S]*pkg> "), ("leave", "\x7f", P)]))
+    add(_repl("shell", [("mode", ";", r"shell> "), ("run", "echo hi_$((6*7))\r", r"hi_42[\s\S]*shell> "), ("leave", "\x7f", P)]))
     add(_repl("using", [("using", "using LinearAlgebra\r", r"\n" + P), ("call", "det([1 2; 3 4])\r", r"-2\.0")]))
     add(_repl("time", [("time", "@time sum(rand(1000))\r", r"seconds")]))
-    add(_repl("history", [("eval", "40+2\r", r"(?m)^42\s"), ("up", "\x1b[A", r"40\+2"), ("eval2", "\r", r"(?m)^42\s[\s\S]*^42\s")]))
+    add(_repl("history", [("eval", "40+2\r", r"(?m)^42\s[\s\S]*" + P), ("up", "\x1b[A", r"40\+2"), ("eval2", "\r", r"(?m)^42\s")]))
     # ---- load: `using X` only
     for env, pk in ENVS.items():
         add(dict(name=f"load.{env}", cat="load", kind="phased", env=env, sections=[("load", f"using {pk}\n")], objcache="warm", reps=8))
@@ -106,7 +106,7 @@ def suite():
         w = os.path.basename(f)[:-3]
         if w == "hello_script": continue
         env, sections = parse_workload(f)
-        for mode, reps in (("off", 5), ("cold", 3), ("warm", 5)):
+        for mode, reps in (("off", 3), ("cold", 2), ("warm", 3)):
             add(dict(name=f"ttfx.{w}@{mode}", cat="ttfx", kind="phased", env=env, sections=sections, objcache=mode, reps=reps))
     # ---- jit: compiler throughput (object cache off)
     J = dict(cat="jit", kind="cmd", env="none", objcache="off", reps=3)

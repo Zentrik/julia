@@ -156,7 +156,7 @@ def run_repl(v, b, log, tmp, jlprof_dir=None, trace=None):
     if jlprof_dir:
         shutil.rmtree(jlprof_dir, ignore_errors=True); os.makedirs(jlprof_dir); cmd = [JLPROF, "-o", jlprof_dir, "--", *cmd]
     if b.get("setup") == "drop_caches": drop_caches()
-    t0 = time.monotonic(); pid, fd = pty.fork()
+    t0 = time.monotonic(); marks = [("spawn", time.monotonic_ns())]; pid, fd = pty.fork()
     if pid == 0:
         os.execvpe(cmd[0], cmd, e)
     fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 200, 0, 0))
@@ -185,18 +185,18 @@ def run_repl(v, b, log, tmp, jlprof_dir=None, trace=None):
     t, pos = expect(r"julia> ", 0, T)
     if t is None: res["rc"] = -997
     else:
-        res["prompt"] = t - t0
+        res["prompt"] = t - t0; marks.append(("prompt", int(t * 1e9)))
         if b.get("idle"): time.sleep(b["idle"])
         for name, keys, rx in b["steps"]:
-            ts = time.monotonic()
+            ts = time.monotonic(); marks.append((name + ".send", int(ts * 1e9)))
             if not b.get("typeahead"): os.write(fd, keys.encode())
             t, pos = expect(rx, pos, T)
             if t is None: res["rc"] = -996; break
-            res["steps"][name] = t - (t0 if b.get("typeahead") else ts)
+            res["steps"][name] = t - (t0 if b.get("typeahead") else ts); marks.append((name + ".done", int(t * 1e9)))
         res["total"] = time.monotonic() - t0
     # leave: ask politely, then make sure
-    ts = time.monotonic()
-    try: os.write(fd, b"\x03\x7f\x15exit()\r")  # ^C clears the line, backspace leaves a sticky mode such as pkg>
+    ts = time.monotonic(); marks.append(("exit.send", int(ts * 1e9))); res["marks"] = marks  # CLOCK_MONOTONIC, as jlprof's ts + meta.t0
+    try: os.write(fd, b"\x15exit()\r")  # ^U clears the line; benchmarks leave sticky modes (pkg>, shell>) themselves
     except OSError: pass
     end = time.monotonic() + 20; status = None
     while time.monotonic() < end:
@@ -221,6 +221,11 @@ def prime(v, env, log):
     """Make sure the images of an environment exist for this variant (not timed)."""
     stamp = f"{v.pc}/{env}/.primed"
     if os.path.exists(stamp) or env == "none": return
+    with open(os.environ.get("LAT_LOCK", "/opt/jl/machine.lock"), "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX); _prime(v, env, log, stamp)
+
+
+def _prime(v, env, log, stamp):
     os.makedirs(f"{v.pc}/{env}", exist_ok=True)
     e = v.environ(env); e["JULIA_OBJCACHE_PATH"] = f"{v.pc}/{env}/objcache_pc"
     print(f"priming {v.name}/{env} ...", end="", flush=True); t0 = time.monotonic()
@@ -250,7 +255,7 @@ def main():
         for env in envs: prime(v, env, f"{v.pc}/logs/prime_{env}.log")
     if A.cmd == "prime": return
     reps = {b["name"]: (A.reps or max(1, round(b["reps"] * A.scale))) for b in B}
-    out = open(A.out, "a"); primed = set()
+    out = open(A.out, "a"); primed = set(); lock = open(os.environ.get("LAT_LOCK", "/opt/jl/machine.lock"), "w")
     for rnd in range(max(reps.values())):
         for b in B:
             if rnd >= reps[b["name"]]: continue
@@ -258,8 +263,11 @@ def main():
                 tmp = tempfile.mkdtemp(prefix="run_", dir=f"{v.pc}/tmp"); log = f"{v.pc}/logs/{b['name']}.log"
                 run = RUNNERS[b["kind"]]
                 if b.get("objcache", "warm") == "warm" and b["kind"] in ("phased", "cmd", "repl") and (v.name, b["name"]) not in primed:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
                     run(v, b, log, tmp); primed.add((v.name, b["name"]))  # fills the object cache and the page cache; not recorded
+                    fcntl.flock(lock, fcntl.LOCK_UN)
                 if b.get("setup") == "drop_caches" and b["kind"] != "repl": drop_caches()
+                fcntl.flock(lock, fcntl.LOCK_EX)  # other measurements and heavy jobs on this machine take the same lock
                 wait_quiet(A.quiet_load)
                 jd = f"{A.jlprof}/{v.name}/{b['name']}" if A.jlprof else None
                 tr = None
@@ -267,6 +275,7 @@ def main():
                 if tr and os.path.exists(tr): os.unlink(tr)
                 r = run(v, b, log, tmp, jd, tr)
                 r.update(bench=b["name"], cat=b["cat"], variant=v.name, rep=rnd, tag=A.tag, time=time.strftime("%FT%T"), load1=float(open("/proc/loadavg").read().split()[0]))
+                fcntl.flock(lock, fcntl.LOCK_UN)
                 out.write(json.dumps(r) + "\n"); out.flush(); shutil.rmtree(tmp, ignore_errors=True)
                 extra = ""
                 if "sections" in r: extra = " start=%.3f " % r["startup"] + " ".join(f"{k}={x['wall']:.3f}(c{x['compile']:.2f})" for k, x in r["sections"].items()) + " exit=%.3f" % r["exit"]
