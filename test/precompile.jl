@@ -2766,6 +2766,80 @@ precompile_test_harness("Image code is the same in every build") do load_path
     @test code(1) == code(2)
 end
 
+precompile_test_harness("Image units from the object cache") do load_path
+    root = joinpath(load_path, "UnitCache")
+    mkpath(joinpath(root, "src"))
+    write(joinpath(root, "src", "UnitCache.jl"),
+          """
+          module UnitCache
+          include("other.jl")
+          @noinline f(x) = string(x, :a)
+          @noinline fail(x) = error("failed with ", x)
+          g(x) = f(x) * h(x)
+          for T in (Int32, Int64, Float64, Symbol)
+              precompile(f, (T,))
+              precompile(g, (T,))
+          end
+          precompile(fail, (Int,))
+          end
+          """)
+    other = joinpath(root, "src", "other.jl")
+    write(other, "@noinline h(x) = repr(x)\n")
+    pkg = Base.PkgId("UnitCache")
+    dir = mktempdir()
+    log = joinpath(dir, "log")
+    # Build the image, and return how many of its units with code came from the
+    # cache, and how many there are.
+    function build()
+        rm(log, force=true)
+        cachefile, _ = withenv("JULIA_OBJCACHE" => nothing, "JULIA_OBJCACHE_PATH" => joinpath(dir, "cache"),
+                               "JULIA_IMAGE_UNITS" => "1", "JULIA_IMAGE_UNITS_LOG" => log,
+                               "JULIA_IMAGE_UNIT_WEIGHT" => "100") do
+            Base.compilecache(pkg)
+        end
+        m = match(r"units, (\d+) of (\d+) with code from the cache", read(log, String))
+        return cachefile, parse(Int, m[1]), parse(Int, m[2])
+    end
+    # Load the image in a new process, and check that its code runs and that
+    # backtraces have the full path of the source.
+    function check(load_path, expected)
+        script = """
+            using UnitCache
+            @assert UnitCache.g(1) == $(repr(expected))
+            bt = try; UnitCache.fail(1); catch; stacktrace(catch_backtrace()); end
+            print(String(bt[findfirst(fr -> fr.func === :fail, bt)].file))
+            """
+        file = withenv("JULIA_LOAD_PATH" => load_path) do
+            readchomp(`$(Base.julia_cmd()) --startup-file=no -e $script`)
+        end
+        @test samefile(file, joinpath(load_path, "UnitCache", "src", "UnitCache.jl"))
+    end
+    if Base.JLOptions().use_pkgimages == 1 && Base.JLOptions().code_coverage == 0
+        _, hits, total = build()
+        @test hits == 0 && total > 2
+        check(load_path, "1a1")
+        # nothing changed
+        @test build()[2:3] == (total, total)
+        check(load_path, "1a1")
+        # a change in one file only compiles the function that changed and its
+        # wrappers, also when it now refers to more of what the other units use
+        write(other, "@noinline h(x) = (y = Any[x, 1]; push!(y, sizeof(y)); repr(x) * string(:!))\n")
+        _, hits, total = build()
+        @test 3 <= hits < total
+        check(load_path, "1a1!")
+        # the same package in another place, as a new version has in the depot
+        moved = mktempdir()
+        mv(root, joinpath(moved, "UnitCache"))
+        pushfirst!(LOAD_PATH, moved)
+        try
+            @test build()[2:3] == (total, total)
+        finally
+            popfirst!(LOAD_PATH)
+        end
+        check(moved, "1a1!")
+    end
+end
+
 if Base.get_bool_env("CI", false) && (Sys.ARCH === :x86_64 || Sys.ARCH === :aarch64)
     @testset "Multiversioning" begin # This test isn't the most robust because it relies on being in CI,
         pkg = Base.identify_package("Test")  # but we need better target reflection to make a better one.
