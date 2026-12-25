@@ -1,0 +1,6 @@
+{"base": {"julia": "/opt/jl/build/usr/bin/julia", "pc": "/opt/jl/pc/base"},
+ "base_off": {"julia": "/opt/jl/build/usr/bin/julia", "pc": "/opt/jl/pc/base", "env": {"JULIA_OBJCACHE": "0"}},
+ "mb": {"julia": "/opt/jl/wt/mb/usr/bin/julia", "pc": "/opt/jl/pc/base"},
+ "mb_off": {"julia": "/opt/jl/wt/mb/usr/bin/julia", "pc": "/opt/jl/pc/base", "env": {"JULIA_OBJCACHE": "0"}},
+ "replgaps": {"julia": "/opt/jl/wt/replgaps/usr/bin/julia", "pc": "/opt/jl/pc/replgaps"},
+ "replgaps_off": {"julia": "/opt/jl/wt/replgaps/usr/bin/julia", "pc": "/opt/jl/pc/replgaps", "env": {"JULIA_OBJCACHE": "0"}}}

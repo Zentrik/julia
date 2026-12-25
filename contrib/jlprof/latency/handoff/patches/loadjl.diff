@@ -1,0 +1,403 @@
+diff --git a/base/Base.jl b/base/Base.jl
+index d85d4cea..7da9a32d 100644
+--- a/base/Base.jl
++++ b/base/Base.jl
+@@ -590,6 +590,14 @@ precompile(Tuple{typeof(redeliver!), CancellationTokenSource})
+ # called only through `invokelatest`, so nothing else compiles them into the image.
+ precompile(Tuple{typeof(wait_forever_handle_error), Any})
+ precompile(Tuple{typeof(report_task_failure), Task})
++# The switched-off parts of the `loadjl` prototype do not run while the image is built.
++precompile(Tuple{typeof(load_gc_enter)})
++precompile(Tuple{typeof(load_gc_exit)})
++precompile(Tuple{typeof(prefetch_cachefiles), Vector{Any}, String, String})
++precompile(Tuple{typeof(prefetch_cachefiles), Vector{Any}, String, Nothing})
++precompile(Tuple{typeof(prefetch_file), String})
++precompile(Tuple{typeof(entry_point_and_project_file), String, String})
++precompile(Tuple{typeof(skip), IOStream, Int64})
+ 
+ function start_sigint_listener()
+     cond = AsyncCondition()
+@@ -636,6 +644,7 @@ function __init__()
+     empty!(session_build_locks)
+     atexit(release_cachefile_locks)
+     empty!(checksums_valid)
++    LOAD_SWITCHES[] = -1 # read the environment of this process
+     for mod in loaded_modules_order
+         push!(get!(Vector{Module}, loaded_precompiles, PkgId(mod)), mod)
+     end
+diff --git a/base/loading.jl b/base/loading.jl
+index 910da4a0..235eb464 100644
+--- a/base/loading.jl
++++ b/base/loading.jl
+@@ -275,6 +275,38 @@ struct PkgLoadSpec
+     end
+ end
+ 
++# Switches of the `loadjl` prototype, so that each change can be measured against the same
++# build: JULIA_LOAD_G (megabytes of extra heap growth allowed during a load), and
++# JULIA_LOAD_H, JULIA_LOAD_B, JULIA_LOAD_F, JULIA_LOAD_K ("1" turns the change on).
++# They are read once per process, on first use.
++const LOAD_SWITCH_H = 1 << 0 # memoize entry_point_and_project_file
++const LOAD_SWITCH_B = 1 << 1 # read the header of a cache file once
++const LOAD_SWITCH_F = 1 << 2 # prefetch the cache files of the dependencies
++const LOAD_SWITCH_K = 1 << 3 # keep the loading cache of the outer require
++const LOAD_SWITCHES = Ref{Int}(-1) # -1: not read yet (reset by `__init__`)
++const LOAD_GC_ALLOWANCE = Ref{Int}(0) # bytes, 0 for off
++const LOAD_PREFETCH_NATIVE = Ref{Bool}(false)
++function load_switches()
++    s = LOAD_SWITCHES[]
++    s >= 0 && return s
++    s = 0
++    get(ENV, "JULIA_LOAD_H", "") == "1" && (s |= LOAD_SWITCH_H)
++    get(ENV, "JULIA_LOAD_B", "") == "1" && (s |= LOAD_SWITCH_B)
++    f = get(ENV, "JULIA_LOAD_F", "") # "1": the .ji files, "2": also the .so files
++    if f == "1" || f == "2"
++        s |= LOAD_SWITCH_F
++        LOAD_PREFETCH_NATIVE[] = f == "2"
++    end
++    get(ENV, "JULIA_LOAD_K", "") == "1" && (s |= LOAD_SWITCH_K)
++    mb = tryparse(Int, get(ENV, "JULIA_LOAD_G", ""))
++    LOAD_GC_ALLOWANCE[] = mb === nothing || mb <= 0 ? 0 : mb << 20
++    LOAD_SWITCHES[] = s
++    return s
++end
++load_switch(which::Int) = load_switches() & which != 0
++
++const EntryPointAndProjectFile = Union{Tuple{Nothing,Nothing},Tuple{String,Nothing},Tuple{String,String}}
++
+ struct LoadingCache
+     load_path::Vector{String}
+     dummy_uuid::Dict{String, UUID}
+@@ -284,6 +316,7 @@ struct LoadingCache
+     identified_where::Dict{Tuple{PkgId, String}, Union{Nothing, Tuple{PkgId, String}}}
+     identified::Dict{String, Union{Nothing, Tuple{PkgId, String}}}
+     located::Dict{Tuple{PkgId, Union{String, Nothing}}, Union{Tuple{PkgLoadSpec, String}, Nothing}}
++    entry_points::Dict{Tuple{String, String}, EntryPointAndProjectFile}
+ end
+ const LOADING_CACHE = Ref{Union{LoadingCache, Nothing}}(nothing) # n.b.: all access to and through this are protected by require_lock
+ LoadingCache() = LoadingCache(
+@@ -294,7 +327,8 @@ LoadingCache() = LoadingCache(
+     Set{String}(),
+     Dict{Tuple{PkgId, String}, Union{Nothing, Tuple{PkgId, String}}}(),
+     Dict{String, Union{Nothing, Tuple{PkgId, String}}}(),
+-    Dict{Tuple{PkgId, Union{String, Nothing}}, Union{Tuple{PkgLoadSpec, String}, Nothing}}()
++    Dict{Tuple{PkgId, Union{String, Nothing}}, Union{Tuple{PkgLoadSpec, String}, Nothing}}(),
++    Dict{Tuple{String, String}, EntryPointAndProjectFile}()
+ )
+ # a precompile session's cache, seen by its own tasks only; also protected by require_lock
+ const SESSION_LOADING_CACHE = ScopedValues.ScopedValue{Union{LoadingCache, Nothing}}(nothing)
+@@ -1155,7 +1189,19 @@ end
+ 
+ # given a project directory (implicit env from LOAD_PATH) and a name,
+ # find an entry point for `name`, and see if it has an associated project file
+-function entry_point_and_project_file(dir::String, name::String)::Union{Tuple{Nothing,Nothing},Tuple{String,Nothing},Tuple{String,String}}
++function entry_point_and_project_file(dir::String, name::String)::EntryPointAndProjectFile
++    load_switch(LOAD_SWITCH_H) || return _entry_point_and_project_file(dir, name)
++    @lock require_lock begin
++    cache = loading_cache()
++    cache === nothing && return _entry_point_and_project_file(dir, name)
++    # An implicit environment is asked about the same package once per name that the
++    # package may load, and every answer costs two to five `stat` calls.
++    return get!(cache.entry_points, (dir, name)) do
++        _entry_point_and_project_file(dir, name)
++    end
++    end
++end
++function _entry_point_and_project_file(dir::String, name::String)::EntryPointAndProjectFile
+     dir_name = joinpath(dir, name)
+     path, project_file = entry_point_and_project_file_inside(dir_name, name)
+     path === nothing || return path, project_file
+@@ -2547,7 +2593,8 @@ function _tryrequire_from_serialized(pkg::PkgId, path::String, ocachepath::Union
+     try
+         h = read_cache_header(io)
+         h === nothing && return ArgumentError("Incompatible header in cache file $path.")
+-        _, _, depmodnames, _, _, _, _ = _parse_cache_header(io, path)
++        once = load_switch(LOAD_SWITCH_B)
++        _, _, depmodnames, _, _, _, _ = _parse_cache_header(io, path, once ? h : nothing; srctext = !once)
+ 
+         if h.flags & JI_FLAG_SPLIT != 0
+             ocachepath !== nothing || return ArgumentError("Expected ocachepath to be provided")
+@@ -2578,6 +2625,36 @@ function _tryrequire_from_serialized(pkg::PkgId, path::String, ocachepath::Union
+     return loaded
+ end
+ 
++# Ask the system to start reading the cache files that are about to be restored, in the
++# order of their use. With a cold page cache the reads then overlap the restoring of the
++# earlier images, instead of happening one page fault after the other.
++function prefetch_cachefiles(staledeps::Vector{Any}, path::String, ocachefile::Union{Nothing, String})
++    @static if Sys.islinux()
++        native = LOAD_PREFETCH_NATIVE[]
++        for dep in staledeps
++            dep isa Module && continue
++            _, _, _, modpath, _, modocachepath = dep::Tuple{PkgLoadSpec, PkgId, UInt128, String, Vector{Any}, Union{Nothing, String}}
++            prefetch_file(modpath)
++            native && modocachepath !== nothing && prefetch_file(modocachepath)
++        end
++        prefetch_file(path)
++        native && ocachefile !== nothing && prefetch_file(ocachefile)
++    end
++    nothing
++end
++function prefetch_file(path::String)
++    @static if Sys.islinux()
++        file = try
++            Filesystem.open(path, Filesystem.JL_O_RDONLY)
++        catch
++            return nothing
++        end
++        ccall(:posix_fadvise, Cint, (RawFD, Int64, Int64, Cint), file.handle, 0, 0, 3 #= POSIX_FADV_WILLNEED =#)
++        close(file)
++    end
++    nothing
++end
++
+ # returns `nothing` if require found a precompile cache for this sourcepath, but couldn't load it or it was stale
+ # returns the set of modules restored if the cache load succeeded
+ @constprop :none function _require_search_from_serialized(pkg::PkgId, sourcespec::PkgLoadSpec, build_id::UInt128, stalecheck::Bool; @nospecialize(reasons::Union{Dict{Symbol,Int},Nothing}=nothing), DEPOT_PATH::typeof(DEPOT_PATH)=DEPOT_PATH)
+@@ -2685,6 +2762,7 @@ end
+                 end
+                 !trusted && checksums_invalid(path_to_try, ocachefile, newbuild_id, reasons; split_checksums = false) && continue next_path
+                 stalecheck && tried > 1 && touch_cachefile(pkg, path_to_try)
++                load_switch(LOAD_SWITCH_F) && prefetch_cachefiles(staledeps, path_to_try, ocachefile)
+                 # finish loading module graph into staledeps
+                 # n.b. this runs __init__ methods too early, so it is very unwise to have those, as they may see inconsistent loading state, causing them to fail unpredictably here
+                 for i in eachindex(staledeps)
+@@ -3138,7 +3216,10 @@ function __require(into::Module, mod::Symbol)
+         end
+         return _require_prelocked(uuidkey)
+     end
+-    LOADING_CACHE[] = LoadingCache()
++    # a nested call (from an `__init__` or from a package that is loaded from source) uses
++    # the cache of the outer call, and leaves it in place for the rest of that call
++    set_cache = !load_switch(LOAD_SWITCH_K) || loading_cache() === nothing
++    set_cache && (LOADING_CACHE[] = LoadingCache())
+     try
+         uuidkey_env = identify_package_env(into, String(mod))
+         # Core.println("require($(PkgId(into)), $mod) -> $uuidkey_env")
+@@ -3175,7 +3256,7 @@ function __require(into::Module, mod::Symbol)
+         end
+         return _require_prelocked(uuidkey, env)
+     finally
+-        LOADING_CACHE[] = nothing
++        set_cache && (LOADING_CACHE[] = nothing)
+     end
+     end
+ end
+@@ -3257,6 +3338,24 @@ end
+ const _precompile_track_dep_load = Ref{Bool}(false)
+ const _precompile_dep_load_ns = Ref{UInt64}(0)
+ const _precompile_dep_load_depth = Ref{Int}(0)
++
++# Most of what a load allocates stays reachable (method tables, caches, edges), so a
++# collection during a load marks a lot and frees little. From the outermost `require`
++# until its end the heap may grow by an allowance beyond the target of the collector;
++# at the end the collector decides once.
++const LOAD_GC_DEPTH = Ref{Int}(0) # protected by require_lock
++function load_gc_enter()
++    load_switches()
++    allowance = LOAD_GC_ALLOWANCE[]
++    allowance == 0 && return false
++    (LOAD_GC_DEPTH[] += 1) == 1 && ccall(:jl_gc_set_load_allowance, Cvoid, (UInt64,), allowance)
++    return true
++end
++function load_gc_exit()
++    (LOAD_GC_DEPTH[] -= 1) == 0 && ccall(:jl_gc_set_load_allowance, Cvoid, (UInt64,), 0)
++    nothing
++end
++
+ function _require_prelocked(uuidkey::PkgId, env=nothing)
+     assert_havelock(require_lock)
+     track = _precompile_track_dep_load[]
+@@ -3265,6 +3364,7 @@ function _require_prelocked(uuidkey::PkgId, env=nothing)
+         _precompile_dep_load_depth[] == 0 && (t0 = time_ns())
+         _precompile_dep_load_depth[] += 1
+     end
++    gc_room = load_gc_enter()
+     try
+         m = start_loading(uuidkey, UInt128(0), true)
+         if m === nothing
+@@ -3283,6 +3383,7 @@ function _require_prelocked(uuidkey::PkgId, env=nothing)
+         end
+         return m
+     finally
++        gc_room && load_gc_exit()
+         if track
+             _precompile_dep_load_depth[] -= 1
+             _precompile_dep_load_depth[] == 0 && (_precompile_dep_load_ns[] = _precompile_dep_load_ns[] +% (time_ns() -% t0))
+@@ -4528,7 +4629,9 @@ function read_module_list(f::IO, has_buildid_hi::Bool)
+     return modules
+ end
+ 
+-function _parse_cache_header(f::IO, cachefile::AbstractString)
++# `header` is the fixed-size header, if the caller has read it already; `srctext = false`
++# leaves out the list of the files whose source text is stored (the second of the middle tuple)
++function _parse_cache_header(f::IO, cachefile::AbstractString, header::Union{Nothing, JIHeader}=nothing; srctext::Bool=true)
+     flags = CacheFlags(read(f, UInt8), read(f, UInt8))
+     syntax_version = read(f, UInt8)
+     modules = read_module_list(f, false)
+@@ -4584,19 +4687,21 @@ function _parse_cache_header(f::IO, cachefile::AbstractString)
+     l = read(f, UInt32)
+     clone_targets = read(f, l)
+     # the source text follows the payload
+-    pos = position(f)
+-    h = read!(seekstart(f), Ref{JIHeader}())[]
+-    srctextpos = Int64(h.payload_start + h.payload_size)
+-    seek(f, pos)
++    if header === nothing
++        pos = position(f)
++        header = read!(seekstart(f), Ref{JIHeader}())[]
++        seek(f, pos)
++    end
++    srctextpos = Int64(header.payload_start + header.payload_size)
+ 
+-    srcfiles = srctext_files(f, srctextpos, includes)
++    srcfiles = srctext ? srctext_files(f, srctextpos, includes) : Set{String}()
+ 
+     return modules, (includes, srcfiles, requires), required_modules, srctextpos, prefs_blob, clone_targets, flags, syntax_version
+ end
+ 
+-function parse_cache_header(f::IO, cachefile::AbstractString)
++function parse_cache_header(f::IO, cachefile::AbstractString, header::Union{Nothing, JIHeader}=nothing)
+     modules, (includes, srcfiles, requires), required_modules,
+-        srctextpos, prefs_blob, clone_targets, flags, syntax_version = _parse_cache_header(f, cachefile)
++        srctextpos, prefs_blob, clone_targets, flags, syntax_version = _parse_cache_header(f, cachefile, header)
+ 
+     includes_srcfiles = CacheHeaderIncludes[]
+     includes_depfiles = CacheHeaderIncludes[]
+@@ -4785,7 +4890,12 @@ function srctext_files(f::IO, srctextpos::Int64, includes::Vector{CacheHeaderInc
+         filename = String(read(f, filenamelen))
+         len = read(f, UInt64)
+         push!(files, filename)
+-        seek(f, position(f) + len)
++        if f isa IOStream && load_switch(LOAD_SWITCH_B)
++            # stays in the buffer when the next entry is there, and needs no `position`
++            skip(f, Int64(len))
++        else
++            seek(f, position(f) + len)
++        end
+     end
+     return files
+ end
+@@ -5292,7 +5402,8 @@ end
+         # the bundled stdlibs, with and without `--check-bounds=yes`), and which one
+         # is tried first depends on file modification times, so rejecting the wrong
+         # one should be cheap.
+-        header_start = position(io)
++        once = load_switch(LOAD_SWITCH_B)
++        header_start = once ? 0 : position(io)
+         actual_flags = CacheFlags(read(io, UInt8), read(io, UInt8))
+         coverage_mismatch = !match_cache_coverage(requested_flags, actual_flags)
+         current_request = coverage_mismatch && is_current_coverage_request(requested_flags)
+@@ -5306,10 +5417,15 @@ end
+             record_reason(reasons, :flags_mismatch)
+             return true
+         end
+-        seek(io, header_start)
++        # go back over the flags; `seek` would drop the buffer, which holds the rest of the header
++        once ? skip(io, -2) : seek(io, header_start)
+         # only the source checks below need the include paths resolved against the depots
+-        parse_header = stalecheck || coverage_mismatch ? parse_cache_header : _parse_cache_header
+-        modules, (includes, _, requires), required_modules, srctextpos, prefs_blob, clone_targets, _, syntax_version = parse_header(io, cachefile)
++        modules, (includes, _, requires), required_modules, srctextpos, prefs_blob, clone_targets, _, syntax_version =
++            if stalecheck || coverage_mismatch
++                parse_cache_header(io, cachefile, once ? header : nothing)
++            else
++                _parse_cache_header(io, cachefile, once ? header : nothing; srctext = !once)
++            end
+         if isempty(modules)
+             return true # ignore empty file
+         end
+diff --git a/src/gc-interface.h b/src/gc-interface.h
+index 4f954dd6..80227e05 100644
+--- a/src/gc-interface.h
++++ b/src/gc-interface.h
+@@ -164,6 +164,11 @@ JL_DLLEXPORT int gc_is_collector_thread(int tid) JL_NOTSAFEPOINT;
+ JL_DLLEXPORT int jl_gc_enable_auto_full_collection(int on);
+ // Returns whether automatic full (non-generational) collections are enabled.
+ JL_DLLEXPORT int jl_gc_auto_full_collection_is_enabled(void);
++// Lets the heap grow `allowance` bytes beyond the target of the heuristics, until the
++// next call. A call that lowers the allowance runs a collection if the heap is over its
++// target then. The calls must be serialized by the caller. A GC without such a target
++// may ignore it.
++JL_DLLEXPORT void jl_gc_set_load_allowance(uint64_t allowance) JL_CANSAFEPOINT;
+ // Returns which GC implementation is being used and possibly its version according to the list of supported GCs
+ // NB: it should clearly identify the GC by including e.g. 'stock' or 'mmtk' as a substring.
+ JL_DLLEXPORT const char* jl_gc_active_impl(void) JL_NOTSAFEPOINT;
+diff --git a/src/gc-stock.c b/src/gc-stock.c
+index a93828bc..40382f65 100644
+--- a/src/gc-stock.c
++++ b/src/gc-stock.c
+@@ -380,6 +380,13 @@ STATIC_INLINE void gc_setmark_buf(jl_ptls_t ptls, void *o, uint8_t mark_mode, si
+     }
+ }
+ 
++// Extra heap growth that is allowed while packages are being loaded (see
++// `jl_gc_set_load_allowance`): the amount asked for, and the part of it that
++// `gc_heap_stats.heap_target` currently includes. Keeping it in the target leaves
++// `maybe_collect` as it is.
++static uint64_t gc_load_allowance = 0;
++static uint64_t gc_load_allowance_applied = 0;
++
+ STATIC_INLINE void maybe_collect(jl_ptls_t ptls) JL_CANSAFEPOINT
+ {
+     if (jl_atomic_load_relaxed(&gc_heap_stats.heap_size) >= jl_atomic_load_relaxed(&gc_heap_stats.heap_target) || (GC_DEBUG_ENV_ENABLED && jl_gc_debug_check_other())) {
+@@ -4016,6 +4023,14 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
+             target_heap = default_collect_interval;
+             reason = " min heap";
+         }
++        // a load in progress keeps its allowance, as far as the memory limit permits
++        uint64_t allowance = gc_load_allowance;
++        if (target_heap >= user_max)
++            allowance = 0;
++        else if (allowance > user_max - target_heap)
++            allowance = user_max - target_heap;
++        gc_load_allowance_applied = allowance;
++        target_heap += allowance;
+         jl_atomic_store_relaxed(&gc_heap_stats.heap_target, target_heap);
+     }
+     else {
+@@ -5015,6 +5030,32 @@ JL_DLLEXPORT int jl_gc_auto_full_collection_is_enabled(void)
+     return !gc_disable_auto_full_sweep;
+ }
+ 
++// Let the heap grow `allowance` bytes beyond the target of the heuristics until this is
++// called again with 0, which ends the allowance and collects if the heap is over its target
++// by then. Package loading uses it: most of what a load allocates stays reachable, so
++// collections during a load mark a lot and free little. The caller serializes the calls
++// (package loading holds its lock); there is no safepoint before `maybe_collect`, so no
++// collection runs between the updates.
++JL_DLLEXPORT void jl_gc_set_load_allowance(uint64_t allowance)
++{
++    jl_ptls_t ptls = jl_current_task->ptls;
++    if (jl_options.heap_target_increment != 0 || jl_options.hard_heap_limit != 0)
++        allowance = 0; // the user bounds the growth of the heap
++    uint64_t target = jl_atomic_load_relaxed(&gc_heap_stats.heap_target) - gc_load_allowance_applied;
++    uint64_t user_max = max_total_memory * 0.8;
++    uint64_t applied = allowance;
++    if (target >= user_max)
++        applied = 0;
++    else if (applied > user_max - target)
++        applied = user_max - target;
++    int ending = allowance < gc_load_allowance;
++    gc_load_allowance = allowance;
++    gc_load_allowance_applied = applied;
++    jl_atomic_store_relaxed(&gc_heap_stats.heap_target, target + applied);
++    if (ending)
++        maybe_collect(ptls);
++}
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/jl_exported_funcs.inc b/src/jl_exported_funcs.inc
+index 99b0d032..6e738e59 100644
+--- a/src/jl_exported_funcs.inc
++++ b/src/jl_exported_funcs.inc
+@@ -177,6 +177,7 @@
+     XX(jl_gc_set_cb_pre_gc) \
+     XX(jl_gc_set_cb_root_scanner) \
+     XX(jl_gc_set_cb_task_scanner) \
++    XX(jl_gc_set_load_allowance) \
+     XX(jl_gc_set_max_memory) \
+     XX(jl_gc_sync_total_bytes) \
+     XX(jl_gc_total_hrtime) \

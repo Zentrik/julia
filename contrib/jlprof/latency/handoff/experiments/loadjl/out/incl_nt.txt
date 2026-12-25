@@ -1,0 +1,134 @@
+== load.makie#0: 973 CPU samples at 499 Hz = 1.950 s
+    1883.8 ms  96.6%  __require (whole load)
+    1881.8 ms  96.5%  _require_search_from_serialized
+    1829.7 ms  93.8%  _include_from_serialized
+    1174.3 ms  60.2%    jl_restore (C image restore)
+     515.0 ms  26.4%    insert_backedges (typeinf world)
+     134.3 ms   6.9%    register_restored_modules
+     136.3 ms   7.0%    run_module_init (__init__)
+      40.1 ms   2.1%  stale_cachefile
+      14.0 ms   0.7%    parse_cache_header (any)
+       4.0 ms   0.2%    srctext_files
+       4.0 ms   0.2%    read_module_list
+      16.0 ms   0.8%  identify_package*
+       6.0 ms   0.3%  locate_package*
+       2.0 ms   0.1%  implicit_manifest_*
+      20.0 ms   1.0%  explicit_manifest_* / manifest_deps_get
+       4.0 ms   0.2%  insert_extension_triggers
+       2.0 ms   0.1%  cachefile candidates / find_all_in_cache_path
+       6.0 ms   0.3%  parsed_toml / TOML
+       2.0 ms   0.1%  stat/isfile (Julia)
+       6.0 ms   0.3%  open/close/read IOStream (Julia)
+       2.0 ms   0.1%  lock_cachefile / cachefile locks
+     176.4 ms   9.0%  GC: _jl_gc_collect
+     156.3 ms   8.0%  GC: gc_mark_* (mark)
+      18.0 ms   0.9%  GC: sweep
+     180.4 ms   9.2%  maybe_collect
+== load.ode#0: 934 CPU samples at 499 Hz = 1.872 s
+    1681.4 ms  89.8%  __require (whole load)
+    1681.4 ms  89.8%  _require_search_from_serialized
+    1641.3 ms  87.7%  _include_from_serialized
+     978.0 ms  52.2%    jl_restore (C image restore)
+     649.3 ms  34.7%    insert_backedges (typeinf world)
+      10.0 ms   0.5%    register_restored_modules
+      12.0 ms   0.6%    run_module_init (__init__)
+      34.1 ms   1.8%  stale_cachefile
+      12.0 ms   0.6%    parse_cache_header (any)
+       8.0 ms   0.4%    srctext_files
+       2.0 ms   0.1%    any_includes_stale
+       4.0 ms   0.2%  identify_package*
+       2.0 ms   0.1%  locate_package*
+       2.0 ms   0.1%  implicit_manifest_*
+       6.0 ms   0.3%  explicit_manifest_* / manifest_deps_get
+       2.0 ms   0.1%  run_package_callbacks
+       2.0 ms   0.1%  parsed_toml / TOML
+       4.0 ms   0.2%  open/close/read IOStream (Julia)
+     230.5 ms  12.3%  GC: _jl_gc_collect
+     202.4 ms  10.8%  GC: gc_mark_* (mark)
+      18.0 ms   1.0%  GC: sweep
+     232.5 ms  12.4%  maybe_collect
+== load.plots#0: 373 CPU samples at 499 Hz = 0.747 s
+     697.4 ms  93.3%  __require (whole load)
+     695.4 ms  93.0%  _require_search_from_serialized
+     673.3 ms  90.1%  _include_from_serialized
+     364.7 ms  48.8%    jl_restore (C image restore)
+     230.5 ms  30.8%    insert_backedges (typeinf world)
+      76.2 ms  10.2%    register_restored_modules
+      78.2 ms  10.5%    run_module_init (__init__)
+      20.0 ms   2.7%  stale_cachefile
+       8.0 ms   1.1%    parse_cache_header (any)
+       2.0 ms   0.3%    srctext_files
+       8.0 ms   1.1%  identify_package*
+       4.0 ms   0.5%  locate_package*
+      10.0 ms   1.3%  explicit_manifest_* / manifest_deps_get
+       2.0 ms   0.3%  insert_extension_triggers
+       4.0 ms   0.5%  parsed_toml / TOML
+      10.0 ms   1.3%  stat/isfile (Julia)
+      82.2 ms  11.0%  GC: _jl_gc_collect
+      70.1 ms   9.4%  GC: gc_mark_* (mark)
+       4.0 ms   0.5%  GC: sweep
+      82.2 ms  11.0%  maybe_collect
+== load.data#0: 179 CPU samples at 499 Hz = 0.359 s
+     314.6 ms  87.7%  __require (whole load)
+     314.6 ms  87.7%  _require_search_from_serialized
+     304.6 ms  84.9%  _include_from_serialized
+     184.4 ms  51.4%    jl_restore (C image restore)
+     120.2 ms  33.5%    insert_backedges (typeinf world)
+       2.0 ms   0.6%    run_module_init (__init__)
+      10.0 ms   2.8%  stale_cachefile
+       6.0 ms   1.7%    parse_cache_header (any)
+       2.0 ms   0.6%    srctext_files
+       2.0 ms   0.6%  stat/isfile (Julia)
+       2.0 ms   0.6%  open/close/read IOStream (Julia)
+== load.mtk#0: 1390 CPU samples at 499 Hz = 2.786 s
+    2583.2 ms  92.7%  __require (whole load)
+    2581.2 ms  92.7%  _require_search_from_serialized
+    2525.1 ms  90.6%  _include_from_serialized
+    1519.0 ms  54.5%    jl_restore (C image restore)
+     990.0 ms  35.5%    insert_backedges (typeinf world)
+       8.0 ms   0.3%    register_restored_modules
+       8.0 ms   0.3%    run_module_init (__init__)
+      44.1 ms   1.6%  stale_cachefile
+      22.0 ms   0.8%    parse_cache_header (any)
+      10.0 ms   0.4%    srctext_files
+       2.0 ms   0.1%    read_module_list
+      12.0 ms   0.4%  identify_package*
+       6.0 ms   0.2%  locate_package*
+       2.0 ms   0.1%  entry_point_and_project_file
+       2.0 ms   0.1%  implicit_manifest_*
+      16.0 ms   0.6%  explicit_manifest_* / manifest_deps_get
+       6.0 ms   0.2%  insert_extension_triggers
+       4.0 ms   0.1%  cachefile candidates / find_all_in_cache_path
+       2.0 ms   0.1%  parsed_toml / TOML
+       8.0 ms   0.3%  stat/isfile (Julia)
+       8.0 ms   0.3%  open/close/read IOStream (Julia)
+       2.0 ms   0.1%  lock_cachefile / cachefile locks
+     258.5 ms   9.3%  GC: _jl_gc_collect
+     226.5 ms   8.1%  GC: gc_mark_* (mark)
+      20.0 ms   0.7%  GC: sweep
+     258.5 ms   9.3%  maybe_collect
+== stdlib.Pkg#0: 3276 CPU samples at 499 Hz = 6.565 s
+    5593.2 ms  85.2%  __require (whole load)
+    5587.2 ms  85.1%  _require_search_from_serialized
+    5434.9 ms  82.8%  _include_from_serialized
+    3122.2 ms  47.6%    jl_restore (C image restore)
+    2294.6 ms  35.0%    insert_backedges (typeinf world)
+      12.0 ms   0.2%    register_restored_modules
+      38.1 ms   0.6%    run_module_init (__init__)
+     120.2 ms   1.8%  stale_cachefile
+      66.1 ms   1.0%    parse_cache_header (any)
+      20.0 ms   0.3%    srctext_files
+       6.0 ms   0.1%    read_module_list
+       2.0 ms   0.0%    any_includes_stale
+      26.1 ms   0.4%  identify_package*
+      12.0 ms   0.2%  locate_package*
+      28.1 ms   0.4%  entry_point_and_project_file
+      30.1 ms   0.5%  implicit_manifest_*
+      14.0 ms   0.2%  explicit_manifest_* / manifest_deps_get
+       2.0 ms   0.0%  insert_extension_triggers
+       2.0 ms   0.0%  run_package_callbacks
+      10.0 ms   0.2%  cachefile candidates / find_all_in_cache_path
+      14.0 ms   0.2%  parsed_toml / TOML
+      30.1 ms   0.5%  stat/isfile (Julia)
+      22.0 ms   0.3%  open/close/read IOStream (Julia)
+       2.0 ms   0.0%  maybe_collect

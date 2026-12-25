@@ -1,0 +1,1 @@
+{"cells": [{"id": "smoke", "bench": "startup.e0", "variants": ["mb", "base", "adv:mb"], "rounds": 2, "stats": 1}]}

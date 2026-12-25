@@ -1,0 +1,1091 @@
+diff --git a/cli/arch/x86_64/trampolines.S b/cli/arch/x86_64/trampolines.S
+index cf847dc0..854149eb 100644
+--- a/cli/arch/x86_64/trampolines.S
++++ b/cli/arch/x86_64/trampolines.S
+@@ -32,3 +32,84 @@ JL_RUNTIME_EXPORTED_FUNCS_WIN(XX)
+ #endif
+ JL_CODEGEN_EXPORTED_FUNCS(XX)
+ #undef XX
++
++#if defined(__linux__)
++// Loading libjulia-codegen on first use (see JL_CODEGEN_LAZY_SUPPORTED in
++// cli/jl_exports.h): until the library is loaded, the pointer of a function
++// that needs it holds `<name>_lazy`, which passes the address of that pointer
++// to the resolver below.
++
++#define XX(name) \
++DEBUGINFO(name##_lazy); \
++HIDDEN(name##_lazy); \
++.global CNAME(name##_lazy); \
++CNAME(name##_lazy)##:; \
++.cfi_startproc; \
++    CET_START(); \
++    lea CNAMEADDR(name)(%rip),%r11; \
++    jmp CNAME(jl_codegen_lazy_resolver); \
++.cfi_endproc; \
++EXPORT(name##_lazy); \
++
++JL_CODEGEN_EXPORTED_FUNCS(XX)
++#undef XX
++
++// Calls `jl_codegen_lazy_resolve(pointer)` (cli/loader_lib.c), which loads the
++// library and returns the function to call, then jumps there with the
++// arguments of the original call: the integer argument registers, %rax (the
++// number of vector registers a variadic call uses), %r10 and %xmm0-7. None of
++// these functions takes wider vector arguments.
++DEBUGINFO(jl_codegen_lazy_resolver)
++HIDDEN(jl_codegen_lazy_resolver)
++.global CNAME(jl_codegen_lazy_resolver)
++CNAME(jl_codegen_lazy_resolver):
++.cfi_startproc
++    push %rbp
++    .cfi_def_cfa_offset 16
++    .cfi_offset %rbp, -16
++    mov %rsp,%rbp
++    .cfi_def_cfa_register %rbp
++    sub $192,%rsp
++    mov %rdi,0(%rsp)
++    mov %rsi,8(%rsp)
++    mov %rdx,16(%rsp)
++    mov %rcx,24(%rsp)
++    mov %r8,32(%rsp)
++    mov %r9,40(%rsp)
++    mov %rax,48(%rsp)
++    mov %r10,56(%rsp)
++    movaps %xmm0,64(%rsp)
++    movaps %xmm1,80(%rsp)
++    movaps %xmm2,96(%rsp)
++    movaps %xmm3,112(%rsp)
++    movaps %xmm4,128(%rsp)
++    movaps %xmm5,144(%rsp)
++    movaps %xmm6,160(%rsp)
++    movaps %xmm7,176(%rsp)
++    mov %r11,%rdi
++    call CNAME(jl_codegen_lazy_resolve)
++    mov %rax,%r11
++    mov 0(%rsp),%rdi
++    mov 8(%rsp),%rsi
++    mov 16(%rsp),%rdx
++    mov 24(%rsp),%rcx
++    mov 32(%rsp),%r8
++    mov 40(%rsp),%r9
++    mov 48(%rsp),%rax
++    mov 56(%rsp),%r10
++    movaps 64(%rsp),%xmm0
++    movaps 80(%rsp),%xmm1
++    movaps 96(%rsp),%xmm2
++    movaps 112(%rsp),%xmm3
++    movaps 128(%rsp),%xmm4
++    movaps 144(%rsp),%xmm5
++    movaps 160(%rsp),%xmm6
++    movaps 176(%rsp),%xmm7
++    leave
++    .cfi_def_cfa %rsp, 8
++    .cfi_restore %rbp
++    jmpq *%r11
++    ud2
++.cfi_endproc
++EXPORT(jl_codegen_lazy_resolver)
++#endif
+diff --git a/cli/jl_exports.h b/cli/jl_exports.h
+index 3833ad55..07d32a8b 100644
+--- a/cli/jl_exports.h
++++ b/cli/jl_exports.h
+@@ -67,3 +67,38 @@ static anonfunc **const jl_codegen_exported_func_addrs[] = {
+     NULL
+ };
+ #undef XX
++
++// Loading libjulia-codegen on first use needs a resolver in the trampolines
++#if defined(_OS_LINUX_) && defined(_CPU_X86_64_)
++#define JL_CODEGEN_LAZY_SUPPORTED
++
++// When each codegen function leaves its fallback for the library, by index in the
++// lists above: 0 = a call to it loads the library, 1 = once the library is
++// initialized, 2 = once the library is loaded
++#define XX(name)    jl_codegen_idx_##name,
++enum {
++    JL_CODEGEN_EXPORTED_FUNCS(XX)
++    jl_codegen_nfuncs
++};
++#undef XX
++static const unsigned char jl_codegen_lazy_class[jl_codegen_nfuncs] = {
++#define XX(name)    [jl_codegen_idx_##name] = 1,
++    JL_CODEGEN_LAZY_INIT_FUNCS(XX)
++#undef XX
++#define XX(name)    [jl_codegen_idx_##name] = 2,
++    JL_CODEGEN_LAZY_LOAD_FUNCS(XX)
++#undef XX
++};
++
++// The stub that a slot holds until then, which passes the slot to
++// `jl_codegen_lazy_resolve` (see arch/x86_64/trampolines.S)
++#define XX(name)    JL_HIDDEN void name##_lazy(void);
++JL_CODEGEN_EXPORTED_FUNCS(XX)
++#undef XX
++#define XX(name)    &name##_lazy,
++static anonfunc *const jl_codegen_lazy_stubs[] = {
++    JL_CODEGEN_EXPORTED_FUNCS(XX)
++    NULL
++};
++#undef XX
++#endif
+diff --git a/cli/loader_lib.c b/cli/loader_lib.c
+index 5d1c83f3..28b0557e 100644
+--- a/cli/loader_lib.c
++++ b/cli/loader_lib.c
+@@ -292,6 +292,105 @@ static const char *libstdcxxprobe(void)
+ 
+ void *libjulia_internal = NULL;
+ void *libjulia_codegen = NULL;
++
++// When libjulia-codegen (and with it LLVM) is loaded, see `jl_loader_codegen_load_mode`
++enum { CODEGEN_LOAD_NEVER, CODEGEN_LOAD_EAGER, CODEGEN_LOAD_LAZY };
++static int codegen_load_mode = CODEGEN_LOAD_EAGER;
++
++// JULIA_LOAD_CODEGEN_LIB: false to use the fallbacks of libjulia-internal, true to load the
++// library at startup; otherwise it is loaded on first use where that is supported.
++static int get_codegen_load_mode(void) {
++    int load_codegen = 1;
++    if (env_var_bool("JULIA_LOAD_CODEGEN_LIB", &load_codegen))
++        return load_codegen ? CODEGEN_LOAD_EAGER : CODEGEN_LOAD_NEVER;
++#ifdef JL_CODEGEN_LAZY_SUPPORTED
++    return CODEGEN_LOAD_LAZY;
++#else
++    return CODEGEN_LOAD_EAGER;
++#endif
++}
++
++// 0: libjulia-codegen is not used, 1: it was loaded at startup, 2: it is loaded on first use
++JL_DLLEXPORT int jl_loader_codegen_load_mode(void) {
++    return codegen_load_mode;
++}
++
++#ifdef JL_CODEGEN_LAZY_SUPPORTED
++static const char *codegen_rel_path = NULL;
++static anonfunc *codegen_impl_addrs[jl_codegen_nfuncs];
++static int (*codegen_lazy_load)(const char *) = NULL;
++
++static int file_exists(const char *rel_path, const char *src_dir) {
++    char path[2*JL_PATH_MAX + 1] = {0};
++    strncat(path, src_dir, sizeof(path) - 1);
++    strncat(path, PATHSEPSTRING, sizeof(path) - 1);
++    strncat(path, rel_path, sizeof(path) - 1);
++    return !access(path, F_OK);
++}
++
++// The two steps of loading libjulia-codegen on first use. libjulia-internal calls them
++// (see `jl_load_codegen` in src/codegen-stubs.c), one thread at a time.
++
++// Load the library and look up its functions, without pointing anything at them yet.
++JL_DLLEXPORT void *jl_loader_load_codegen(void) {
++    if (libjulia_codegen != libjulia_internal)
++        return libjulia_codegen;
++    // threads started while the library loads must inherit a mask without our signals,
++    // as in `jl_load_libjulia_internal`
++    sigset_t all_signals, prev_mask;
++    sigfillset(&all_signals);
++    pthread_sigmask(SIG_BLOCK, &all_signals, &prev_mask);
++    void *handle = load_library(codegen_rel_path, jl_get_libdir(), /* allow_basename */ 0, /* err */ 0);
++    pthread_sigmask(SIG_SETMASK, &prev_mask, NULL);
++    if (handle == NULL) {
++        // it was there when this process started
++        jl_loader_print_stderr3("ERROR: Unable to load dependent library ", codegen_rel_path, "\n");
++        exit(1);
++    }
++    for (unsigned int symbol_idx=0; jl_codegen_exported_func_names[symbol_idx] != NULL; ++symbol_idx) {
++        void *addr = lookup_symbol(handle, jl_codegen_exported_func_names[symbol_idx]);
++        if (addr == NULL) {
++            jl_loader_print_stderr3("ERROR: Unable to load ", jl_codegen_exported_func_names[symbol_idx], " from libjulia-codegen\n");
++            exit(1);
++        }
++        codegen_impl_addrs[symbol_idx] = (anonfunc*)addr;
++    }
++    libjulia_codegen = handle;
++    return handle;
++}
++
++// Point the exported functions at the library: with `initialized` all of them, without
++// only those that do not need `jl_init_codegen` to have run.
++JL_DLLEXPORT void jl_loader_publish_codegen(int initialized) {
++    for (unsigned int symbol_idx=0; symbol_idx < jl_codegen_nfuncs; ++symbol_idx) {
++        if (initialized || jl_codegen_lazy_class[symbol_idx] == 2)
++            __atomic_store_n(jl_codegen_exported_func_addrs[symbol_idx], codegen_impl_addrs[symbol_idx], __ATOMIC_RELEASE);
++    }
++}
++
++// Called by `jl_codegen_lazy_resolver` (the trampolines) for a call through `slot` to a
++// function that needs the library. Returns where that call goes.
++JL_HIDDEN anonfunc *jl_codegen_lazy_resolve(anonfunc **slot) {
++    unsigned int symbol_idx = 0;
++    while (jl_codegen_exported_func_addrs[symbol_idx] != slot)
++        symbol_idx++;
++    if (codegen_lazy_load(jl_codegen_exported_func_names[symbol_idx])) {
++        // the runtime only reports the calls that need the library
++        return (anonfunc*)lookup_symbol(libjulia_internal, jl_codegen_fallback_func_names[symbol_idx]);
++    }
++    // `slot` still holds its stub if the runtime is not initialized yet. The library is
++    // loaded but not initialized then, like it used to be at that point.
++    return codegen_impl_addrs[symbol_idx];
++}
++#else
++JL_DLLEXPORT void *jl_loader_load_codegen(void) {
++    return NULL;
++}
++JL_DLLEXPORT void jl_loader_publish_codegen(int initialized) {
++    (void)initialized;
++}
++#endif
++
+ __attribute__((constructor)) void jl_load_libjulia_internal(void) {
+ #if defined(_OS_LINUX_)
+     // Julia uses `sigwait()` to handle signals, and all threads are required
+@@ -412,10 +511,13 @@ __attribute__((constructor)) void jl_load_libjulia_internal(void) {
+                 libjulia_internal = load_library(curr_dep, lib_dir, /* allow_basename */ 0, /* err */ 1);
+             } else if (special_idx == 2) {
+                 // This special library is `libjulia-codegen`
+-                int load_codegen = 1;
+-                env_var_bool("JULIA_LOAD_CODEGEN_LIB", &load_codegen);
+-                if (load_codegen)
++                codegen_load_mode = get_codegen_load_mode();
++                if (codegen_load_mode == CODEGEN_LOAD_EAGER)
+                     libjulia_codegen = load_library(curr_dep, lib_dir, /* allow_basename */ 0, /* err */ 0);
++#ifdef JL_CODEGEN_LAZY_SUPPORTED
++                else if (codegen_load_mode == CODEGEN_LOAD_LAZY && file_exists(curr_dep, lib_dir))
++                    codegen_rel_path = curr_dep; // stays valid, it is part of `dep_libs`
++#endif
+             }
+             special_idx++;
+         } else {
+@@ -434,6 +536,10 @@ __attribute__((constructor)) void jl_load_libjulia_internal(void) {
+         libjulia_codegen = libjulia_internal;
+         codegen_func_names = jl_codegen_fallback_func_names;
+         codegen_liberr = " from libjulia-internal\n";
++#ifdef JL_CODEGEN_LAZY_SUPPORTED
++        if (codegen_rel_path == NULL)
++#endif
++            codegen_load_mode = CODEGEN_LOAD_NEVER;
+     }
+     else {
+         codegen_func_names = jl_codegen_exported_func_names;
+@@ -454,6 +560,13 @@ __attribute__((constructor)) void jl_load_libjulia_internal(void) {
+     ((void (*)(void))jl_init_options_addr)();
+ 
+     for (unsigned int symbol_idx=0; codegen_func_names[symbol_idx] != NULL; ++symbol_idx) {
++#ifdef JL_CODEGEN_LAZY_SUPPORTED
++        if (codegen_load_mode == CODEGEN_LOAD_LAZY && !jl_codegen_lazy_class[symbol_idx]) {
++            // the first call to it loads the library
++            (*jl_codegen_exported_func_addrs[symbol_idx]) = jl_codegen_lazy_stubs[symbol_idx];
++            continue;
++        }
++#endif
+         void *addr = lookup_symbol(libjulia_codegen, codegen_func_names[symbol_idx]);
+         if (addr == NULL) {
+             jl_loader_print_stderr3("ERROR: Unable to load ", codegen_func_names[symbol_idx], codegen_liberr);
+@@ -461,6 +574,15 @@ __attribute__((constructor)) void jl_load_libjulia_internal(void) {
+         }
+         (*jl_codegen_exported_func_addrs[symbol_idx]) = addr;
+     }
++#ifdef JL_CODEGEN_LAZY_SUPPORTED
++    if (codegen_load_mode == CODEGEN_LOAD_LAZY) {
++        codegen_lazy_load = (int (*)(const char *))lookup_symbol(libjulia_internal, "jl_load_codegen");
++        if (codegen_lazy_load == NULL) {
++            jl_loader_print_stderr("ERROR: Cannot find jl_load_codegen() function within libjulia-internal!\n");
++            exit(1);
++        }
++    }
++#endif
+     // Next, if we're on Linux/FreeBSD, set up fast TLS.
+ #if !defined(_OS_WINDOWS_) && !defined(_OS_DARWIN_) && !defined(_OS_OPENBSD_)
+     void (*jl_pgcstack_setkey)(void*, void*(*)(void)) = lookup_symbol(libjulia_internal, "jl_pgcstack_setkey");
+diff --git a/src/arch/test/trampolines.c b/src/arch/test/trampolines.c
+index 668e8e61..3fdab196 100644
+--- a/src/arch/test/trampolines.c
++++ b/src/arch/test/trampolines.c
+@@ -39,6 +39,26 @@ extern int jl_printf(void *, const char *, ...);
+ extern void jl_gc_collect(void);
+ extern int jl_exit(int);
+ 
++#if defined(__linux__) && defined(__x86_64__)
++// Loading libjulia-codegen on first use: until then, the slot of a function
++// that needs it holds `<name>_lazy`, which gets to `jl_codegen_lazy_resolve`
++// (cli/loader_lib.c) with the address of the slot. The call must go on to what
++// that returns as if nothing happened in between.
++#define HAVE_LAZY_RESOLVER 1
++extern void jl_dump_function_ir_lazy(void);
++extern void jl_dump_method_asm_lazy(void);
++extern void jl_get_llvmf_defn_lazy(void);
++extern void jl_get_llvm_function_lazy(void);
++extern void jl_get_llvm_module_lazy(void);
++extern int64_t jl_dump_function_ir(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
++                                   int64_t, int64_t, int64_t, int64_t);
++extern double jl_dump_method_asm(double, double, double, double, double, double,
++                                 double, double, double, double, float, int32_t);
++extern big_t jl_get_llvmf_defn(big_t, int8_t, int16_t);
++extern int jl_get_llvm_function(void *, const char *, ...);
++extern void jl_get_llvm_module(void);
++#endif
++
+ // in another shared library (trampolines_other_lib.c)
+ extern int other_lib_target(int);
+ // The caller's own data, read after calling into the other library: the call
+@@ -81,6 +101,40 @@ static __attribute__((noinline)) int target_varargs(void *p, const char *fmt, ..
+     return p == (void*)fmt && strcmp(fmt, "%d %f %ld") == 0 && i == 7 && d == 2.5 && l == 1L << 30;
+ }
+ 
++#ifdef HAVE_LAZY_RESOLVER
++static void *volatile lazy_target;
++static void **volatile lazy_slot;
++static volatile int lazy_calls;
++static volatile int lazy_aligned = 1;
++
++// Loading the library may leave anything in the registers that a call may change.
++static __attribute__((noinline)) void clobber_registers(void)
++{
++    __asm__ volatile (
++        "mov $-1,%%rax\n\tmov %%rax,%%rcx\n\tmov %%rax,%%rdx\n\tmov %%rax,%%rsi\n\t"
++        "mov %%rax,%%rdi\n\tmov %%rax,%%r8\n\tmov %%rax,%%r9\n\tmov %%rax,%%r10\n\t"
++        "mov %%rax,%%r11\n\t"
++        "movq %%rax,%%xmm0\n\tmovq %%rax,%%xmm1\n\tmovq %%rax,%%xmm2\n\tmovq %%rax,%%xmm3\n\t"
++        "movq %%rax,%%xmm4\n\tmovq %%rax,%%xmm5\n\tmovq %%rax,%%xmm6\n\tmovq %%rax,%%xmm7\n\t"
++        "movq %%rax,%%xmm8\n\tmovq %%rax,%%xmm9\n\tmovq %%rax,%%xmm10\n\tmovq %%rax,%%xmm11\n\t"
++        "movq %%rax,%%xmm12\n\tmovq %%rax,%%xmm13\n\tmovq %%rax,%%xmm14\n\tmovq %%rax,%%xmm15"
++        ::: "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11",
++            "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
++            "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15", "memory");
++}
++
++// stands in for the loader's, which loads the library and patches the slots
++__attribute__((visibility("hidden"))) void *jl_codegen_lazy_resolve(void **slot)
++{
++    lazy_aligned &= STACK_ALIGNED_AT_ENTRY();
++    lazy_calls++;
++    lazy_slot = slot;
++    void *target = lazy_target;
++    clobber_registers();
++    return target;
++}
++#endif
++
+ static __attribute__((noinline)) void target_backtrace(void)
+ {
+     caller_ip = RETURN_IP();
+@@ -104,6 +158,8 @@ static __attribute__((noinline)) void call_backtrace(void)
+ static step_fn_t tramp_fn;
+ static step_chain_t callers, callers_lu;
+ static int step_bad;
++// whether the code sampled has a frame of its own for part of its instructions
++static int step_own_frame;
+ 
+ static __attribute__((noinline)) void step_target(void)
+ {
+@@ -158,9 +214,10 @@ static void step_sample_trampoline(ucontext_t *uc, step_fn_t *fn)
+ #endif
+ #ifdef HAVE_FP_BACKTRACE
+     // the trampoline keeps the caller's frame pointer: from it, the walk
+-    // finds the caller's callers
++    // finds the caller's callers (and the caller too, from a frame of its own)
+     step_fp_unwind(uc, &fp);
+-    ok &= step_fp_chain_ok(&fp, &callers) && fp.n > 0 && step_chain_has(&callers, 1, fp.ips[0]);
++    ok &= step_fp_chain_ok(&fp, &callers) && fp.n > 0 &&
++          (step_chain_has(&callers, 1, fp.ips[0]) || (step_own_frame && step_chain_has(&callers, 0, fp.ips[0])));
+ #endif
+     if (!ok && step_bad++ < 8) {
+         fprintf(stderr, "  unwinding from %s+%#lx:\n", fn->name, (unsigned long)(UC_PC(uc) - fn->lo));
+@@ -202,6 +259,49 @@ static void step_trampoline(void)
+     if (step_bad)
+         fprintf(stderr, "  (%d of %d instructions sampled)\n", step_bad, tramp_fn.samples);
+ }
++
++#ifdef HAVE_LAZY_RESOLVER
++static __attribute__((noinline)) void step_run_lazy(void)
++{
++    if (callers.n == 1) {
++        step_pause();
++        capture_callers();
++        step_resume();
++    }
++    jl_get_llvm_module();
++    __asm__ volatile ("" ::: "memory"); // keep the call out of tail position
++}
++
++// The same from every instruction on the way through the resolver, which has a
++// frame of its own while it calls `jl_codegen_lazy_resolve`.
++static void step_lazy_resolver(void)
++{
++    step_fn_t fns[3], run_fn;
++    if (!step_find_function(&fns[0], "jl_get_llvm_module") ||
++        !step_find_function(&fns[1], "jl_get_llvm_module_lazy") ||
++        !step_find_function(&fns[2], "jl_codegen_lazy_resolver") ||
++        !step_find_function(&run_fn, "step_run_lazy")) {
++        archtest_failures++;
++        return;
++    }
++    memset(&callers, 0, sizeof(callers));
++    memset(&callers_lu, 0, sizeof(callers_lu));
++    step_chain_add_return_into(&callers, &run_fn);
++    step_chain_add_return_into(&callers_lu, &run_fn);
++    step_bad = 0;
++    step_own_frame = 1;
++    jl_get_llvm_module_addr = (void*)jl_get_llvm_module_lazy;
++    lazy_target = (void*)step_target;
++    int calls = lazy_calls;
++    step_functions(fns, 3, step_run_lazy, step_sample_trampoline);
++    step_own_frame = 0;
++    CHECK(lazy_calls == calls + 1);
++    CHECK(fns[0].samples > 0 && fns[1].samples > 0 && fns[2].samples > 30);
++    CHECK(step_bad == 0);
++    if (step_bad)
++        fprintf(stderr, "  (%d of %d instructions sampled)\n", step_bad, fns[0].samples + fns[1].samples + fns[2].samples);
++}
++#endif
+ #endif
+ 
+ int main(void)
+@@ -234,8 +334,50 @@ int main(void)
+ #ifdef HAVE_FP_BACKTRACE
+     CHECK(backtrace_index(&fp_bt, direct_caller_ip) >= 0);
+ #endif
++#ifdef HAVE_LAZY_RESOLVER
++    // a slot that holds its lazy stub: every call asks the resolver, as long as
++    // that does not patch the slot
++    jl_dump_function_ir_addr = (void*)jl_dump_function_ir_lazy;
++    jl_dump_method_asm_addr = (void*)jl_dump_method_asm_lazy;
++    jl_get_llvmf_defn_addr = (void*)jl_get_llvmf_defn_lazy;
++    jl_get_llvm_function_addr = (void*)jl_get_llvm_function_lazy;
++    jl_get_llvm_module_addr = (void*)jl_get_llvm_module_lazy;
++    aligned = 0;
++    lazy_target = (void*)target_ints;
++    CHECK(jl_dump_function_ir(1, 2, 3, 4, 5, 6, 7, 8, 9, 10) == 385);
++    CHECK(lazy_slot == &jl_dump_function_ir_addr);
++    CHECK(aligned);
++    lazy_target = (void*)target_floats;
++    CHECK(jl_dump_method_asm(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0.5f, -1) == 385 + 5.5 - 12);
++    CHECK(lazy_slot == &jl_dump_method_asm_addr);
++    lazy_target = (void*)target_struct;
++    r = jl_get_llvmf_defn(x, -3, 300);
++    CHECK(r.a == 1 && r.b == 303 && r.c == 2 && r.d == 1);
++    lazy_target = (void*)target_varargs;
++    CHECK(jl_get_llvm_function((void*)fmt, fmt, 7, 2.5, 1L << 30));
++    CHECK(lazy_slot == &jl_get_llvm_function_addr);
++    CHECK(lazy_calls == 4);
++    // once the slot is patched, calls do not get to the resolver
++    jl_dump_function_ir_addr = (void*)target_ints;
++    CHECK(jl_dump_function_ir(1, 2, 3, 4, 5, 6, 7, 8, 9, 10) == 385);
++    CHECK(lazy_calls == 4);
++    // the target still returns straight to the caller
++    lazy_target = (void*)target_backtrace;
++    backtrace_fn = jl_get_llvm_module;
++    call_backtrace();
++    CHECK(lazy_calls == 5);
++    CHECK(lazy_aligned);
++    CHECK(caller_ip == direct_caller_ip);
++    CHECK(backtrace_index(&bt, direct_caller_ip) >= 0);
++#ifdef HAVE_FP_BACKTRACE
++    CHECK(backtrace_index(&fp_bt, direct_caller_ip) >= 0);
++#endif
++#endif
+ #ifdef HAVE_ARCHSTEP
+     step_trampoline();
++#ifdef HAVE_LAZY_RESOLVER
++    step_lazy_resolver();
++#endif
+ #endif
+     ARCHTEST_DONE("trampolines");
+ }
+diff --git a/src/codegen-stubs.c b/src/codegen-stubs.c
+index ec408fac..87f503f3 100644
+--- a/src/codegen-stubs.c
++++ b/src/codegen-stubs.c
+@@ -1,10 +1,12 @@
+ // This file is a part of Julia. License is MIT: https://julialang.org/license
+ 
+ // This file provides a fallback implementation of the codegen plugin interface,
+-// used when libjulia-codegen is not available.
++// used when libjulia-codegen is not available, and loads libjulia-codegen on
++// first use when the loader left that to us.
+ 
+ #include "julia.h"
+ #include "julia_internal.h"
++#include "processor.h"
+ 
+ #include "intrinsics.h"
+ 
+@@ -14,6 +16,334 @@
+ #include <jl_static_codegen_fallbacks.inc>
+ #endif
+ 
++// --- loading libjulia-codegen on first use ---
++//
++// In a process that the loader starts without libjulia-codegen (and so without
++// LLVM), which it reports as JL_CODEGEN_LOAD_LAZY, a call to a codegen function
++// that needs the library arrives in `jl_load_codegen`, through the resolver in
++// the loader's trampolines. The functions listed in `JL_CODEGEN_LAZY_*`
++// (jl_exported_funcs.inc) are the exception: they are called where the library
++// cannot be loaded (signal handlers, under runtime locks) or by every process,
++// so they stay at the fallbacks in this file until something else loads it.
++//
++// Loading has two stages, since `jl_init_codegen` needs a working runtime and
++// may reach a safepoint, while debug info lookups are needed from threads and
++// states where neither is possible:
++//  1. load the library, hand it what the fallbacks recorded for its debug info
++//     registry, and point the debug info functions at it;
++//  2. run `jl_init_codegen`, then point all other functions at it.
++
++#ifndef JL_LIBRARY_STATIC
++#define JL_CODEGEN_LAZY 1
++#endif
++
++#ifdef JL_CODEGEN_LAZY
++static uv_once_t codegen_locks_once = UV_ONCE_INIT;
++// serializes loading; a managed thread must be GC-safe while it waits for it
++static uv_mutex_t codegen_load_lock;
++// protects what the fallbacks record; never held across a safepoint
++static uv_mutex_t codegen_record_lock;
++// 0: not loaded, 1: loaded, 2: loaded and initialized
++static _Atomic(int) codegen_stage = 0;
++// whether the runtime got to where it initializes codegen
++static int codegen_init_allowed = 0;
++static void *codegen_lib = NULL;
++// the thread that holds `codegen_load_lock` (or 0), which must not wait for itself
++static _Atomic(uintptr_t) codegen_loading_thread = 0;
++
++// the images whose native code was loaded so far (see jl_register_fptrs)
++typedef struct _fptrs_record_t {
++    struct _fptrs_record_t *next;
++    uint64_t image_base;
++    jl_image_fptrs_t fptrs;
++    jl_code_instance_t **linfos;
++    size_t n;
++} fptrs_record_t;
++static fptrs_record_t *fptrs_records = NULL;
++static fptrs_record_t **fptrs_records_tail = &fptrs_records;
++static void (*register_fptrs_impl)(uint64_t, const jl_image_fptrs_t*, jl_code_instance_t**, size_t) = NULL;
++
++// the last source path map (see jl_set_debuginfo_source_paths)
++static char **source_paths = NULL;
++static size_t n_source_paths = 0;
++static size_t source_paths_gen = 0; // counts the changes
++static void (*set_source_paths_impl)(jl_value_t*) = NULL;
++
++static void codegen_init_locks(void) JL_NOTSAFEPOINT
++{
++    uv_mutex_init(&codegen_load_lock);
++    uv_mutex_init(&codegen_record_lock);
++}
++
++static int codegen_is_lazy(void) JL_NOTSAFEPOINT
++{
++    return jl_loader_codegen_load_mode() == JL_CODEGEN_LOAD_LAZY;
++}
++
++static int codegen_loading_here(void) JL_NOTSAFEPOINT
++{
++    return jl_atomic_load_relaxed(&codegen_loading_thread) == (uintptr_t)uv_thread_self();
++}
++
++static int codegen_lock(int wait) JL_NOTSAFEPOINT
++{
++    if (wait)
++        uv_mutex_lock(&codegen_load_lock);
++    else if (uv_mutex_trylock(&codegen_load_lock) != 0)
++        return 0;
++    jl_atomic_store_relaxed(&codegen_loading_thread, (uintptr_t)uv_thread_self());
++    return 1;
++}
++
++static void codegen_unlock(void) JL_NOTSAFEPOINT
++{
++    jl_atomic_store_relaxed(&codegen_loading_thread, 0);
++    uv_mutex_unlock(&codegen_load_lock);
++}
++
++static void *codegen_impl(const char *name) JL_NOTSAFEPOINT
++{
++    void *addr = NULL;
++    if (!jl_dlsym(codegen_lib, name, &addr, 0, 0)) {
++        // the loader found it
++        jl_safe_printf("ERROR: Unable to load %s from libjulia-codegen\n", name);
++        abort();
++    }
++    return addr;
++}
++
++// JULIA_DEBUG_CODEGEN_LOAD says what to report about loading the library:
++//  1      what loaded and what initialized it
++//  2      and from where
++//  trace  every call that needs it, and from where, without initializing it: those
++//         calls get the fallback, as with JULIA_LOAD_CODEGEN_LIB=0
++static int codegen_debug_level(void) JL_NOTSAFEPOINT
++{
++    const char *debug = getenv("JULIA_DEBUG_CODEGEN_LOAD");
++    if (debug == NULL)
++        return 0;
++    return strcmp(debug, "trace") == 0 ? 3 : debug[0] == '2' ? 2 : debug[0] == '1';
++}
++
++static void codegen_load_report(const char *what, const char *trigger) JL_NOTSAFEPOINT
++{
++    int debug = codegen_debug_level();
++    if (debug == 0)
++        return;
++    jl_safe_printf("libjulia-codegen: %s for %s\n", what, trigger);
++    if (debug >= 2 && jl_get_current_task() != NULL) {
++        size_t maxsize = 4096;
++        jl_bt_element_t *bt_data = (jl_bt_element_t*)malloc_s((maxsize + JL_BT_MAX_ENTRY_SIZE + 1) * sizeof(jl_bt_element_t));
++        size_t bt_size = rec_backtrace(bt_data, maxsize, 0);
++        for (size_t i = 0; i < bt_size; i += jl_bt_entry_size(bt_data + i))
++            jl_fprint_bt_entry_codeloc(ios_safe_stderr, bt_data + i);
++        free(bt_data);
++    }
++}
++
++// Stage 1. The caller holds `codegen_load_lock`.
++static void codegen_load_locked(const char *trigger) JL_NOTSAFEPOINT
++{
++    codegen_lib = jl_loader_load_codegen();
++    uv_mutex_lock(&codegen_record_lock);
++    register_fptrs_impl = (void (*)(uint64_t, const jl_image_fptrs_t*, jl_code_instance_t**, size_t))codegen_impl("jl_register_fptrs_impl");
++    while (fptrs_records != NULL) {
++        fptrs_record_t *rec = fptrs_records;
++        fptrs_records = rec->next;
++        register_fptrs_impl(rec->image_base, &rec->fptrs, rec->linfos, rec->n);
++        free(rec);
++    }
++    uv_mutex_unlock(&codegen_record_lock);
++    jl_loader_publish_codegen(0);
++    jl_atomic_store_release(&codegen_stage, 1);
++    codegen_load_report("loaded", trigger);
++}
++
++// Hand the library the source path map that the fallback recorded. Allocates, so the
++// record lock is only taken once the map is built.
++static void codegen_replay_source_paths(jl_task_t *ct) JL_CANSAFEPOINT
++{
++    void (*impl)(jl_value_t*) = (void (*)(jl_value_t*))codegen_impl("jl_set_debuginfo_source_paths_impl");
++    if (ct == NULL) {
++        // A thread that the runtime does not manage cannot allocate the map: the JIT's
++        // debug info keeps the source paths of the build until Base sets the map again.
++        uv_mutex_lock(&codegen_record_lock);
++        set_source_paths_impl = impl;
++        uv_mutex_unlock(&codegen_record_lock);
++        return;
++    }
++    jl_value_t *map = NULL;
++    JL_GC_PUSH1(&map);
++    while (1) {
++        uv_mutex_lock(&codegen_record_lock);
++        size_t gen = source_paths_gen;
++        size_t n = n_source_paths;
++        char **paths = NULL;
++        if (gen != 0) {
++            paths = (char**)malloc_s((n + 1) * sizeof(char*));
++            for (size_t i = 0; i < n; i++)
++                paths[i] = strdup(source_paths[i]);
++        }
++        uv_mutex_unlock(&codegen_record_lock);
++        if (paths != NULL) {
++            map = (jl_value_t*)jl_alloc_svec(n);
++            for (size_t i = 0; i < n; i++) {
++                jl_svecset(map, i, jl_cstr_to_string(paths[i]));
++                free(paths[i]);
++            }
++            free(paths);
++        }
++        uv_mutex_lock(&codegen_record_lock);
++        if (gen == source_paths_gen) {
++            if (map != NULL)
++                impl(map);
++            set_source_paths_impl = impl;
++            uv_mutex_unlock(&codegen_record_lock);
++            break;
++        }
++        // it changed meanwhile
++        uv_mutex_unlock(&codegen_record_lock);
++    }
++    JL_GC_POP();
++}
++
++// Stage 2. The caller holds `codegen_load_lock`, and is not GC-safe if it is managed.
++static void codegen_init_locked(jl_task_t *ct, const char *trigger) JL_CANSAFEPOINT
++{
++    // as when this runs during startup, without collections
++    int gc_was_enabled = 1;
++    if (ct != NULL)
++        gc_was_enabled = jl_gc_enable(0);
++    else
++        jl_gc_enable_from_nonmutator(0);
++    ((void (*)(void))codegen_impl("jl_init_codegen_impl"))();
++    codegen_replay_source_paths(ct);
++    jl_loader_publish_codegen(1);
++    jl_atomic_store_release(&codegen_stage, 2);
++    if (ct != NULL)
++        jl_gc_enable(gc_was_enabled);
++    else
++        jl_gc_enable_from_nonmutator(1);
++    codegen_load_report("initialized", trigger);
++}
++#endif // JL_CODEGEN_LAZY
++
++// Load libjulia-codegen and initialize it, if this process loads it on first use and
++// did not do so yet. `trigger` names what needs it. Returns 0, or 1 if the caller is
++// to use the fallback of the function it wanted (see JULIA_DEBUG_CODEGEN_LOAD).
++JL_DLLEXPORT int jl_load_codegen(const char *trigger)
++{
++#ifdef JL_CODEGEN_LAZY
++    if (jl_atomic_load_acquire(&codegen_stage) == 2 || !codegen_is_lazy())
++        return 0;
++    uv_once(&codegen_locks_once, codegen_init_locks);
++    // The library calls itself through the loader while this thread initializes it.
++    if (codegen_loading_here())
++        return 0;
++    // NULL before the runtime is initialized, and on threads that it does not manage
++    jl_task_t *ct = jl_get_current_task();
++    int8_t gc_state = 0;
++    if (ct != NULL)
++        gc_state = jl_gc_safe_enter(ct->ptls);
++    if (codegen_init_allowed && codegen_debug_level() == 3) {
++        // load it for its debug info only, to say where the call comes from
++        jl_load_codegen_debuginfo(1);
++        if (ct != NULL)
++            jl_gc_safe_leave(ct->ptls, gc_state);
++        codegen_load_report("needed", trigger);
++        return 1;
++    }
++    codegen_lock(1);
++    if (jl_atomic_load_relaxed(&codegen_stage) == 0)
++        codegen_load_locked(trigger);
++    // Every managed thread that waits for the lock is GC-safe, so this one may wait
++    // for a collection while it holds the lock.
++    if (ct != NULL)
++        jl_gc_safe_leave(ct->ptls, gc_state);
++    if (jl_atomic_load_relaxed(&codegen_stage) == 1 && codegen_init_allowed) {
++        if (ct != NULL)
++            gc_state = jl_gc_unsafe_enter(ct->ptls);
++        codegen_init_locked(ct, trigger);
++        if (ct != NULL)
++            jl_gc_unsafe_leave(ct->ptls, gc_state);
++    }
++    codegen_unlock();
++#else
++    (void)trigger;
++#endif
++    return 0;
++}
++
++// Load libjulia-codegen for its debug info lookups (stage 1), if this process loads it on
++// first use and did not do so yet. May run on any thread and in any GC state, so with
++// `wait` it must be called GC-safe, and without it gives up when another thread is
++// loading or initializing the library. Returns whether the lookups can be used now.
++int jl_load_codegen_debuginfo(int wait) JL_NOTSAFEPOINT
++{
++#ifdef JL_CODEGEN_LAZY
++    int stage = jl_atomic_load_acquire(&codegen_stage);
++    if (stage == 2)
++        return 1;
++    if (!codegen_is_lazy())
++        return jl_loader_codegen_load_mode() != JL_CODEGEN_LOAD_NEVER;
++    uv_once(&codegen_locks_once, codegen_init_locks);
++    uintptr_t loading = jl_atomic_load_relaxed(&codegen_loading_thread);
++    if (loading == (uintptr_t)uv_thread_self())
++        return stage != 0;
++    if (stage == 1 && loading == 0)
++        return 1;
++    // LLVM is not to be used while another thread initializes it
++    if (!codegen_lock(wait))
++        return 0;
++    if (jl_atomic_load_relaxed(&codegen_stage) == 0)
++        codegen_load_locked("debug info");
++    codegen_unlock();
++    return 1;
++#else
++    (void)wait;
++    return 1;
++#endif
++}
++
++// Whether those lookups are there, without loading anything.
++int jl_codegen_debuginfo_loaded(void) JL_NOTSAFEPOINT
++{
++#ifdef JL_CODEGEN_LAZY
++    return jl_loader_codegen_load_mode() == JL_CODEGEN_LOAD_EAGER || jl_atomic_load_relaxed(&codegen_stage) != 0;
++#else
++    return 1;
++#endif
++}
++
++// Called once the runtime can initialize codegen: does so, unless the library is
++// loaded on first use and nothing asks for it at startup.
++void jl_init_codegen_or_defer(void)
++{
++#ifdef JL_CODEGEN_LAZY
++    if (codegen_is_lazy()) {
++        // `jl_init_codegen` sets these too. They do not depend on LLVM, and are read
++        // (`Base.CodegenParams()`) by code that does not load the library.
++        jl_default_debug_info_kind = jl_default_cgparams.debug_info_kind = 1; // DICompileUnit::DebugEmissionKind::FullDebug
++        jl_default_cgparams.debug_info_level = (int)jl_options.debug_level;
++#ifndef JL_NDEBUG
++        jl_default_cgparams.debug_info_inline_scopes = 1;
++#endif
++        uv_once(&codegen_locks_once, codegen_init_locks);
++        codegen_lock(1);
++        codegen_init_allowed = 1;
++        int loaded = jl_atomic_load_relaxed(&codegen_stage) != 0;
++        codegen_unlock();
++        // Load it now if something used it already, in processes that are sure to
++        // need it, and where initializing it has effects that are expected at startup.
++        if (loaded || jl_generating_output() || getenv("JULIA_LLVM_ARGS") ||
++            getenv("ENABLE_GDBLISTENER") || getenv("ENABLE_JITPROFILING"))
++            (void)jl_load_codegen("startup");
++        return;
++    }
++#endif
++    jl_init_codegen();
++}
++
+ JL_DLLEXPORT void jl_dump_native_fallback(void *native_code,
+         const char *bc_fname, const char *unopt_bc_fname, const char *obj_fname, const char *asm_fname,
+         ios_t *z, uint32_t checksum, const char *unpack_func,
+@@ -41,7 +371,31 @@ JL_DLLEXPORT int jl_getFunctionInfo_fallback(jl_frame_t **frames, uintptr_t poin
+ JL_DLLEXPORT void jl_register_fptrs_fallback(uint64_t image_base, const struct _jl_image_fptrs_t *fptrs,
+                        jl_code_instance_t **linfos, size_t n)
+ {
++#ifdef JL_CODEGEN_LAZY
++    if (!codegen_is_lazy())
++        return;
++    // remember the image for when libjulia-codegen is loaded
++    uv_once(&codegen_locks_once, codegen_init_locks);
++    fptrs_record_t *rec = (fptrs_record_t*)malloc_s(sizeof(fptrs_record_t));
++    rec->next = NULL;
++    rec->image_base = image_base;
++    rec->fptrs = *fptrs;
++    rec->linfos = linfos;
++    rec->n = n;
++    uv_mutex_lock(&codegen_record_lock);
++    if (register_fptrs_impl != NULL) {
++        // it was loaded while we got here
++        uv_mutex_unlock(&codegen_record_lock);
++        free(rec);
++        register_fptrs_impl(image_base, fptrs, linfos, n);
++        return;
++    }
++    *fptrs_records_tail = rec;
++    fptrs_records_tail = &rec->next;
++    uv_mutex_unlock(&codegen_record_lock);
++#else
+     (void)image_base; (void)fptrs; (void)linfos; (void)n;
++#endif
+ }
+ 
+ JL_DLLEXPORT void jl_generate_fptr_for_unspecialized_fallback(jl_code_instance_t *unspec)
+@@ -157,6 +511,36 @@ JL_DLLEXPORT void jl_dump_emitted_mi_name_fallback(void *s)
+ 
+ JL_DLLEXPORT void jl_set_debuginfo_source_paths_fallback(jl_value_t *map)
+ {
++#ifdef JL_CODEGEN_LAZY
++    if (!codegen_is_lazy())
++        return;
++    // remember the map for when libjulia-codegen is loaded
++    uv_once(&codegen_locks_once, codegen_init_locks);
++    size_t n = jl_svec_len(map);
++    char **paths = (char**)malloc_s((n + 1) * sizeof(char*));
++    for (size_t i = 0; i < n; i++)
++        paths[i] = strdup(jl_string_data(jl_svecref(map, i)));
++    uv_mutex_lock(&codegen_record_lock);
++    if (set_source_paths_impl != NULL) {
++        // it was loaded while we got here
++        set_source_paths_impl(map);
++    }
++    else {
++        char **old_paths = source_paths;
++        size_t old_n = n_source_paths;
++        source_paths = paths;
++        n_source_paths = n;
++        source_paths_gen++;
++        paths = old_paths;
++        n = old_n;
++    }
++    uv_mutex_unlock(&codegen_record_lock);
++    if (paths != NULL) {
++        for (size_t i = 0; i < n; i++)
++            free(paths[i]);
++        free(paths);
++    }
++#endif
+ }
+ 
+ JL_DLLEXPORT void jl_dump_llvm_opt_fallback(void *s)
+diff --git a/src/init.c b/src/init.c
+index efb3afe0..2ead8411 100644
+--- a/src/init.c
++++ b/src/init.c
+@@ -601,7 +601,8 @@ static NOINLINE void _finish_jl_init_(jl_image_buf_t sysimage, jl_ptls_t ptls, j
+     // Parse image, perform relocations, and init JIT targets, etc.
+     jl_image_t parsed_image = jl_load_sysimg(sysimage, jl_options.cpu_target);
+ 
+-    jl_init_codegen();
++    // unless libjulia-codegen is loaded on first use, see codegen-stubs.c
++    jl_init_codegen_or_defer();
+ 
+     if (sysimage.kind != JL_IMAGE_KIND_NONE) {
+         jl_restore_system_image(&parsed_image, sysimage);
+diff --git a/src/jl_exported_funcs.inc b/src/jl_exported_funcs.inc
+index 99b0d032..f101d5a5 100644
+--- a/src/jl_exported_funcs.inc
++++ b/src/jl_exported_funcs.inc
+@@ -586,4 +586,28 @@
+     YY(JLJITGetIRCompileLayer) \
+ 
+ 
++// When libjulia-codegen is loaded on first use (see cli/loader_lib.c and
++// src/codegen-stubs.c), a call to one of the functions above loads it, except
++// for the two lists below. Those keep their fallback until the library is
++// there: they run in signal handlers or under runtime locks, where it cannot be
++// loaded, or they are queries that the runtime makes in every process.
++
++// Until the library is loaded and initialized:
++#define JL_CODEGEN_LAZY_INIT_FUNCS(LL) \
++    LL(jl_init_codegen) \
++    LL(jl_teardown_codegen) \
++    LL(jl_jit_register_ci) \
++    LL(jl_jit_unregister_ci) \
++    LL(jl_jit_link_deferred_stubs) \
++    LL(jl_jit_total_bytes) \
++    LL(jl_objcache_disabled_notice) \
++    LL(jl_set_debuginfo_source_paths) \
++
++// Until the library is loaded (the debug info registry needs no initialization):
++#define JL_CODEGEN_LAZY_LOAD_FUNCS(LL) \
++    LL(jl_getFunctionInfo) \
++    LL(jl_getUnwindInfo) \
++    LL(jl_register_fptrs) \
++
++
+ // end of file
+diff --git a/src/julia_internal.h b/src/julia_internal.h
+index bdd2a3a3..e6e3f9ac 100644
+--- a/src/julia_internal.h
++++ b/src/julia_internal.h
+@@ -2120,6 +2120,7 @@ void jl_fprint_critical_error(ios_t *t, int sig, int si_code, bt_context_t *cont
+ JL_DLLEXPORT void jl_raise_debugger(void) JL_NOTSAFEPOINT;
+ JL_DLLEXPORT void jl_print_task_backtraces(int show_done) JL_NOTSAFEPOINT;
+ void jl_fprint_native_codeloc(ios_t *s, uintptr_t ip) JL_NOTSAFEPOINT;
++extern _Atomic(int) jl_reporting_fatal_signal;
+ void jl_fprint_bt_entry_codeloc(ios_t *s, jl_bt_element_t *bt_data) JL_NOTSAFEPOINT;
+ void jl_thread_resume(int tid) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_LEAVE;
+ int jl_thread_suspend(int16_t tid, bt_context_t *ctx) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER_CONDITIONAL(1);
+@@ -2894,6 +2895,18 @@ JL_DLLIMPORT void jl_get_llvm_cis(void *native_code, size_t *num_els,
+                                   jl_code_instance_t **CIs);
+ JL_DLLIMPORT void jl_init_codegen(void) JL_CANSAFEPOINT;
+ JL_DLLIMPORT void jl_teardown_codegen(void) JL_NOTSAFEPOINT;
++// Loading libjulia-codegen on first use (codegen-stubs.c). The loader says when it loads
++// the library and, in the last case, leaves the two steps of that to the runtime.
++#define JL_CODEGEN_LOAD_NEVER 0
++#define JL_CODEGEN_LOAD_EAGER 1
++#define JL_CODEGEN_LOAD_LAZY 2
++JL_DLLIMPORT int jl_loader_codegen_load_mode(void) JL_NOTSAFEPOINT;
++JL_DLLIMPORT void *jl_loader_load_codegen(void) JL_NOTSAFEPOINT;
++JL_DLLIMPORT void jl_loader_publish_codegen(int initialized) JL_NOTSAFEPOINT;
++JL_DLLEXPORT int jl_load_codegen(const char *trigger) JL_CANSAFEPOINT;
++int jl_load_codegen_debuginfo(int wait) JL_NOTSAFEPOINT;
++int jl_codegen_debuginfo_loaded(void) JL_NOTSAFEPOINT;
++void jl_init_codegen_or_defer(void) JL_CANSAFEPOINT;
+ JL_DLLIMPORT void jl_decorate_llvm_module(LLVMModuleRef m) JL_NOTSAFEPOINT;
+ JL_DLLIMPORT int jl_getFunctionInfo(jl_frame_t **frames, uintptr_t pointer, int skipC, int noInline) JL_NOTSAFEPOINT;
+ // n.b. this might be called from unmanaged thread:
+diff --git a/src/signal-handling.c b/src/signal-handling.c
+index f640369f..9f19f427 100644
+--- a/src/signal-handling.c
++++ b/src/signal-handling.c
+@@ -1156,6 +1156,10 @@ void jl_fprint_critical_error(ios_t *s, int sig, int si_code, bt_context_t *cont
+     // backtrace buffer; a small stack buffer is used for them instead.
+     jl_bt_element_t bt_data_foreign[JL_BT_MAX_ENTRY_SIZE * 8];
+     if (sig) {
++        // In the handler of the signal, nothing may load libjulia-codegen to print
++        // code locations from here on.
++        if (context)
++            jl_atomic_store_relaxed(&jl_reporting_fatal_signal, 1);
+         // kill this task, so that we cannot get back to it accidentally (via an untimely ^C or jl_fprint_backtrace in jl_exit)
+         // and also resets the state of ct and ptls so that some code can run on this task again
+         jl_task_frame_noreturn(ct);
+@@ -1216,6 +1220,8 @@ void jl_fprint_critical_error(ios_t *s, int sig, int si_code, bt_context_t *cont
+     }
+     if (n == 0 && context)
+         jl_safe_fprintf(s, "no backtrace could be recorded from the signal context\n");
++    if (n != 0 && !jl_codegen_debuginfo_loaded())
++        jl_safe_fprintf(s, "note: libjulia-codegen is not loaded, so the frames above have no function names or line numbers from debug info (JULIA_LOAD_CODEGEN_LIB=1 loads it at startup)\n");
+     jl_gc_debug_fprint_status(s);
+     jl_gc_debug_fprint_critical_error(s);
+ }
+diff --git a/src/stackwalk.c b/src/stackwalk.c
+index c6669534..764a2b74 100644
+--- a/src/stackwalk.c
++++ b/src/stackwalk.c
+@@ -11,6 +11,10 @@
+ #include "threading.h"
+ #include "julia_assert.h"
+ 
++#ifndef _OS_WINDOWS_
++#include <dlfcn.h>
++#endif
++
+ // define `jl_unw_get` as a macro, since (like setjmp)
+ // returning from the callee function will invalidate the context
+ #ifdef _OS_WINDOWS_
+@@ -1034,6 +1038,8 @@ JL_DLLEXPORT jl_value_t *jl_lookup_code_address(void *ip, int skipC) JL_CANSAFEP
+     jl_task_t *ct = jl_current_task;
+     jl_frame_t *frames = NULL;
+     int8_t gc_state = jl_gc_safe_enter(ct->ptls);
++    // the lookup is in libjulia-codegen, which may not be loaded yet
++    jl_load_codegen_debuginfo(1);
+     int n = jl_getFunctionInfo(&frames, (uintptr_t)ip, skipC, 0);
+     jl_gc_safe_leave(ct->ptls, gc_state);
+     jl_value_t *rs = (jl_value_t*)jl_alloc_svec(n);
+@@ -1084,6 +1090,28 @@ static void jl_safe_fprint_codeloc(ios_t *s, const char* func_name, const char*
+ 
+ static void jl_fprint_debugloc(ios_t *s, jl_debuginfo_t *debuginfo, jl_value_t *func, size_t ip, int inlined) JL_NOTSAFEPOINT;
+ 
++// Set once a fatal signal is being reported. The handler of such a signal must not
++// load libjulia-codegen, so it prints code locations with what is loaded.
++_Atomic(int) jl_reporting_fatal_signal = 0;
++
++// Print what the dynamic linker knows about `ip`, without debug info lookup.
++static void jl_fprint_native_codeloc_nodebuginfo(ios_t *s, uintptr_t ip) JL_NOTSAFEPOINT
++{
++    const char *func_name = NULL;
++    const char *file_name = NULL;
++#ifndef _OS_WINDOWS_
++    Dl_info dlinfo;
++    if (dladdr((void*)ip, &dlinfo) != 0) {
++        func_name = dlinfo.dli_sname;
++        file_name = dlinfo.dli_fname;
++    }
++#endif
++    if (func_name)
++        jl_safe_fprint_codeloc(s, func_name, file_name ? file_name : "(unknown file)", -1, 0, 0, 0);
++    else
++        jl_safe_fprintf(s, "unknown function (ip: %p) at %s\n", (void*)ip, file_name ? file_name : "(unknown file)");
++}
++
+ // Print function, file and line containing native instruction pointer `ip` by
+ // looking up debug info. Prints multiple such frames when `ip` points to
+ // inlined code.
+@@ -1093,8 +1121,17 @@ void jl_fprint_native_codeloc(ios_t *s, uintptr_t ip) JL_NOTSAFEPOINT
+     // it can be called from an unmanaged thread on OSX.
+     // it means calling getFunctionInfo with noInline = 1
+     jl_frame_t *frames = NULL;
+-    int n = jl_getFunctionInfo(&frames, ip, 0, 0);
++    int n = 0;
+     int i;
++    // The lookup is in libjulia-codegen, which may not be loaded yet. Do not wait
++    // for it: this thread may have stopped the one that is loading it.
++    if (jl_atomic_load_relaxed(&jl_reporting_fatal_signal) || jl_load_codegen_debuginfo(0))
++        n = jl_getFunctionInfo(&frames, ip, 0, 0);
++    if (n == 0) {
++        // libjulia-codegen is not loaded (or not used at all)
++        jl_fprint_native_codeloc_nodebuginfo(s, ip);
++        return;
++    }
+ 
+     // Like StackTraces.lookup: when DWARF gives a statement index for the outermost
+     // frame, rebuild the inlined frames from the CodeInstance debuginfo, since image

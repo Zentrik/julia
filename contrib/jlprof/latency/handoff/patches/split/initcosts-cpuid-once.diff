@@ -1,0 +1,248 @@
+diff --git a/deps/cpufeatures.mk b/deps/cpufeatures.mk
+index 51e2c476..24767fe8 100644
+--- a/deps/cpufeatures.mk
++++ b/deps/cpufeatures.mk
+@@ -8,7 +8,13 @@ CPUFEATURES_CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -fno-exceptions -fno-rtti $
+ CPUFEATURES_MFLAGS  := CC="$(CC)" CXX="$(CXX)" CFLAGS="$(CFLAGS) $(CPUFEATURES_CFLAGS)" CXXFLAGS="$(CXXFLAGS) $(CPUFEATURES_CXXFLAGS)" AR="$(AR)" ARCH=$(ARCH)
+ CPUFEATURES_BUILDDIR := $(BUILDDIR)/$(CPUFEATURES_SRC_DIR)
+ 
+-$(CPUFEATURES_BUILDDIR)/build-compiled: $(CPUFEATURES_BUILDDIR)/source-extracted
++# Read each CPUID leaf once: 70 CPUID instructions per process start take 0.4 ms in a virtual machine
++$(CPUFEATURES_BUILDDIR)/cpufeatures-cpuid-once.patch-applied: $(CPUFEATURES_BUILDDIR)/source-extracted
++	cd $(dir $@) && \
++		patch -p1 -f < $(SRCDIR)/patches/cpufeatures-cpuid-once.patch
++	echo 1 > $@
++
++$(CPUFEATURES_BUILDDIR)/build-compiled: $(CPUFEATURES_BUILDDIR)/cpufeatures-cpuid-once.patch-applied
+ 	$(MAKE) -C $(dir $<) $(CPUFEATURES_MFLAGS) lib
+ 	echo 1 > $@
+ 
+diff --git a/deps/patches/cpufeatures-cpuid-once.patch b/deps/patches/cpufeatures-cpuid-once.patch
+new file mode 100644
+--- /dev/null
++++ b/deps/patches/cpufeatures-cpuid-once.patch
+@@ -0,0 +1,224 @@
++--- a/src/host_x86.cpp
+++++ b/src/host_x86.cpp
++@@ -30,25 +30,44 @@
++     unsigned eax, ebx, ecx, edx;
++ };
++ 
++-static CPUIDResult cpuid(unsigned leaf, unsigned subleaf = 0) {
++-    CPUIDResult r = {};
++-    __cpuid_count(leaf, subleaf, r.eax, r.ebx, r.ecx, r.edx);
++-    return r;
++-}
+++// CPUID as the core we are running on answers it. Each leaf is read once:
+++// in a virtual machine every CPUID instruction exits to the hypervisor, which
+++// takes microseconds, and detection asks for the same few leaves many times.
+++class CPUID {
+++public:
+++    CPUIDResult operator()(unsigned leaf, unsigned subleaf = 0) {
+++        for (unsigned i = 0; i < count; i++) {
+++            if (cache[i].leaf == leaf && cache[i].subleaf == subleaf)
+++                return cache[i].result;
+++        }
+++        CPUIDResult r = {};
+++        __cpuid_count(leaf, subleaf, r.eax, r.ebx, r.ecx, r.edx);
+++        if (count < sizeof(cache) / sizeof(cache[0]))
+++            cache[count++] = {leaf, subleaf, r};
+++        return r;
+++    }
+++
+++private:
+++    struct {
+++        unsigned leaf, subleaf;
+++        CPUIDResult result;
+++    } cache[16];
+++    unsigned count = 0;
+++};
++ 
++-static unsigned cpuid_max_leaf() {
+++static unsigned cpuid_max_leaf(CPUID &cpuid) {
++     return cpuid(0).eax;
++ }
++ 
++-static unsigned cpuid_max_ext_leaf() {
+++static unsigned cpuid_max_ext_leaf(CPUID &cpuid) {
++     return cpuid(0x80000000).eax;
++ }
++ 
++ // CPUID(7, 0).EDX bit 15: package contains heterogeneous core types
++ // (Intel "Hybrid" — Alder Lake and later) with potentially different
++ // CPU features available / enabled on each core.
++-static bool cpu_is_hybrid_arch() {
++-    if (cpuid_max_leaf() < 7) return false;
+++static bool cpu_is_hybrid_arch(CPUID &cpuid) {
+++    if (cpuid_max_leaf(cpuid) < 7) return false;
++     auto r = cpuid(7, 0);
++     return (r.edx >> 15) & 1;
++ }
++@@ -59,7 +78,7 @@
++ 
++ enum Vendor { VENDOR_INTEL, VENDOR_AMD, VENDOR_OTHER };
++ 
++-static Vendor get_vendor() {
+++static Vendor get_vendor(CPUID &cpuid) {
++     auto r = cpuid(0);
++     if (r.ebx == 0x756e6547 && r.edx == 0x49656e69 && r.ecx == 0x6c65746e)
++         return VENDOR_INTEL;
++@@ -76,11 +95,11 @@
++ 
++ // Test a single CPUID feature bit. Returns false if the leaf isn't supported
++ // or the bit is clear. `reg` is one of 'a','b','c','d'.
++-static bool cpuid_bit(unsigned leaf, unsigned subleaf, char reg, unsigned bit) {
+++static bool cpuid_bit(CPUID &cpuid, unsigned leaf, unsigned subleaf, char reg, unsigned bit) {
++     if (leaf < 0x80000000u) {
++-        if (cpuid_max_leaf() < leaf) return false;
+++        if (cpuid_max_leaf(cpuid) < leaf) return false;
++     } else {
++-        if (cpuid_max_ext_leaf() < leaf) return false;
+++        if (cpuid_max_ext_leaf(cpuid) < leaf) return false;
++     }
++     if (leaf == 7 && subleaf > cpuid(7, 0).eax) return false;
++     auto r = cpuid(leaf, subleaf);
++@@ -94,7 +113,7 @@
++     return ((val >> bit) & 1u) != 0;
++ }
++ 
++-static CPUModel get_cpu_model() {
+++static CPUModel get_cpu_model(CPUID &cpuid) {
++     auto r = cpuid(1);
++     CPUModel m;
++     m.stepping = r.eax & 0xf;
++@@ -116,13 +135,13 @@
++ 
++ // Model number -> CPU name. Mapping mirrors LLVM's
++ // getIntelProcessorTypeAndSubtype() (llvm/lib/TargetParser/Host.cpp).
++-static const char *detect_intel_cpu(const CPUModel &m) {
+++static const char *detect_intel_cpu(CPUID &cpuid, const CPUModel &m) {
++     // Family 15 (NetBurst): Pentium 4 / Xeon / Nocona.
++     if (m.family == 15) {
++ #if defined(__x86_64__) || defined(_M_X64)
++         return "nocona"; // any family-15 chip running x86_64 is Nocona-class
++ #else
++-        return cpuid_bit(1, 0, 'c', 0) ? "prescott" : "pentium4"; // sse3
+++        return cpuid_bit(cpuid, 1, 0, 'c', 0) ? "prescott" : "pentium4"; // sse3
++ #endif
++     }
++ 
++@@ -167,8 +186,8 @@
++     case 0xa6: return "skylake"; // Comet Lake-U
++     case 0xa7: return "rocketlake";
++     case 0x55: // SKX / CLX / CPX — distinguished by feature bits, not stepping
++-        if (cpuid_bit(7, 1, 'a', 5))  return "cooperlake";   // avx512bf16
++-        if (cpuid_bit(7, 0, 'c', 11)) return "cascadelake";  // avx512vnni
+++        if (cpuid_bit(cpuid, 7, 1, 'a', 5))  return "cooperlake";   // avx512bf16
+++        if (cpuid_bit(cpuid, 7, 0, 'c', 11)) return "cascadelake";  // avx512vnni
++         return "skylake-avx512";
++     case 0x66: return "cannonlake";
++     case 0x6a:
++@@ -233,7 +252,7 @@
++ 
++ // Model -> CPU name. Mapping mirrors LLVM's
++ // getAMDProcessorTypeAndSubtype() (llvm/lib/TargetParser/Host.cpp).
++-static const char *detect_amd_cpu(const CPUModel &m) {
+++static const char *detect_amd_cpu(CPUID &cpuid, const CPUModel &m) {
++     switch (m.family) {
++     // Family 6 (K7) and 15 (K8) need feature probes for the SSE/SSE3 split.
++     // 64-bit AMD chips start at K8 with SSE2 mandatory; family 6 only appears
++@@ -304,14 +323,15 @@
++ #if defined(__i386__) || defined(_M_IX86)
++     cpu_name = "pentium4";
++ #else
++-    Vendor v = get_vendor();
++-    CPUModel m = get_cpu_model();
+++    CPUID cpuid;
+++    Vendor v = get_vendor(cpuid);
+++    CPUModel m = get_cpu_model(cpuid);
++ 
++     const char *name;
++     if (v == VENDOR_INTEL)
++-        name = detect_intel_cpu(m);
+++        name = detect_intel_cpu(cpuid, m);
++     else if (v == VENDOR_AMD)
++-        name = detect_amd_cpu(m);
+++        name = detect_amd_cpu(cpuid, m);
++     else
++         name = "generic";
++ 
++@@ -447,21 +467,14 @@
++ 
++ // Compute features visible on the currently running core, starting from
++ // the supplied baseline (CPU-table features + always-present features).
++-static FeatureBits compute_features_on_current_core(const FeatureBits &baseline) {
+++// `cpuid` must hold answers of this core only.
+++static FeatureBits compute_features_on_current_core(const FeatureBits &baseline, CPUID &cpuid) {
++     FeatureBits features = baseline;
++     FeatureBits to_enable{};
++     FeatureBits to_disable{};
++ 
++-    unsigned max_leaf = cpuid_max_leaf();
++-    unsigned max_ext = cpuid_max_ext_leaf();
++-
++-    // Walk the table, cache CPUID results to avoid redundant calls
++-    struct {
++-        unsigned leaf, subleaf;
++-        CPUIDResult result;
++-        bool valid;
++-    } cache[8] = {};
++-    unsigned cache_count = 0;
+++    unsigned max_leaf = cpuid_max_leaf(cpuid);
+++    unsigned max_ext = cpuid_max_ext_leaf(cpuid);
++ 
++     for (const auto &entry : cpuid_features) {
++         const FeatureEntry *f = find_feature(entry.feature_name);
++@@ -477,22 +490,7 @@
++             feature_set(&to_disable, f->bit);
++             continue;
++         }
++-        CPUIDResult r = {};
++-        bool found = false;
++-        for (unsigned c = 0; c < cache_count; c++) {
++-            if (cache[c].leaf == entry.leaf && cache[c].subleaf == entry.subleaf) {
++-                r = cache[c].result;
++-                found = true;
++-                break;
++-            }
++-        }
++-        if (!found) {
++-            r = cpuid(entry.leaf, entry.subleaf);
++-            if (cache_count < 8) {
++-                cache[cache_count] = {entry.leaf, entry.subleaf, r, true};
++-                cache_count++;
++-            }
++-        }
+++        CPUIDResult r = cpuid(entry.leaf, entry.subleaf);
++ 
++         unsigned reg_val = 0;
++         switch (entry.reg) {
++@@ -508,7 +506,7 @@
++     }
++ 
++     // AMD reports prefetchi in 0x80000021 EAX[20] instead of leaf 7 sub 1.
++-    if (cpuid_bit(0x80000021, 0, 'a', 20)) {
+++    if (cpuid_bit(cpuid, 0x80000021, 0, 'a', 20)) {
++         unsigned bit = find_feature("prefetchi")->bit;
++         feature_set(&to_enable, bit);
++         feature_clear(&to_disable, bit);
++@@ -649,14 +647,16 @@
++ #endif
++ 
++     // Detect CPUID/XCR0-derived features (on all cores, if necessary)
++-    FeatureBits all_cpu_features = compute_features_on_current_core(features);
++-    if (cpu_is_hybrid_arch()) {
+++    CPUID cpuid;
+++    FeatureBits all_cpu_features = compute_features_on_current_core(features, cpuid);
+++    if (cpu_is_hybrid_arch(cpuid)) {
++         // Intersect CPUID/XCR0-derived features across every CPU we are
++         // allowed to run on. On hybrid CPUs the per-core results differ, and
++         // callers need a feature set that holds on any core they may be
++         // scheduled to later.
++         for_each_schedulable_cpu([&]() {
++-            FeatureBits per_core = compute_features_on_current_core(features);
+++            CPUID core_cpuid;
+++            FeatureBits per_core = compute_features_on_current_core(features, core_cpuid);
++             for (unsigned i = 0; i < TARGET_FEATURE_WORDS; i++)
++                 all_cpu_features.bits[i] &= per_core.bits[i];
++         });

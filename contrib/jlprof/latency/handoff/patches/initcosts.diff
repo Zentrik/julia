@@ -1,0 +1,596 @@
+diff --git a/cli/loader_symbol_probe.c b/cli/loader_symbol_probe.c
+index 18324c2c..b8010ff9 100644
+--- a/cli/loader_symbol_probe.c
++++ b/cli/loader_symbol_probe.c
+@@ -12,6 +12,53 @@
+ #include <sys/mman.h>
+ #include <linux/elf.h>
+ 
++#ifndef SHT_GNU_HASH
++#define SHT_GNU_HASH 0x6ffffff6
++#endif
++
++// Look for `symbol` in a symbol table of `nsymbols` symbols through its GNU hash
++// table, which finds it without comparing every name: libstdc++ has thousands,
++// and it is searched at every startup. `symsz` is the size of a symbol (in both
++// ELF classes it starts with `st_name`), and `bloomsz` the size of a word of the
++// table's Bloom filter, which is skipped.
++// Returns 1 if the symbol is found. If not, `*nunhashed` is set to the number of
++// symbols at the start of the symbol table that the hash table leaves out (the
++// undefined ones), which still have to be compared one by one.
++static int gnu_hash_locate_symbol(const uint32_t *hashtab, size_t bloomsz,
++                                  const char *symtab, size_t symsz, size_t nsymbols,
++                                  const char *strtab, const char *symbol, size_t *nunhashed)
++{
++    uint32_t nbuckets = hashtab[0];
++    uint32_t symoffset = hashtab[1];
++    uint32_t bloom_size = hashtab[2];
++    const uint32_t *buckets = (const uint32_t *)((const char *)&hashtab[4] + bloom_size * bloomsz);
++    const uint32_t *chain = &buckets[nbuckets];
++    if (nbuckets == 0)
++        return 0; // an empty table leaves out every symbol
++
++    uint32_t hash = 5381;
++    for (const unsigned char *c = (const unsigned char *)symbol; *c != '\0'; c++)
++        hash = hash * 33 + *c;
++
++    // A bucket holds the index of its first symbol (0 if it is empty). The hash of
++    // each symbol is in `chain`, with the low bit set on the last one of the bucket.
++    size_t i = buckets[hash % nbuckets];
++    if (i >= symoffset) {
++        for (; i < nsymbols; i++) {
++            uint32_t chain_hash = chain[i - symoffset];
++            if ((chain_hash | 1) == (hash | 1)) {
++                uint32_t st_name = *(const uint32_t *)&symtab[i * symsz];
++                if (strcmp(&strtab[st_name], symbol) == 0)
++                    return 1;
++            }
++            if (chain_hash & 1)
++                break;
++        }
++    }
++    *nunhashed = symoffset < nsymbols ? symoffset : nsymbols;
++    return 0;
++}
++
+ static Elf64_Shdr *Elf64_get_section(Elf64_Ehdr *hdr, size_t i)
+ {
+     size_t section_header_sz = hdr->e_shentsize;
+@@ -44,7 +91,20 @@ static int Elf64_locate_symbol(Elf64_Ehdr *hdr, const char *symbol)
+         const char *strtab = Elf64_get_strtab(hdr, strtab_shdr);
+ 
+         size_t nsymbols = shdr->sh_size / shdr->sh_entsize;
+-        for (size_t i = 0; i < nsymbols; i++) {
++        // Number of symbols to compare one by one: all of them without a hash table
++        size_t nscan = nsymbols;
++        for (size_t hash_idx = 0; hash_idx < hdr->e_shnum; hash_idx++) {
++            Elf64_Shdr *hash_shdr = Elf64_get_section(hdr, hash_idx);
++            if (hash_shdr->sh_type != SHT_GNU_HASH || hash_shdr->sh_link != sect_idx)
++                continue;
++            const uint32_t *hashtab = (const uint32_t *)&((const char *)hdr)[hash_shdr->sh_offset];
++            const char *symtab = (const char *)Elf64_get_symbol(hdr, shdr, 0);
++            if (gnu_hash_locate_symbol(hashtab, sizeof(Elf64_Addr), symtab, shdr->sh_entsize, nsymbols,
++                                       strtab, symbol, &nscan))
++                return 1;
++            break;
++        }
++        for (size_t i = 0; i < nscan; i++) {
+             Elf64_Sym *sym = Elf64_get_symbol(hdr, shdr, i);
+             const char *name = &strtab[sym->st_name];
+             if (strcmp(name, symbol) == 0)
+@@ -86,7 +146,20 @@ static int Elf32_locate_symbol(Elf32_Ehdr *hdr, const char *symbol)
+         const char *strtab = Elf32_get_strtab(hdr, strtab_shdr);
+ 
+         size_t nsymbols = shdr->sh_size / shdr->sh_entsize;
+-        for (size_t i = 0; i < nsymbols; i++) {
++        // Number of symbols to compare one by one: all of them without a hash table
++        size_t nscan = nsymbols;
++        for (size_t hash_idx = 0; hash_idx < hdr->e_shnum; hash_idx++) {
++            Elf32_Shdr *hash_shdr = Elf32_get_section(hdr, hash_idx);
++            if (hash_shdr->sh_type != SHT_GNU_HASH || hash_shdr->sh_link != sect_idx)
++                continue;
++            const uint32_t *hashtab = (const uint32_t *)&((const char *)hdr)[hash_shdr->sh_offset];
++            const char *symtab = (const char *)Elf32_get_symbol(hdr, shdr, 0);
++            if (gnu_hash_locate_symbol(hashtab, sizeof(Elf32_Addr), symtab, shdr->sh_entsize, nsymbols,
++                                       strtab, symbol, &nscan))
++                return 1;
++            break;
++        }
++        for (size_t i = 0; i < nscan; i++) {
+             Elf32_Sym *sym = Elf32_get_symbol(hdr, shdr, i);
+             const char *name = &strtab[sym->st_name];
+             if (strcmp(name, symbol) == 0)
+diff --git a/deps/cpufeatures.mk b/deps/cpufeatures.mk
+index 51e2c476..24767fe8 100644
+--- a/deps/cpufeatures.mk
++++ b/deps/cpufeatures.mk
+@@ -8,7 +8,13 @@ CPUFEATURES_CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -fno-exceptions -fno-rtti $
+ CPUFEATURES_MFLAGS  := CC="$(CC)" CXX="$(CXX)" CFLAGS="$(CFLAGS) $(CPUFEATURES_CFLAGS)" CXXFLAGS="$(CXXFLAGS) $(CPUFEATURES_CXXFLAGS)" AR="$(AR)" ARCH=$(ARCH)
+ CPUFEATURES_BUILDDIR := $(BUILDDIR)/$(CPUFEATURES_SRC_DIR)
+ 
+-$(CPUFEATURES_BUILDDIR)/build-compiled: $(CPUFEATURES_BUILDDIR)/source-extracted
++# Read each CPUID leaf once: 70 CPUID instructions per process start take 0.4 ms in a virtual machine
++$(CPUFEATURES_BUILDDIR)/cpufeatures-cpuid-once.patch-applied: $(CPUFEATURES_BUILDDIR)/source-extracted
++	cd $(dir $@) && \
++		patch -p1 -f < $(SRCDIR)/patches/cpufeatures-cpuid-once.patch
++	echo 1 > $@
++
++$(CPUFEATURES_BUILDDIR)/build-compiled: $(CPUFEATURES_BUILDDIR)/cpufeatures-cpuid-once.patch-applied
+ 	$(MAKE) -C $(dir $<) $(CPUFEATURES_MFLAGS) lib
+ 	echo 1 > $@
+ 
+diff --git a/deps/patches/cpufeatures-cpuid-once.patch b/deps/patches/cpufeatures-cpuid-once.patch
+new file mode 100644
+index 00000000..8b881ba8
+--- /dev/null
++++ b/deps/patches/cpufeatures-cpuid-once.patch
+@@ -0,0 +1,224 @@
++--- a/src/host_x86.cpp
+++++ b/src/host_x86.cpp
++@@ -30,25 +30,44 @@
++     unsigned eax, ebx, ecx, edx;
++ };
++ 
++-static CPUIDResult cpuid(unsigned leaf, unsigned subleaf = 0) {
++-    CPUIDResult r = {};
++-    __cpuid_count(leaf, subleaf, r.eax, r.ebx, r.ecx, r.edx);
++-    return r;
++-}
+++// CPUID as the core we are running on answers it. Each leaf is read once:
+++// in a virtual machine every CPUID instruction exits to the hypervisor, which
+++// takes microseconds, and detection asks for the same few leaves many times.
+++class CPUID {
+++public:
+++    CPUIDResult operator()(unsigned leaf, unsigned subleaf = 0) {
+++        for (unsigned i = 0; i < count; i++) {
+++            if (cache[i].leaf == leaf && cache[i].subleaf == subleaf)
+++                return cache[i].result;
+++        }
+++        CPUIDResult r = {};
+++        __cpuid_count(leaf, subleaf, r.eax, r.ebx, r.ecx, r.edx);
+++        if (count < sizeof(cache) / sizeof(cache[0]))
+++            cache[count++] = {leaf, subleaf, r};
+++        return r;
+++    }
+++
+++private:
+++    struct {
+++        unsigned leaf, subleaf;
+++        CPUIDResult result;
+++    } cache[16];
+++    unsigned count = 0;
+++};
++ 
++-static unsigned cpuid_max_leaf() {
+++static unsigned cpuid_max_leaf(CPUID &cpuid) {
++     return cpuid(0).eax;
++ }
++ 
++-static unsigned cpuid_max_ext_leaf() {
+++static unsigned cpuid_max_ext_leaf(CPUID &cpuid) {
++     return cpuid(0x80000000).eax;
++ }
++ 
++ // CPUID(7, 0).EDX bit 15: package contains heterogeneous core types
++ // (Intel "Hybrid" — Alder Lake and later) with potentially different
++ // CPU features available / enabled on each core.
++-static bool cpu_is_hybrid_arch() {
++-    if (cpuid_max_leaf() < 7) return false;
+++static bool cpu_is_hybrid_arch(CPUID &cpuid) {
+++    if (cpuid_max_leaf(cpuid) < 7) return false;
++     auto r = cpuid(7, 0);
++     return (r.edx >> 15) & 1;
++ }
++@@ -59,7 +78,7 @@
++ 
++ enum Vendor { VENDOR_INTEL, VENDOR_AMD, VENDOR_OTHER };
++ 
++-static Vendor get_vendor() {
+++static Vendor get_vendor(CPUID &cpuid) {
++     auto r = cpuid(0);
++     if (r.ebx == 0x756e6547 && r.edx == 0x49656e69 && r.ecx == 0x6c65746e)
++         return VENDOR_INTEL;
++@@ -76,11 +95,11 @@
++ 
++ // Test a single CPUID feature bit. Returns false if the leaf isn't supported
++ // or the bit is clear. `reg` is one of 'a','b','c','d'.
++-static bool cpuid_bit(unsigned leaf, unsigned subleaf, char reg, unsigned bit) {
+++static bool cpuid_bit(CPUID &cpuid, unsigned leaf, unsigned subleaf, char reg, unsigned bit) {
++     if (leaf < 0x80000000u) {
++-        if (cpuid_max_leaf() < leaf) return false;
+++        if (cpuid_max_leaf(cpuid) < leaf) return false;
++     } else {
++-        if (cpuid_max_ext_leaf() < leaf) return false;
+++        if (cpuid_max_ext_leaf(cpuid) < leaf) return false;
++     }
++     if (leaf == 7 && subleaf > cpuid(7, 0).eax) return false;
++     auto r = cpuid(leaf, subleaf);
++@@ -94,7 +113,7 @@
++     return ((val >> bit) & 1u) != 0;
++ }
++ 
++-static CPUModel get_cpu_model() {
+++static CPUModel get_cpu_model(CPUID &cpuid) {
++     auto r = cpuid(1);
++     CPUModel m;
++     m.stepping = r.eax & 0xf;
++@@ -116,13 +135,13 @@
++ 
++ // Model number -> CPU name. Mapping mirrors LLVM's
++ // getIntelProcessorTypeAndSubtype() (llvm/lib/TargetParser/Host.cpp).
++-static const char *detect_intel_cpu(const CPUModel &m) {
+++static const char *detect_intel_cpu(CPUID &cpuid, const CPUModel &m) {
++     // Family 15 (NetBurst): Pentium 4 / Xeon / Nocona.
++     if (m.family == 15) {
++ #if defined(__x86_64__) || defined(_M_X64)
++         return "nocona"; // any family-15 chip running x86_64 is Nocona-class
++ #else
++-        return cpuid_bit(1, 0, 'c', 0) ? "prescott" : "pentium4"; // sse3
+++        return cpuid_bit(cpuid, 1, 0, 'c', 0) ? "prescott" : "pentium4"; // sse3
++ #endif
++     }
++ 
++@@ -167,8 +186,8 @@
++     case 0xa6: return "skylake"; // Comet Lake-U
++     case 0xa7: return "rocketlake";
++     case 0x55: // SKX / CLX / CPX — distinguished by feature bits, not stepping
++-        if (cpuid_bit(7, 1, 'a', 5))  return "cooperlake";   // avx512bf16
++-        if (cpuid_bit(7, 0, 'c', 11)) return "cascadelake";  // avx512vnni
+++        if (cpuid_bit(cpuid, 7, 1, 'a', 5))  return "cooperlake";   // avx512bf16
+++        if (cpuid_bit(cpuid, 7, 0, 'c', 11)) return "cascadelake";  // avx512vnni
++         return "skylake-avx512";
++     case 0x66: return "cannonlake";
++     case 0x6a:
++@@ -233,7 +252,7 @@
++ 
++ // Model -> CPU name. Mapping mirrors LLVM's
++ // getAMDProcessorTypeAndSubtype() (llvm/lib/TargetParser/Host.cpp).
++-static const char *detect_amd_cpu(const CPUModel &m) {
+++static const char *detect_amd_cpu(CPUID &cpuid, const CPUModel &m) {
++     switch (m.family) {
++     // Family 6 (K7) and 15 (K8) need feature probes for the SSE/SSE3 split.
++     // 64-bit AMD chips start at K8 with SSE2 mandatory; family 6 only appears
++@@ -304,14 +323,15 @@
++ #if defined(__i386__) || defined(_M_IX86)
++     cpu_name = "pentium4";
++ #else
++-    Vendor v = get_vendor();
++-    CPUModel m = get_cpu_model();
+++    CPUID cpuid;
+++    Vendor v = get_vendor(cpuid);
+++    CPUModel m = get_cpu_model(cpuid);
++ 
++     const char *name;
++     if (v == VENDOR_INTEL)
++-        name = detect_intel_cpu(m);
+++        name = detect_intel_cpu(cpuid, m);
++     else if (v == VENDOR_AMD)
++-        name = detect_amd_cpu(m);
+++        name = detect_amd_cpu(cpuid, m);
++     else
++         name = "generic";
++ 
++@@ -447,21 +467,14 @@
++ 
++ // Compute features visible on the currently running core, starting from
++ // the supplied baseline (CPU-table features + always-present features).
++-static FeatureBits compute_features_on_current_core(const FeatureBits &baseline) {
+++// `cpuid` must hold answers of this core only.
+++static FeatureBits compute_features_on_current_core(const FeatureBits &baseline, CPUID &cpuid) {
++     FeatureBits features = baseline;
++     FeatureBits to_enable{};
++     FeatureBits to_disable{};
++ 
++-    unsigned max_leaf = cpuid_max_leaf();
++-    unsigned max_ext = cpuid_max_ext_leaf();
++-
++-    // Walk the table, cache CPUID results to avoid redundant calls
++-    struct {
++-        unsigned leaf, subleaf;
++-        CPUIDResult result;
++-        bool valid;
++-    } cache[8] = {};
++-    unsigned cache_count = 0;
+++    unsigned max_leaf = cpuid_max_leaf(cpuid);
+++    unsigned max_ext = cpuid_max_ext_leaf(cpuid);
++ 
++     for (const auto &entry : cpuid_features) {
++         const FeatureEntry *f = find_feature(entry.feature_name);
++@@ -477,22 +490,7 @@
++             feature_set(&to_disable, f->bit);
++             continue;
++         }
++-        CPUIDResult r = {};
++-        bool found = false;
++-        for (unsigned c = 0; c < cache_count; c++) {
++-            if (cache[c].leaf == entry.leaf && cache[c].subleaf == entry.subleaf) {
++-                r = cache[c].result;
++-                found = true;
++-                break;
++-            }
++-        }
++-        if (!found) {
++-            r = cpuid(entry.leaf, entry.subleaf);
++-            if (cache_count < 8) {
++-                cache[cache_count] = {entry.leaf, entry.subleaf, r, true};
++-                cache_count++;
++-            }
++-        }
+++        CPUIDResult r = cpuid(entry.leaf, entry.subleaf);
++ 
++         unsigned reg_val = 0;
++         switch (entry.reg) {
++@@ -508,7 +506,7 @@
++     }
++ 
++     // AMD reports prefetchi in 0x80000021 EAX[20] instead of leaf 7 sub 1.
++-    if (cpuid_bit(0x80000021, 0, 'a', 20)) {
+++    if (cpuid_bit(cpuid, 0x80000021, 0, 'a', 20)) {
++         unsigned bit = find_feature("prefetchi")->bit;
++         feature_set(&to_enable, bit);
++         feature_clear(&to_disable, bit);
++@@ -649,14 +647,16 @@
++ #endif
++ 
++     // Detect CPUID/XCR0-derived features (on all cores, if necessary)
++-    FeatureBits all_cpu_features = compute_features_on_current_core(features);
++-    if (cpu_is_hybrid_arch()) {
+++    CPUID cpuid;
+++    FeatureBits all_cpu_features = compute_features_on_current_core(features, cpuid);
+++    if (cpu_is_hybrid_arch(cpuid)) {
++         // Intersect CPUID/XCR0-derived features across every CPU we are
++         // allowed to run on. On hybrid CPUs the per-core results differ, and
++         // callers need a feature set that holds on any core they may be
++         // scheduled to later.
++         for_each_schedulable_cpu([&]() {
++-            FeatureBits per_core = compute_features_on_current_core(features);
+++            CPUID core_cpuid;
+++            FeatureBits per_core = compute_features_on_current_core(features, core_cpuid);
++             for (unsigned i = 0; i < TARGET_FEATURE_WORDS; i++)
++                 all_cpu_features.bits[i] &= per_core.bits[i];
++         });
+diff --git a/src/datatype.c b/src/datatype.c
+index 80fe7aef..1eb7cf00 100644
+--- a/src/datatype.c
++++ b/src/datatype.c
+@@ -1571,9 +1571,7 @@ JL_DLLEXPORT int jl_atomic_storeonce_bits(jl_datatype_t *dt, char *dst, const jl
+         return v;                                                                       \
+     }
+ PERMBOXN_FUNC(8)
+-PERMBOXN_FUNC(16)
+ PERMBOXN_FUNC(32)
+-PERMBOXN_FUNC(64)
+ 
+ #define UNBOX_FUNC(j_type,c_type)                                       \
+     JL_DLLEXPORT c_type jl_unbox_##j_type(jl_value_t *v) JL_NOTSAFEPOINT\
+@@ -1673,31 +1671,44 @@ JL_DLLEXPORT jl_value_t *jl_box_uint8(uint8_t x)
+     return jl_boxed_uint8_cache[x];
+ }
+ 
++// Fill a cache with the boxes of `n` consecutive values, starting at `first`.
++// They are allocated together: every startup makes thousands of them.
++#define BOX_CACHE_FUNC(nb)                                                              \
++    static void init_box_cache##nb(jl_value_t **cache, size_t n, jl_datatype_t *t,      \
++                                   uintptr_t tag, int64_t first) JL_NOTSAFEPOINT        \
++    {   /* n.b. t must be a concrete isbits datatype of the right size */               \
++        jl_task_t *ct = jl_current_task;                                                \
++        jl_gc_permobjs(ct->ptls, n, LLT_ALIGN(sizeof(uint##nb##_t), sizeof(void*)), t, cache); \
++        for (size_t i = 0; i < n; i++) {                                                \
++            jl_set_typetagof(cache[i], tag, GC_PERM_BITS);                              \
++            *(uint##nb##_t*)jl_data_ptr(cache[i]) = (uint##nb##_t)(first + (int64_t)i); \
++        }                                                                               \
++    }
++BOX_CACHE_FUNC(8)
++BOX_CACHE_FUNC(16)
++BOX_CACHE_FUNC(32)
++BOX_CACHE_FUNC(64)
++
+ void jl_init_box_caches(void)
+ {
+-    int64_t i;
+-    for (i = 0; i < NBOX_C; i++) {
+-        boxed_int32_cache[i]  = jl_permbox32(jl_int32_type, jl_int32_tag, i-NBOX_C/2);
+-        boxed_int64_cache[i]  = jl_permbox64(jl_int64_type, jl_int64_tag, i-NBOX_C/2);
+-        boxed_uint16_cache[i] = jl_permbox16(jl_uint16_type, jl_uint16_tag, i);
+-        boxed_uint64_cache[i] = jl_permbox64(jl_uint64_type, jl_uint64_tag, i);
+-        boxed_uint32_cache[i] = jl_permbox32(jl_uint32_type, jl_uint32_tag, i);
+-        boxed_int16_cache[i]  = jl_permbox16(jl_int16_type, jl_int16_tag, i-NBOX_C/2);
++    init_box_cache32(boxed_int32_cache, NBOX_C, jl_int32_type, jl_int32_tag, -NBOX_C/2);
++    init_box_cache64(boxed_int64_cache, NBOX_C, jl_int64_type, jl_int64_tag, -NBOX_C/2);
++    init_box_cache16(boxed_uint16_cache, NBOX_C, jl_uint16_type, jl_uint16_tag, 0);
++    init_box_cache64(boxed_uint64_cache, NBOX_C, jl_uint64_type, jl_uint64_tag, 0);
++    init_box_cache32(boxed_uint32_cache, NBOX_C, jl_uint32_type, jl_uint32_tag, 0);
++    init_box_cache16(boxed_int16_cache, NBOX_C, jl_int16_type, jl_int16_tag, -NBOX_C/2);
+ #ifdef _P64
+-        boxed_ssavalue_cache[i] = jl_permbox64(jl_ssavalue_type, jl_ssavalue_tag, i);
+-        boxed_slotnumber_cache[i] = jl_permbox64(jl_slotnumber_type, jl_slotnumber_tag, i);
++    init_box_cache64(boxed_ssavalue_cache, NBOX_C, jl_ssavalue_type, jl_ssavalue_tag, 0);
++    init_box_cache64(boxed_slotnumber_cache, NBOX_C, jl_slotnumber_type, jl_slotnumber_tag, 0);
+ #else
+-        boxed_ssavalue_cache[i] = jl_permbox32(jl_ssavalue_type, jl_ssavalue_tag, i);
+-        boxed_slotnumber_cache[i] = jl_permbox32(jl_slotnumber_type, jl_slotnumber_tag, i);
++    init_box_cache32(boxed_ssavalue_cache, NBOX_C, jl_ssavalue_type, jl_ssavalue_tag, 0);
++    init_box_cache32(boxed_slotnumber_cache, NBOX_C, jl_slotnumber_type, jl_slotnumber_tag, 0);
+ #endif
+-    }
+-    for (i = 0; i < 128; i++) {
++    for (int i = 0; i < 128; i++) {
+         boxed_char_cache[i] = jl_permbox32(jl_char_type, jl_char_tag, i << 24);
+     }
+-    for (i = 0; i < 256; i++) {
+-        jl_boxed_uint8_cache[i] = jl_permbox8(jl_uint8_type, jl_uint8_tag, i);
+-        jl_boxed_int8_cache[i] = jl_permbox8(jl_int8_type, jl_int8_tag, i);
+-    }
++    init_box_cache8(jl_boxed_uint8_cache, 256, jl_uint8_type, jl_uint8_tag, 0);
++    init_box_cache8(jl_boxed_int8_cache, 256, jl_int8_type, jl_int8_tag, 0);
+ }
+ 
+ JL_DLLEXPORT jl_value_t *jl_box_bool(int8_t x)
+diff --git a/src/gc-interface.h b/src/gc-interface.h
+index 4f954dd6..4723f1ff 100644
+--- a/src/gc-interface.h
++++ b/src/gc-interface.h
+@@ -291,6 +291,12 @@ JL_DLLEXPORT void *jl_gc_perm_alloc(size_t sz, int zero, unsigned align,
+ //              the allocated object. All objects stored in fields of this object
+ //              must be either permanently allocated or have other roots.
+ struct _jl_value_t *jl_gc_permobj(struct _jl_tls_states_t *ptls, size_t sz, void *ty, unsigned align) JL_NOTSAFEPOINT;
++// Permanently allocates `n` objects of the size and the immutable type given, each as
++// `jl_gc_permobj` does with the default alignment, and stores them in `objs`. For the tables
++// of objects that are made at startup: one call for each of thousands of objects costs more
++// than the objects.
++void jl_gc_permobjs(struct _jl_tls_states_t *ptls, size_t n, size_t sz, void *ty,
++                    struct _jl_value_t **objs) JL_NOTSAFEPOINT;
+ // This function notifies the GC about memory addresses that are set when loading the boot image.
+ // The GC may use that information to, for instance, determine that such objects should
+ // be treated as marked and belonged to the old generation in nursery collections.
+diff --git a/src/gc-mmtk/gc-mmtk.c b/src/gc-mmtk/gc-mmtk.c
+index 5390731a..2c1f630f 100644
+--- a/src/gc-mmtk/gc-mmtk.c
++++ b/src/gc-mmtk/gc-mmtk.c
+@@ -1391,6 +1391,12 @@ jl_value_t *jl_gc_permobj(jl_ptls_t ptls, size_t sz, void *ty, unsigned align) J
+     return jl_valueof(o);
+ }
+ 
++void jl_gc_permobjs(jl_ptls_t ptls, size_t n, size_t sz, void *ty, jl_value_t **objs) JL_NOTSAFEPOINT
++{
++    for (size_t i = 0; i < n; i++)
++        objs[i] = jl_gc_permobj(ptls, sz, ty, 0);
++}
++
+ JL_DLLEXPORT void *jl_gc_managed_malloc(size_t sz)
+ {
+     jl_ptls_t ptls = jl_current_task->ptls;
+diff --git a/src/gc-stock.c b/src/gc-stock.c
+index a93828bc..989738e9 100644
+--- a/src/gc-stock.c
++++ b/src/gc-stock.c
+@@ -4861,6 +4861,23 @@ jl_value_t *jl_gc_permobj(jl_ptls_t _ptls, size_t sz, void *ty, unsigned align)
+     return v;
+ }
+ 
++void jl_gc_permobjs(jl_ptls_t _ptls, size_t n, size_t sz, void *ty, jl_value_t **objs) JL_NOTSAFEPOINT
++{
++    // one piece of memory for all of them: the lock is not taken for every object
++    const size_t allocsz = sz + sizeof(jl_taggedvalue_t);
++    unsigned align = ((sz == 0) ? sizeof(void*) : (allocsz <= sizeof(void*) * 2 ?
++                                                      sizeof(void*) * 2 : 16));
++    size_t stride = LLT_ALIGN(allocsz, align);
++    // a mutable object would need another word, for its `objectid`
++    assert(!(ty && jl_is_datatype(ty) && ((jl_datatype_t*)ty)->name && ((jl_datatype_t*)ty)->name->mutabl));
++    char *p = (char*)jl_gc_perm_alloc(n * stride, 0, align, sizeof(void*) % align);
++    for (size_t i = 0; i < n; i++) {
++        jl_value_t *v = jl_valueof(p + i * stride);
++        jl_set_typeof(v, (void*)(((uintptr_t)(ty) | GC_PERM_BITS)));
++        objs[i] = v;
++    }
++}
++
+ JL_DLLEXPORT int jl_gc_enable_conservative_gc_support(void)
+ {
+     if (jl_is_initialized()) {
+diff --git a/src/jltypes.c b/src/jltypes.c
+index 49d76cc1..86c1c488 100644
+--- a/src/jltypes.c
++++ b/src/jltypes.c
+@@ -4347,17 +4347,19 @@ void export_jl_sysimg_globals(void)
+ void export_jl_sysimg_globals(void)
+ {
+     // Use jl_dlsym to reference "jl_"#name from the jl_libjulia_handle instead
+-    // of directly making a symbol from it which will have problems with cpp
++    // of directly making a symbol from it which will have problems with cpp.
++    // libjulia defines every one of these, so do not ask jl_dlsym to check that
++    // (search_deps = 1): the check costs ten times the lookup, at every startup.
+ #define XX(name, type) do { \
+         type *ptr; \
+-        jl_dlsym(jl_libjulia_handle, "jl_" #name, (void**)&ptr, 1, 0); \
++        jl_dlsym(jl_libjulia_handle, "jl_" #name, (void**)&ptr, 1, 1); \
+         *ptr = jl_##name; \
+     } while (0);
+     JL_EXPORTED_DATA_POINTERS(XX)
+ #undef XX
+ #define YY(name, type) do { \
+         type *ptr; \
+-        jl_dlsym(jl_libjulia_handle, "jl_" #name, (void**)&ptr, 1, 0); \
++        jl_dlsym(jl_libjulia_handle, "jl_" #name, (void**)&ptr, 1, 1); \
+         *ptr = jl_##name; \
+     } while (0);
+     JL_CONST_GLOBAL_VARS(YY)
+diff --git a/src/processor.cpp b/src/processor.cpp
+index 3c1a79ad..60b45a40 100644
+--- a/src/processor.cpp
++++ b/src/processor.cpp
+@@ -64,10 +64,15 @@ static inline jl_image_t load_sysimg_target(jl_image_buf_t image, F &&callback,
+         jl_error("Image file is not compatible with this version of Julia");
+     }
+ 
+-    std::vector<void*> fvars(pointers->header->nfvars);
++    // The function pointers are collected in the table that is returned, and the
++    // list of clones gets its room at once (a function has at most one clone):
++    // copying these costs page faults at every startup.
++    size_t nfvars = pointers->header->nfvars;
++    void **fvars = nfvars ? (void**) calloc(nfvars, sizeof(void*)) : nullptr;
+     std::vector<const char*> gvars(pointers->header->ngvars);
+ 
+     std::vector<std::pair<uint32_t, void*>> clones;
++    clones.reserve(nfvars);
+ 
+     for (unsigned i = 0; i < pointers->header->nshards; i++) {
+         auto shard = pointers->shards[i];
+@@ -174,14 +179,12 @@ static inline jl_image_t load_sysimg_target(jl_image_buf_t image, F &&callback,
+         }
+     }
+ 
+-    if (!fvars.empty()) {
+-        auto ptrs = (void**) malloc(sizeof(void*) * fvars.size());
+-        for (size_t i = 0; i < fvars.size(); i++) {
++    if (nfvars != 0) {
++        for (size_t i = 0; i < nfvars; i++) {
+             assert(fvars[i] && "Missing function pointer!");
+-            ptrs[i] = fvars[i];
+         }
+-        res.fptrs.ptrs = ptrs;
+-        res.fptrs.nptrs = fvars.size();
++        res.fptrs.ptrs = fvars;
++        res.fptrs.nptrs = nfvars;
+     }
+ 
+     if (!gvars.empty()) {
+@@ -196,16 +199,30 @@ static inline jl_image_t load_sysimg_target(jl_image_buf_t image, F &&callback,
+     }
+ 
+     if (!clones.empty()) {
+-        assert(!fvars.empty());
+-        std::sort(clones.begin(), clones.end(),
+-            [](const std::pair<uint32_t, const void*> &a, const std::pair<uint32_t, const void*> &b) {
+-                return (a.first & jl_sysimg_val_mask) < (b.first & jl_sysimg_val_mask);
+-        });
++        assert(nfvars != 0);
++        // The clones have to be in the order of their function index. A function
++        // has at most one clone, so the place of each is the number of cloned
++        // functions before it: count them in a bitmap, which costs far less at
++        // every startup than sorting the clones of a system image.
++        size_t nwords = (nfvars + 63) / 64;
++        std::vector<uint64_t> cloned(nwords);
++        for (auto &clone : clones) {
++            uint32_t idx = clone.first & jl_sysimg_val_mask;
++            assert(idx < nfvars);
++            assert(!(cloned[idx / 64] & ((uint64_t)1 << (idx % 64))) && "Function cloned twice!");
++            cloned[idx / 64] |= (uint64_t)1 << (idx % 64);
++        }
++        std::vector<uint32_t> nbefore(nwords);
++        for (size_t i = 1; i < nwords; i++)
++            nbefore[i] = nbefore[i - 1] + __builtin_popcountll(cloned[i - 1]);
+         auto clone_ptrs = (void**) malloc(sizeof(void*) * clones.size());
+         auto clone_idxs = (uint32_t *) malloc(sizeof(uint32_t) * clones.size());
+-        for (size_t i = 0; i < clones.size(); i++) {
+-            clone_idxs[i] = clones[i].first;
+-            clone_ptrs[i] = clones[i].second;
++        for (auto &clone : clones) {
++            uint32_t idx = clone.first & jl_sysimg_val_mask;
++            uint64_t below = cloned[idx / 64] & (((uint64_t)1 << (idx % 64)) - 1);
++            size_t i = nbefore[idx / 64] + __builtin_popcountll(below);
++            clone_idxs[i] = clone.first;
++            clone_ptrs[i] = clone.second;
+         }
+         res.fptrs.clone_idxs = clone_idxs;
+         res.fptrs.clone_ptrs = clone_ptrs;

@@ -2,6 +2,7 @@
 #= load =#
 using LinearSolve, NonlinearSolve, Optimization, OptimizationOptimJL
 #= def =#
+using LinearAlgebra: I
 nlf(u, p) = u .* u .- p
 rosen(u, p) = (p[1] - u[1])^2 + p[2] * (u[2] - u[1]^2)^2
 #= first =#

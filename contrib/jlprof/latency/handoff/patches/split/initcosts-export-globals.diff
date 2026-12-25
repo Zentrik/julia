@@ -1,0 +1,27 @@
+diff --git a/src/jltypes.c b/src/jltypes.c
+index 49d76cc1..86c1c488 100644
+--- a/src/jltypes.c
++++ b/src/jltypes.c
+@@ -4347,17 +4347,19 @@ void export_jl_sysimg_globals(void)
+ void export_jl_sysimg_globals(void)
+ {
+     // Use jl_dlsym to reference "jl_"#name from the jl_libjulia_handle instead
+-    // of directly making a symbol from it which will have problems with cpp
++    // of directly making a symbol from it which will have problems with cpp.
++    // libjulia defines every one of these, so do not ask jl_dlsym to check that
++    // (search_deps = 1): the check costs ten times the lookup, at every startup.
+ #define XX(name, type) do { \
+         type *ptr; \
+-        jl_dlsym(jl_libjulia_handle, "jl_" #name, (void**)&ptr, 1, 0); \
++        jl_dlsym(jl_libjulia_handle, "jl_" #name, (void**)&ptr, 1, 1); \
+         *ptr = jl_##name; \
+     } while (0);
+     JL_EXPORTED_DATA_POINTERS(XX)
+ #undef XX
+ #define YY(name, type) do { \
+         type *ptr; \
+-        jl_dlsym(jl_libjulia_handle, "jl_" #name, (void**)&ptr, 1, 0); \
++        jl_dlsym(jl_libjulia_handle, "jl_" #name, (void**)&ptr, 1, 1); \
+         *ptr = jl_##name; \
+     } while (0);
+     JL_CONST_GLOBAL_VARS(YY)

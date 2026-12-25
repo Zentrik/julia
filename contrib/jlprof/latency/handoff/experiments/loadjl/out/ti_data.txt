@@ -1,0 +1,70 @@
+      1.1 ms  Statistics
+      0.7 ms  Printf
+      0.1 ms  Reexport
+      1.9 ms  OrderedCollections
+      7.0 ms  DataStructures
+      0.5 ms  SortingAlgorithms
+      0.1 ms  UUIDs
+      0.1 ms  Compat
+      0.1 ms  Compat → CompatLinearAlgebraExt
+      0.2 ms  Unicode
+      0.4 ms  DataAPI
+      0.1 ms  Future
+      2.6 ms  PooledArrays
+      0.1 ms  IteratorInterfaceExtensions
+      0.1 ms  TableTraits
+      0.7 ms  Base64
+     28.2 ms  StyledStrings
+               ┌ 0.1 ms JuliaSyntaxHighlighting.__init__() 
+      3.6 ms  JuliaSyntaxHighlighting
+               ┌ 0.0 ms Markdown.__init__() 
+      8.4 ms  Markdown
+      6.6 ms  Dates
+      1.9 ms  TOML
+      0.6 ms  Preferences
+      0.2 ms  PrecompileTools
+      4.7 ms  StringManipulation
+      0.1 ms  DataValueInterfaces
+      4.9 ms  Tables
+               ┌ 0.0 ms Crayons.__init__() 
+      2.2 ms  Crayons
+      0.3 ms  LaTeXStrings
+     34.4 ms  PrettyTables
+      1.6 ms  Missings
+      1.0 ms  InvertedIndices
+      5.4 ms  SentinelArrays
+      2.0 ms  InlineStrings
+    101.1 ms  DataFrames
+      1.8 ms  Durations
+               ┌ 0.0 ms Parsers.__init__() 
+     11.6 ms  Parsers
+      1.9 ms  DataStrings
+      0.9 ms  Serialization
+      0.4 ms  Mmap
+      0.8 ms  TranscodingStreams
+               ┌ 0.0 ms Zlib_jll.__init__() 
+      0.3 ms  Zlib_jll
+      0.5 ms  CodecZlib
+      0.4 ms  NetworkOptions
+      0.6 ms  ArgTools
+               ┌ 0.0 ms nghttp2_jll.__init__() 
+      0.2 ms  nghttp2_jll
+               ┌ 0.0 ms OpenSSL_jll.__init__() 
+      0.2 ms  OpenSSL_jll
+               ┌ 0.0 ms LibSSH2_jll.__init__() 
+      0.2 ms  LibSSH2_jll
+               ┌ 0.0 ms Zstd_jll.__init__() 
+      0.2 ms  Zstd_jll
+               ┌ 0.0 ms LibCURL_jll.__init__() 
+      0.2 ms  LibCURL_jll
+               ┌ 0.0 ms MozillaCACerts_jll.__init__() 
+      0.1 ms  MozillaCACerts_jll
+               ┌ 0.0 ms LibCURL.__init__() 
+      1.4 ms  LibCURL
+               ┌ 0.0 ms Downloads.Curl.__init__() 
+      7.4 ms  Downloads
+               ┌ 0.0 ms CSV.__init__() 
+     41.2 ms  CSV
+      0.1 ms  InlineStrings → ParsersExt
+      0.1 ms  InlineStrings → SerializationExt
+      0.4 ms  CSV → CSVInlineStringsExt

@@ -1,0 +1,176 @@
+==== macro_time@cold  (rounds done: 7 of 7)
+-- wall
+  base       median      1.2606  min      1.2142  max      1.8618  spread  51.4%  n=7
+  new        median      0.6977  min      0.6722  max      0.9756  spread  43.5%  n=7    -44.7% vs base
+-- cpu
+  base       median      1.2497  min      1.2020  max      1.8450  spread  51.5%  n=7
+  new        median      0.6833  min      0.6641  max      0.9655  spread  44.1%  n=7    -45.3% vs base
+-- first_wall_ms
+  base       median    627.8300  min    603.5300  max    961.2200  spread  57.0%  n=7
+  new        median     63.4000  min     60.5100  max     78.4100  spread  28.2%  n=7    -89.9% vs base
+-- first_compile_ms
+  base       median    608.7000  min    584.0000  max    934.9500  spread  57.7%  n=7
+  new        median     45.9800  min     43.4500  max     56.5800  spread  28.6%  n=7    -92.4% vs base
+-- steady_us
+  base       median     90.9100  min     86.1600  max    136.8400  spread  55.7%  n=7
+  new        median     89.3100  min     88.9500  max    139.0700  spread  56.1%  n=7     -1.8% vs base
+==== macro_time@warm  (rounds done: 7 of 7)
+-- wall
+  base       median      0.5399  min      0.5290  max      0.5702  spread   7.6%  n=7
+  new        median      0.5259  min      0.5102  max      0.5498  spread   7.5%  n=7     -2.6% vs base
+-- cpu
+  base       median      0.5315  min      0.5236  max      0.5569  spread   6.3%  n=7
+  new        median      0.5064  min      0.5024  max      0.5348  spread   6.4%  n=7     -4.7% vs base
+-- first_wall_ms
+  base       median     51.2400  min     49.6600  max     53.3900  spread   7.3%  n=7
+  new        median     27.4000  min     26.6400  max     28.9000  spread   8.2%  n=7    -46.5% vs base
+-- first_compile_ms
+  base       median     33.9000  min     32.5400  max     35.2000  spread   7.8%  n=7
+  new        median     10.0700  min      9.8500  max     10.6700  spread   8.1%  n=7    -70.3% vs base
+-- steady_us
+  base       median     87.1500  min     85.5900  max     92.2400  spread   7.6%  n=7
+  new        median     86.9000  min     85.5900  max     92.9100  spread   8.4%  n=7     -0.3% vs base
+==== base_macros_first_use@off  (rounds done: 7 of 7)
+-- wall
+  base       median      2.0307  min      1.9623  max      2.3625  spread  19.7%  n=7
+  new        median      0.6953  min      0.6387  max      0.7786  spread  20.1%  n=7    -65.8% vs base
+-- cpu
+  base       median      2.0120  min      1.9439  max      2.3358  spread  19.5%  n=7
+  new        median      0.6785  min      0.6225  max      0.7546  spread  19.5%  n=7    -66.3% vs base
+-- first_ms
+  base       median   1555.7200  min   1502.4700  max   1802.8100  spread  19.3%  n=7
+  new        median    184.9900  min    175.1800  max    208.9300  spread  18.2%  n=7    -88.1% vs base
+-- second_ms
+  base       median     11.0400  min     10.4400  max     11.6300  spread  10.8%  n=7
+  new        median      8.0200  min      7.7500  max     10.4500  spread  33.7%  n=7    -27.4% vs base
+-- overhead_ms
+  base       median   1544.4200  min   1492.0300  max   1791.4800  spread  19.4%  n=7
+  new        median    176.9700  min    167.4400  max    198.4800  spread  17.5%  n=7    -88.5% vs base
+-- failures
+  base       median      0.0000  min      0.0000  max      0.0000  spread   0.0%  n=7
+  new        median      0.0000  min      0.0000  max      0.0000  spread   0.0%  n=7
+==== base_macros_first_use@cold  (rounds done: 7 of 7)
+-- wall
+  base       median      2.4336  min      2.0679  max      2.7361  spread  27.5%  n=7
+  new        median      0.6654  min      0.6347  max      0.8552  spread  33.1%  n=7    -72.7% vs base
+-- cpu
+  base       median      2.3844  min      2.0580  max      2.6974  spread  26.8%  n=7
+  new        median      0.6455  min      0.6163  max      0.8536  spread  36.7%  n=7    -72.9% vs base
+-- first_ms
+  base       median   1932.8000  min   1584.5500  max   2158.4300  spread  29.7%  n=7
+  new        median    197.0700  min    186.5500  max    256.6700  spread  35.6%  n=7    -89.8% vs base
+-- second_ms
+  base       median     12.7700  min     10.7200  max     14.9500  spread  33.1%  n=7
+  new        median      8.1300  min      7.3700  max     12.1500  spread  58.8%  n=7    -36.3% vs base
+-- overhead_ms
+  base       median   1919.7600  min   1573.8300  max   2143.4800  spread  29.7%  n=7
+  new        median    188.9200  min    179.0700  max    244.5200  spread  34.6%  n=7    -90.2% vs base
+-- failures
+  base       median      0.0000  min      0.0000  max      0.0000  spread   0.0%  n=7
+  new        median      0.0000  min      0.0000  max      0.0000  spread   0.0%  n=7
+==== base_macros_first_use@warm  (rounds done: 7 of 7)
+-- wall
+  base       median      0.3163  min      0.3109  max      0.4346  spread  39.1%  n=7
+  new        median      0.2873  min      0.2222  max      0.3049  spread  28.8%  n=7     -9.2% vs base
+-- cpu
+  base       median      0.3058  min      0.2995  max      0.4192  spread  39.1%  n=7
+  new        median      0.2713  min      0.2102  max      0.2891  spread  29.1%  n=7    -11.3% vs base
+-- first_ms
+  base       median    160.0700  min    151.8400  max    214.9100  spread  39.4%  n=7
+  new        median     90.4600  min     69.9300  max    106.9000  spread  40.9%  n=7    -43.5% vs base
+-- second_ms
+  base       median      9.7800  min      8.8100  max     14.3200  spread  56.3%  n=7
+  new        median      8.8500  min      7.2100  max     12.8900  spread  64.2%  n=7     -9.5% vs base
+-- overhead_ms
+  base       median    149.9300  min    143.0300  max    200.6000  spread  38.4%  n=7
+  new        median     81.6000  min     62.4400  max     94.0200  spread  38.7%  n=7    -45.6% vs base
+-- failures
+  base       median      0.0000  min      0.0000  max      0.0000  spread   0.0%  n=7
+  new        median      0.0000  min      0.0000  max      0.0000  spread   0.0%  n=7
+==== macro_first_use@off  (rounds done: 7 of 7)
+-- wall
+  base       median      3.8994  min      3.7637  max      4.2706  spread  13.0%  n=7
+  new        median      0.2584  min      0.2436  max      0.2994  spread  21.6%  n=7    -93.4% vs base
+-- cpu
+  base       median      3.8722  min      3.7453  max      4.2488  spread  13.0%  n=7
+  new        median      0.2459  min      0.2312  max      0.2842  spread  21.6%  n=7    -93.7% vs base
+-- define_ms
+  base       median     85.9100  min     76.8000  max     88.2000  spread  13.3%  n=7
+  new        median     64.7300  min     64.1900  max     96.4700  spread  49.9%  n=7    -24.7% vs base
+-- first_ms
+  base       median   3635.1100  min   3525.1500  max   3970.3600  spread  12.2%  n=7
+  new        median     20.4400  min     20.1000  max     27.5200  spread  36.3%  n=7    -99.4% vs base
+-- second_ms
+  base       median      9.6400  min      9.0200  max     16.5800  spread  78.4%  n=7
+  new        median      8.9600  min      8.3800  max     16.2800  spread  88.2%  n=7     -7.1% vs base
+==== macro_first_use@cold  (rounds done: 7 of 7)
+-- wall
+  base       median      3.9960  min      3.7742  max      5.9871  spread  55.4%  n=7
+  new        median      0.2866  min      0.2608  max      0.3595  spread  34.4%  n=7    -92.8% vs base
+-- cpu
+  base       median      3.9966  min      3.7764  max      5.9873  spread  55.3%  n=7
+  new        median      0.2794  min      0.2491  max      0.3455  spread  34.5%  n=7    -93.0% vs base
+-- define_ms
+  base       median     80.5900  min     80.0600  max    148.5800  spread  85.0%  n=7
+  new        median     72.7400  min     63.5500  max    111.7300  spread  66.2%  n=7     -9.7% vs base
+-- first_ms
+  base       median   3735.2900  min   3513.0900  max   5594.5300  spread  55.7%  n=7
+  new        median     21.4600  min     20.7300  max     35.2100  spread  67.5%  n=7    -99.4% vs base
+-- second_ms
+  base       median     10.2000  min      9.1000  max     16.8600  spread  76.1%  n=7
+  new        median      9.2800  min      9.1200  max     14.2700  spread  55.5%  n=7     -9.0% vs base
+==== macro_first_use@warm  (rounds done: 7 of 7)
+-- wall
+  base       median      0.4075  min      0.3963  max      0.6009  spread  50.2%  n=7
+  new        median      0.1733  min      0.1671  max      0.2437  spread  44.2%  n=7    -57.5% vs base
+-- cpu
+  base       median      0.3946  min      0.3858  max      0.5941  spread  52.8%  n=7
+  new        median      0.1604  min      0.1568  max      0.2313  spread  46.5%  n=7    -59.4% vs base
+-- define_ms
+  base       median     54.5300  min     51.9700  max    106.7300  spread 100.4%  n=7
+  new        median     57.8400  min     51.2300  max     91.8900  spread  70.3%  n=7     +6.1% vs base
+-- first_ms
+  base       median    252.2600  min    248.2200  max    372.2600  spread  49.2%  n=7
+  new        median     21.5400  min     20.3600  max     31.8100  spread  53.2%  n=7    -91.5% vs base
+-- second_ms
+  base       median      9.8900  min      9.1600  max     16.2100  spread  71.3%  n=7
+  new        median      9.4300  min      8.9800  max     15.5800  spread  70.0%  n=7     -4.7% vs base
+==== base_macros_first_use@off-O0  (rounds done: 7 of 7)
+-- wall
+  base       median      0.8168  min      0.7839  max      0.9266  spread  17.5%  n=7
+  new        median      0.3458  min      0.3300  max      0.3899  spread  17.3%  n=7    -57.7% vs base
+-- cpu
+  base       median      0.8033  min      0.7710  max      0.9074  spread  17.0%  n=7
+  new        median      0.3299  min      0.3209  max      0.3681  spread  14.3%  n=7    -58.9% vs base
+-- first_ms
+  base       median    569.0900  min    546.7000  max    672.8600  spread  22.2%  n=7
+  new        median    107.5400  min    103.4800  max    122.8200  spread  18.0%  n=7    -81.1% vs base
+-- second_ms
+  base       median      9.7600  min      9.4300  max     11.3100  spread  19.3%  n=7
+  new        median      7.4400  min      7.0700  max      9.1100  spread  27.4%  n=7    -23.8% vs base
+-- overhead_ms
+  base       median    559.3200  min    536.9400  max    661.5500  spread  22.3%  n=7
+  new        median    100.3500  min     96.0500  max    113.7200  spread  17.6%  n=7    -82.1% vs base
+-- failures
+  base       median      0.0000  min      0.0000  max      0.0000  spread   0.0%  n=7
+  new        median      0.0000  min      0.0000  max      0.0000  spread   0.0%  n=7
+==== base_macros_first_use@warm-O0  (rounds done: 7 of 7)
+-- wall
+  base       median      0.3068  min      0.2900  max      0.4022  spread  36.6%  n=7
+  new        median      0.2201  min      0.2176  max      0.2429  spread  11.5%  n=7    -28.3% vs base
+-- cpu
+  base       median      0.2913  min      0.2804  max      0.3949  spread  39.3%  n=7
+  new        median      0.2087  min      0.2066  max      0.2270  spread   9.8%  n=7    -28.3% vs base
+-- first_ms
+  base       median    150.3600  min    146.1400  max    211.1100  spread  43.2%  n=7
+  new        median     72.1600  min     70.4900  max     74.7000  spread   5.8%  n=7    -52.0% vs base
+-- second_ms
+  base       median      8.8000  min      8.6000  max     13.0500  spread  50.6%  n=7
+  new        median      7.2400  min      7.0000  max      8.6100  spread  22.2%  n=7    -17.7% vs base
+-- overhead_ms
+  base       median    141.5600  min    137.5400  max    198.0600  spread  42.8%  n=7
+  new        median     64.8900  min     63.2800  max     66.9700  spread   5.7%  n=7    -54.2% vs base
+-- failures
+  base       median      0.0000  min      0.0000  max      0.0000  spread   0.0%  n=7
+  new        median      0.0000  min      0.0000  max      0.0000  spread   0.0%  n=7
+batch took 261 s

@@ -1,0 +1,102 @@
+diff --git a/cli/loader_symbol_probe.c b/cli/loader_symbol_probe.c
+index 18324c2c..b8010ff9 100644
+--- a/cli/loader_symbol_probe.c
++++ b/cli/loader_symbol_probe.c
+@@ -12,6 +12,53 @@
+ #include <sys/mman.h>
+ #include <linux/elf.h>
+ 
++#ifndef SHT_GNU_HASH
++#define SHT_GNU_HASH 0x6ffffff6
++#endif
++
++// Look for `symbol` in a symbol table of `nsymbols` symbols through its GNU hash
++// table, which finds it without comparing every name: libstdc++ has thousands,
++// and it is searched at every startup. `symsz` is the size of a symbol (in both
++// ELF classes it starts with `st_name`), and `bloomsz` the size of a word of the
++// table's Bloom filter, which is skipped.
++// Returns 1 if the symbol is found. If not, `*nunhashed` is set to the number of
++// symbols at the start of the symbol table that the hash table leaves out (the
++// undefined ones), which still have to be compared one by one.
++static int gnu_hash_locate_symbol(const uint32_t *hashtab, size_t bloomsz,
++                                  const char *symtab, size_t symsz, size_t nsymbols,
++                                  const char *strtab, const char *symbol, size_t *nunhashed)
++{
++    uint32_t nbuckets = hashtab[0];
++    uint32_t symoffset = hashtab[1];
++    uint32_t bloom_size = hashtab[2];
++    const uint32_t *buckets = (const uint32_t *)((const char *)&hashtab[4] + bloom_size * bloomsz);
++    const uint32_t *chain = &buckets[nbuckets];
++    if (nbuckets == 0)
++        return 0; // an empty table leaves out every symbol
++
++    uint32_t hash = 5381;
++    for (const unsigned char *c = (const unsigned char *)symbol; *c != '\0'; c++)
++        hash = hash * 33 + *c;
++
++    // A bucket holds the index of its first symbol (0 if it is empty). The hash of
++    // each symbol is in `chain`, with the low bit set on the last one of the bucket.
++    size_t i = buckets[hash % nbuckets];
++    if (i >= symoffset) {
++        for (; i < nsymbols; i++) {
++            uint32_t chain_hash = chain[i - symoffset];
++            if ((chain_hash | 1) == (hash | 1)) {
++                uint32_t st_name = *(const uint32_t *)&symtab[i * symsz];
++                if (strcmp(&strtab[st_name], symbol) == 0)
++                    return 1;
++            }
++            if (chain_hash & 1)
++                break;
++        }
++    }
++    *nunhashed = symoffset < nsymbols ? symoffset : nsymbols;
++    return 0;
++}
++
+ static Elf64_Shdr *Elf64_get_section(Elf64_Ehdr *hdr, size_t i)
+ {
+     size_t section_header_sz = hdr->e_shentsize;
+@@ -44,7 +91,20 @@ static int Elf64_locate_symbol(Elf64_Ehdr *hdr, const char *symbol)
+         const char *strtab = Elf64_get_strtab(hdr, strtab_shdr);
+ 
+         size_t nsymbols = shdr->sh_size / shdr->sh_entsize;
+-        for (size_t i = 0; i < nsymbols; i++) {
++        // Number of symbols to compare one by one: all of them without a hash table
++        size_t nscan = nsymbols;
++        for (size_t hash_idx = 0; hash_idx < hdr->e_shnum; hash_idx++) {
++            Elf64_Shdr *hash_shdr = Elf64_get_section(hdr, hash_idx);
++            if (hash_shdr->sh_type != SHT_GNU_HASH || hash_shdr->sh_link != sect_idx)
++                continue;
++            const uint32_t *hashtab = (const uint32_t *)&((const char *)hdr)[hash_shdr->sh_offset];
++            const char *symtab = (const char *)Elf64_get_symbol(hdr, shdr, 0);
++            if (gnu_hash_locate_symbol(hashtab, sizeof(Elf64_Addr), symtab, shdr->sh_entsize, nsymbols,
++                                       strtab, symbol, &nscan))
++                return 1;
++            break;
++        }
++        for (size_t i = 0; i < nscan; i++) {
+             Elf64_Sym *sym = Elf64_get_symbol(hdr, shdr, i);
+             const char *name = &strtab[sym->st_name];
+             if (strcmp(name, symbol) == 0)
+@@ -86,7 +146,20 @@ static int Elf32_locate_symbol(Elf32_Ehdr *hdr, const char *symbol)
+         const char *strtab = Elf32_get_strtab(hdr, strtab_shdr);
+ 
+         size_t nsymbols = shdr->sh_size / shdr->sh_entsize;
+-        for (size_t i = 0; i < nsymbols; i++) {
++        // Number of symbols to compare one by one: all of them without a hash table
++        size_t nscan = nsymbols;
++        for (size_t hash_idx = 0; hash_idx < hdr->e_shnum; hash_idx++) {
++            Elf32_Shdr *hash_shdr = Elf32_get_section(hdr, hash_idx);
++            if (hash_shdr->sh_type != SHT_GNU_HASH || hash_shdr->sh_link != sect_idx)
++                continue;
++            const uint32_t *hashtab = (const uint32_t *)&((const char *)hdr)[hash_shdr->sh_offset];
++            const char *symtab = (const char *)Elf32_get_symbol(hdr, shdr, 0);
++            if (gnu_hash_locate_symbol(hashtab, sizeof(Elf32_Addr), symtab, shdr->sh_entsize, nsymbols,
++                                       strtab, symbol, &nscan))
++                return 1;
++            break;
++        }
++        for (size_t i = 0; i < nscan; i++) {
+             Elf32_Sym *sym = Elf32_get_symbol(hdr, shdr, i);
+             const char *name = &strtab[sym->st_name];
+             if (strcmp(name, symbol) == 0)

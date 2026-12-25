@@ -1,0 +1,67 @@
+== mode native
+touch            N=0    fill=0  ns/16K-page: min    3117 mean    3242   minflt/block   4195  sys ns/page   3118
+nohuge           N=0    fill=0  ns/16K-page: min    5261 mean    5462   minflt/block  16384  sys ns/page   5306
+populate         N=2    fill=0  ns/16K-page: min    3594 mean    3657   minflt/block  10240  sys ns/page   3602
+populate         N=8    fill=0  ns/16K-page: min    3072 mean    3152   minflt/block   5728  sys ns/page   3200
+populate         N=32   fill=0  ns/16K-page: min    2956 mean    3043   minflt/block   4576  sys ns/page   2956
+populate         N=128  fill=0  ns/16K-page: min    3013 mean    3161   minflt/block   4288  sys ns/page   3013
+populate         N=512  fill=0  ns/16K-page: min    3000 mean    3113   minflt/block   4216  sys ns/page   3024
+nohuge+populate  N=32   fill=0  ns/16K-page: min    3903 mean    3967   minflt/block  16384  sys ns/page   4016
+huge             N=0    fill=0  ns/16K-page: min    1339 mean    2093   minflt/block     32  sys ns/page   1308
+huge+populate    N=128  fill=0  ns/16K-page: min     795 mean    1084   minflt/block     32  sys ns/page    795
+touch            N=0    fill=1  ns/16K-page: min    2729 mean    3087   minflt/block   4195  sys ns/page   2730
+nohuge           N=0    fill=1  ns/16K-page: min    6241 mean    6438   minflt/block  16384  sys ns/page   6241
+populate         N=2    fill=1  ns/16K-page: min    3774 mean    3837   minflt/block  10240  sys ns/page   3823
+populate         N=8    fill=1  ns/16K-page: min    3299 mean    3493   minflt/block   5728  sys ns/page   3300
+populate         N=32   fill=1  ns/16K-page: min    3282 mean    3479   minflt/block   4576  sys ns/page   3282
+populate         N=128  fill=1  ns/16K-page: min    3343 mean    3522   minflt/block   4288  sys ns/page   3343
+populate         N=512  fill=1  ns/16K-page: min    3292 mean    3769   minflt/block   4216  sys ns/page   2455
+nohuge+populate  N=32   fill=1  ns/16K-page: min    4312 mean    4436   minflt/block  16384  sys ns/page   3466
+huge             N=0    fill=1  ns/16K-page: min    3030 mean    3622   minflt/block     32  sys ns/page   2039
+huge+populate    N=128  fill=1  ns/16K-page: min    1463 mean    2477   minflt/block     32  sys ns/page      0
+== mode advised
+touch            N=0    fill=0  ns/16K-page: min    5387 mean    5454   minflt/block  16384  sys ns/page   3824
+nohuge           N=0    fill=0  ns/16K-page: min    6472 mean    6650   minflt/block  16384  sys ns/page   6468
+populate         N=2    fill=0  ns/16K-page: min    5072 mean    5130   minflt/block  16384  sys ns/page   4637
+populate         N=8    fill=0  ns/16K-page: min    4000 mean    4116   minflt/block  16384  sys ns/page   4125
+populate         N=32   fill=0  ns/16K-page: min    3870 mean    3953   minflt/block  16384  sys ns/page   3898
+populate         N=128  fill=0  ns/16K-page: min    4673 mean    4746   minflt/block  16384  sys ns/page   4715
+populate         N=512  fill=0  ns/16K-page: min    3815 mean    4046   minflt/block  16384  sys ns/page   3815
+nohuge+populate  N=32   fill=0  ns/16K-page: min    3689 mean    3835   minflt/block  16384  sys ns/page   3689
+huge             N=0    fill=0  ns/16K-page: min    2256 mean    2680   minflt/block     32  sys ns/page   2225
+huge+populate    N=128  fill=0  ns/16K-page: min     863 mean    1246   minflt/block     32  sys ns/page    863
+touch            N=0    fill=1  ns/16K-page: min    6230 mean    6363   minflt/block  16384  sys ns/page   6236
+nohuge           N=0    fill=1  ns/16K-page: min    6268 mean    6468   minflt/block  16384  sys ns/page   6269
+populate         N=2    fill=1  ns/16K-page: min    4123 mean    4234   minflt/block  16384  sys ns/page   4202
+populate         N=8    fill=1  ns/16K-page: min    4237 mean    4292   minflt/block  16384  sys ns/page   3398
+populate         N=32   fill=1  ns/16K-page: min    4245 mean    4304   minflt/block  16384  sys ns/page   4357
+populate         N=128  fill=1  ns/16K-page: min    4496 mean    4530   minflt/block  16384  sys ns/page   3580
+populate         N=512  fill=1  ns/16K-page: min    4683 mean    5554   minflt/block  16384  sys ns/page   2795
+nohuge+populate  N=32   fill=1  ns/16K-page: min    4306 mean    4392   minflt/block  16384  sys ns/page   4382
+huge             N=0    fill=1  ns/16K-page: min    2253 mean    2438   minflt/block     32  sys ns/page   2253
+huge+populate    N=128  fill=1  ns/16K-page: min    1843 mean    2188   minflt/block     32  sys ns/page   1843
+== mode off
+touch            N=0    fill=0  ns/16K-page: min    5231 mean    5268   minflt/block  16384  sys ns/page   4428
+nohuge           N=0    fill=0  ns/16K-page: min    5256 mean    5373   minflt/block  16384  sys ns/page   5590
+populate         N=2    fill=0  ns/16K-page: min    3981 mean    4090   minflt/block  16384  sys ns/page   4163
+populate         N=8    fill=0  ns/16K-page: min    4916 mean    4935   minflt/block  16384  sys ns/page   4917
+populate         N=32   fill=0  ns/16K-page: min    3856 mean    4154   minflt/block  16384  sys ns/page   3857
+populate         N=128  fill=0  ns/16K-page: min    3909 mean    4119   minflt/block  16384  sys ns/page   3984
+populate         N=512  fill=0  ns/16K-page: min    3808 mean    3932   minflt/block  16384  sys ns/page   3808
+nohuge+populate  N=32   fill=0  ns/16K-page: min    3724 mean    3809   minflt/block  16384  sys ns/page   3868
+huge             N=0    fill=0  ns/16K-page: min    5199 mean    5297   minflt/block  16384  sys ns/page   3385
+huge+populate    N=128  fill=0  ns/16K-page: min    3895 mean    3922   minflt/block  16384  sys ns/page   3909
+touch            N=0    fill=1  ns/16K-page: min    6187 mean    6353   minflt/block  16384  sys ns/page   4530
+nohuge           N=0    fill=1  ns/16K-page: min    6190 mean    6272   minflt/block  16384  sys ns/page   6348
+populate         N=2    fill=1  ns/16K-page: min    4008 mean    4059   minflt/block  16384  sys ns/page   4051
+populate         N=8    fill=1  ns/16K-page: min    4385 mean    4426   minflt/block  16384  sys ns/page   3523
+populate         N=32   fill=1  ns/16K-page: min    5101 mean    5565   minflt/block  16384  sys ns/page   5090
+populate         N=128  fill=1  ns/16K-page: min    4487 mean    4622   minflt/block  16384  sys ns/page   3751
+populate         N=512  fill=1  ns/16K-page: min    4721 mean    4929   minflt/block  16384  sys ns/page   3687
+nohuge+populate  N=32   fill=1  ns/16K-page: min    4051 mean    4318   minflt/block  16384  sys ns/page   4713
+huge             N=0    fill=1  ns/16K-page: min    6135 mean    6702   minflt/block  16384  sys ns/page   7465
+huge+populate    N=128  fill=1  ns/16K-page: min    4283 mean    4484   minflt/block  16384  sys ns/page   4633
+
+real	7m21.002s
+user	0m0.490s
+sys	0m4.241s

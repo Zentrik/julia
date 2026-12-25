@@ -1,0 +1,503 @@
+diff --git a/base/arrayshow.jl b/base/arrayshow.jl
+index 5b70ea59..540d2273 100644
+--- a/base/arrayshow.jl
++++ b/base/arrayshow.jl
+@@ -162,7 +162,7 @@ string post (printed at the end of the last row of the matrix).
+ Also options to use different ellipsis characters hdots, vdots, ddots.
+ These are repeated every hmod or vmod elements.
+ """
+-function print_matrix(io::IO, X::AbstractVecOrMat,
++@nospecializeinfer function print_matrix(@nospecialize(io::IO), X::AbstractVecOrMat,
+                       pre::AbstractString = " ",  # pre-matrix string
+                       sep::AbstractString = "  ", # separator between elements
+                       post::AbstractString = "",  # post-matrix string
+@@ -170,7 +170,7 @@ function print_matrix(io::IO, X::AbstractVecOrMat,
+                       vdots::AbstractString = "\u22ee",
+                       ddots::AbstractString = "  \u22f1  ",
+                       hmod::Integer = 5, vmod::Integer = 5)
+-    _print_matrix(io, inferencebarrier(X), pre, sep, post, hdots, vdots, ddots, hmod, vmod, unitrange(axes(X,1)), unitrange(axes(X,2)))
++    via_printbuf(_print_matrix, io, inferencebarrier(X), pre, sep, post, hdots, vdots, ddots, hmod, vmod, unitrange(axes(X,1)), unitrange(axes(X,2)))
+ end
+ 
+ function _print_matrix(io, @nospecialize(X::AbstractVecOrMat), pre, sep, post, hdots, vdots, ddots, hmod, vmod, rowsA, colsA)
+@@ -215,6 +215,7 @@ function _print_matrix(io, @nospecialize(X::AbstractVecOrMat), pre, sep, post, h
+                 print_matrix_row(io, X,A,i,colsA,sep,idxlast)
+                 print(io, i == last(rowsA) ? post : postsp)
+                 if i != last(rowsA); println(io); end
++                printbuf_checkpoint(io)
+             end
+         else # rows fit down screen but cols don't, so need horizontal ellipsis
+             c = div(screenwidth-length(hdots)::Int+1,2)+1  # what goes to right of ellipsis
+@@ -228,6 +229,7 @@ function _print_matrix(io, @nospecialize(X::AbstractVecOrMat), pre, sep, post, h
+                 print_matrix_row(io, X, Ralign, i, (n - length(Ralign)) .+ colsA, sep, idxlast)
+                 print(io, i == last(rowsA) ? post : postsp)
+                 if i != last(rowsA); println(io); end
++                printbuf_checkpoint(io)
+             end
+         end
+     else # rows don't fit so will need vertical ellipsis
+@@ -242,6 +244,7 @@ function _print_matrix(io, @nospecialize(X::AbstractVecOrMat), pre, sep, post, h
+                     print_matrix_vdots(io, vdots, A, sep, vmod, 1, false)
+                     print(io, i == last(rowsA) ? post : postsp * '\n')
+                 end
++                printbuf_checkpoint(io)
+             end
+         else # neither rows nor cols fit, so use all 3 kinds of dots
+             c = div(screenwidth-length(hdots)::Int+1,2)+1
+@@ -263,6 +266,7 @@ function _print_matrix(io, @nospecialize(X::AbstractVecOrMat), pre, sep, post, h
+                     print_matrix_vdots(io, vdots, Ralign, sep, vmod, r, false)
+                     print(io, i == last(rowsA) ? post : postsp * '\n')
+                 end
++                printbuf_checkpoint(io)
+             end
+         end
+         if isempty(rowsA)
+@@ -343,6 +347,7 @@ function _show_nd(io::IO, @nospecialize(a::AbstractArray), print_matrix::Functio
+             end
+         end
+         lastidxs = idxs
++        printbuf_checkpoint(io)
+     end
+     if !show_full
+         reached_last_d || print(io, ";"^(nd+2))
+@@ -370,7 +375,10 @@ print_array(io::IO, X::AbstractArray) = show_nd(io, X, print_matrix, true)
+ 
+ # typeinfo aware
+ # implements: show(io::IO, ::MIME"text/plain", X::AbstractArray)
+-function show(io::IO, ::MIME"text/plain", X::AbstractArray)
++@inline @nospecializeinfer show(@nospecialize(io::IO), ::MIME"text/plain", X::AbstractArray) =
++    via_printbuf(_show_text, io, X)
++
++function _show_text(io::IO, X::AbstractArray)
+     if isempty(X) && (get(io, :compact, false)::Bool || X isa AbstractVector)
+         return show(io, X)
+     end
+@@ -476,6 +484,7 @@ function _show_nonempty(io::IO, @nospecialize(X::AbstractMatrix), prefix::String
+                     print(io, " \u2026 ")
+                 end
+             end
++            printbuf_checkpoint(io)
+         end
+         last(rr) != last(indr) && rdots && print(io, "\u2026 ; ")
+     end
+@@ -506,7 +515,9 @@ end
+ _show_empty(io, X::AbstractArray) = summary(io, X)
+ 
+ # typeinfo aware (necessarily)
+-function show(io::IO, X::AbstractArray)
++@inline @nospecializeinfer show(@nospecialize(io::IO), X::AbstractArray) = via_printbuf(_show_repr, io, X)
++
++function _show_repr(io::IO, X::AbstractArray)
+     ndims(X) == 0 && return show_zero_dim(io, X)
+     ndims(X) == 1 && return show_vector(io, X)
+     prefix, implicit = typeinfo_prefix(io, X)
+@@ -539,7 +550,10 @@ end
+ # typeinfo aware
+ # NOTE: v is not constrained to be a vector, as this function can work with iterables
+ # in general (it's used e.g. by show(::IO, ::Set))
+-function show_vector(io::IO, v, opn='[', cls=']')
++@inline @nospecializeinfer show_vector(@nospecialize(io::IO), v, opn='[', cls=']') =
++    via_printbuf(_show_vector, io, v, opn, cls)
++
++function _show_vector(io::IO, v, opn, cls)
+     prefix, implicit = typeinfo_prefix(io, v)
+     print(io, prefix)
+     # directly or indirectly, the context now knows about eltype(v)
+diff --git a/base/dict.jl b/base/dict.jl
+index 991e099a..04593d8f 100644
+--- a/base/dict.jl
++++ b/base/dict.jl
+@@ -1,6 +1,9 @@
+ # This file is a part of Julia. License is MIT: https://julialang.org/license
+ 
+-function show(io::IO, t::AbstractDict{K,V}) where V where K
++@inline @nospecializeinfer show(@nospecialize(io::IO), t::AbstractDict{K,V}) where V where K =
++    via_printbuf(_show_repr, io, t)
++
++function _show_repr(io::IO, t::AbstractDict{K,V}) where V where K
+     recur_io = IOContext(io, :SHOWN_SET => t,
+                              :typeinfo => eltype(t))
+ 
+@@ -17,6 +20,7 @@ function show(io::IO, t::AbstractDict{K,V}) where V where K
+             first = false
+             show(recur_io, pair)
+             n+=1
++            printbuf_checkpoint(io)
+         end
+     end
+     print(io, ')')
+diff --git a/base/filesystem.jl b/base/filesystem.jl
+index 56e770bf..59a33ba7 100644
+--- a/base/filesystem.jl
++++ b/base/filesystem.jl
+@@ -179,6 +179,7 @@ end
+ 
+ rawhandle(file::File) = file.handle
+ setup_stdio(file::File, ::Bool) = (file, false)
++Base.use_printbuf(::File) = true
+ 
+ # Filesystem.open, not Base.open
+ function open(path::AbstractString, flags::Integer, mode::Integer=0)
+diff --git a/base/iostream.jl b/base/iostream.jl
+index d6d0e7fa..bcd4037d 100644
+--- a/base/iostream.jl
++++ b/base/iostream.jl
+@@ -33,6 +33,7 @@ IOStream(name::AbstractString) = IOStream(name, true)
+ 
+ unsafe_convert(T::Type{Ptr{Cvoid}}, s::IOStream) = convert(T, pointer(s.ios))
+ show(io::IO, s::IOStream) = print(io, "IOStream(", s.name, ")")
++use_printbuf(::IOStream) = true
+ 
+ macro _lock_ios(s, expr)
+     s = esc(s)
+diff --git a/base/namedtuple.jl b/base/namedtuple.jl
+index 86dc6189..1f8fc799 100644
+--- a/base/namedtuple.jl
++++ b/base/namedtuple.jl
+@@ -195,7 +195,9 @@ end
+ Tuple(nt::NamedTuple) = (nt...,)
+ (::Type{T})(nt::NamedTuple) where {T <: Tuple} = (t = Tuple(nt); t isa T ? t : convert(T, t)::T)
+ 
+-function show(io::IO, t::NamedTuple)
++@inline @nospecializeinfer show(@nospecialize(io::IO), t::NamedTuple) = via_printbuf(_show_repr, io, t)
++
++function _show_repr(io::IO, t::NamedTuple)
+     n = nfields(t)
+     for i = 1:n
+         # if field types aren't concrete, show full type
+diff --git a/base/set.jl b/base/set.jl
+index 6b16267f..b4dfa26d 100644
+--- a/base/set.jl
++++ b/base/set.jl
+@@ -72,7 +72,9 @@ emptymutable(s::AbstractSet{T}, ::Type{U}=T) where {T,U} = Set{U}()
+ 
+ _similar_for(c::AbstractSet, ::Type{T}, itr, isz, len) where {T} = empty(c, T)
+ 
+-function show(io::IO, s::Set)
++@inline @nospecializeinfer show(@nospecialize(io::IO), s::Set) = via_printbuf(_show_repr, io, s)
++
++function _show_repr(io::IO, s::Set)
+     if isempty(s)
+         if get(io, :typeinfo, Any) == typeof(s)
+             print(io, "Set()")
+diff --git a/base/show.jl b/base/show.jl
+index 0f173a59..a3b64bc0 100644
+--- a/base/show.jl
++++ b/base/show.jl
+@@ -155,7 +155,10 @@ function _truncate_at_width_or_chars(ignore_ANSI::Bool, str::AbstractString, wid
+     end
+ end
+ 
+-function show(io::IO, ::MIME"text/plain", iter::Union{KeySet,ValueIterator})
++@inline @nospecializeinfer show(@nospecialize(io::IO), ::MIME"text/plain", iter::Union{KeySet,ValueIterator}) =
++    via_printbuf(_show_text, io, iter)
++
++function _show_text(io::IO, iter::Union{KeySet,ValueIterator})
+     isempty(iter) && get(io, :compact, false)::Bool && return show(io, iter)
+     summary(io, iter)
+     isempty(iter) && return
+@@ -183,10 +186,14 @@ function show(io::IO, ::MIME"text/plain", iter::Union{KeySet,ValueIterator})
+         else
+             show(io, v)
+         end
++        printbuf_checkpoint(io)
+     end
+ end
+ 
+-function show(io::IO, ::MIME"text/plain", t::AbstractDict{K,V}) where {K,V}
++@inline @nospecializeinfer show(@nospecialize(io::IO), ::MIME"text/plain", t::AbstractDict{K,V}) where {K,V} =
++    via_printbuf(_show_text, io, t)
++
++function _show_text(io::IO, t::AbstractDict{K,V}) where {K,V}
+     (isempty(t) || !haslength(t)) && return show(io, t)
+     # show more descriptively, with one line per key/value pair
+     recur_io = IOContext(io, :SHOWN_SET => t)
+@@ -250,6 +257,7 @@ function show(io::IO, ::MIME"text/plain", t::AbstractDict{K,V}) where {K,V}
+         else
+             show(recur_io_v, v)
+         end
++        printbuf_checkpoint(io)
+     end
+ end
+ 
+@@ -259,7 +267,10 @@ function summary(io::IO, t::AbstractSet)
+     print(io, " with ", n, (n==1 ? " element" : " elements"))
+ end
+ 
+-function show(io::IO, ::MIME"text/plain", t::AbstractSet{T}) where T
++@inline @nospecializeinfer show(@nospecialize(io::IO), ::MIME"text/plain", t::AbstractSet{T}) where {T} =
++    via_printbuf(_show_text, io, t)
++
++function _show_text(io::IO, t::AbstractSet{T}) where T
+     isempty(t) && return show(io, t)
+     # show more descriptively, with one line per value
+     recur_io = IOContext(io, :SHOWN_SET => t)
+@@ -293,6 +304,7 @@ function show(io::IO, ::MIME"text/plain", t::AbstractSet{T}) where T
+         else
+             show(recur_io, v)
+         end
++        printbuf_checkpoint(io)
+     end
+ end
+ 
+@@ -497,6 +509,107 @@ keys(io::IO) = keys(ImmutableDict{Symbol,Any}())
+ 
+ displaysize(io::IOContext) = haskey(io, :displaysize) ? io[:displaysize]::Tuple{Int,Int} : displaysize(io.io)::Tuple{Int,Int}
+ 
++## Print buffers
++#
++# The methods that print containers and types call `show` for every element or parameter.
++# Compiling them again for each type of stream (a file, a pipe, a terminal, an `IOContext`
++# around one of these) takes long, and the system image cannot hold code for all of them.
++# So their entry points go through `via_printbuf`: the printing itself is compiled for
++# `IOContext{IOBuffer}` only. For a stream that just takes bytes it gets a print buffer: an
++# `IOContext{IOBuffer}` with the properties of that stream, whose text is written to the
++# stream in pieces of about `printbuf_chunk` bytes and when the printing is over.
++
++# What a print buffer prints for. It is stored in the context under `:printbuf` and holds
++# only for a context on `buf`: one that `sprint(...; context)` derives has another buffer.
++struct PrintBuf
++    buf::IOBuffer
++    io::IO
++end
++
++const printbuf_chunk = 1 << 16
++const no_ioproperties = ImmutableDict{Symbol,Any}()
++
++"""
++    Base.use_printbuf(io::IO)::Bool
++
++Whether containers and types are printed to `io` through a buffer in memory, to be written
++to `io` in larger pieces. This is so for streams that do nothing with their input but pass
++on the bytes, such as files, pipes and terminals. A stream type with that property can add
++a method. The default is `false`: such a stream gets every single `write`, as it may give
++them a meaning of its own (like an `AnnotatedIOBuffer`).
++"""
++use_printbuf(io::IO) = false
++use_printbuf(::DevNull) = true
++
++# A print buffer for `io`, or `nothing` if `io` is to be printed to directly
++@noinline function printbuf(@nospecialize(io::IO))
++    sink = io isa IOContext ? io.io : io
++    use_printbuf(sink)::Bool || return nothing
++    buf = IOBuffer(sizehint=256)
++    dict = ioproperties(io)::ImmutableDict{Symbol,Any}
++    return IOContext{IOBuffer}(buf, ImmutableDict{Symbol,Any}(dict, :printbuf, PrintBuf(buf, sink)))
++end
++
++# Write the text that a print buffer holds to its stream. Does nothing for other contexts.
++@noinline function flush_printbuf(ctx::IOContext{IOBuffer})
++    pb = get(ctx.dict, :printbuf, nothing)
++    (pb isa PrintBuf && pb.buf === ctx.io) || return nothing
++    buf = pb.buf
++    n = buf.size
++    n > 0 || return nothing
++    data = buf.data
++    # Empty the buffer before the write: if that fails, the text must not be written again
++    buf.size = 0
++    buf.ptr = 1
++    GC.@preserve data unsafe_write(pb.io, pointer(data), n % UInt)
++    return nothing
++end
++
++# For loops over the elements of a container: bound what a print buffer holds
++@inline function printbuf_checkpoint(io::IOContext{IOBuffer})
++    io.io.size >= printbuf_chunk && flush_printbuf(io)
++    return nothing
++end
++printbuf_checkpoint(io::IO) = nothing
++
++# The size of a print buffer is that of its stream. Contexts derived from it for another
++# buffer do not inherit that, as they do not inherit the size of any other stream.
++function displaysize(io::IOContext{IOBuffer})
++    haskey(io, :displaysize) && return io[:displaysize]::Tuple{Int,Int}
++    pb = get(io.dict, :printbuf, nothing)
++    pb isa PrintBuf && pb.buf === io.io && return displaysize(pb.io)::Tuple{Int,Int}
++    return displaysize(io.io)::Tuple{Int,Int}
++end
++
++# Call `f(ctx, args...)`, where `ctx` is `io` itself if that is an `IOContext{IOBuffer}`,
++# a context on `io` if that is an `IOBuffer`, and else a print buffer for `io` if it uses one
++# (`f(io, args...)` if it does not). The methods that call this are not specialized on the
++# type of `io`, not for inference either: each has one piece of code for all streams.
++@inline function via_printbuf(f::F, @nospecialize(io::IO), @nospecialize(args...)) where {F}
++    if io isa IOContext{IOBuffer}
++        f(io, args...)
++    elseif io isa IOBuffer
++        f(IOContext{IOBuffer}(io, no_ioproperties), args...)
++    else
++        with_printbuf(f, io, args...)
++    end
++    return nothing
++end
++
++@noinline function with_printbuf(@nospecialize(f), @nospecialize(io::IO), @nospecialize(args...))
++    ctx = printbuf(io)
++    if ctx === nothing
++        f(io, args...)
++    else
++        try
++            f(ctx, args...)
++        finally
++            flush_printbuf(ctx)
++        end
++    end
++    return nothing
++end
++
+ show_circular(io::IO, @nospecialize(x)) = false
+ function show_circular(io::IOContext, @nospecialize(x))
+     d = 1
+@@ -539,12 +652,13 @@ julia> print("Hello World!")
+ Hello World!
+ ```
+ """
+-show(io::IO, @nospecialize(x)) = show_default(io, x)
++@nospecializeinfer show(@nospecialize(io::IO), @nospecialize(x)) = show_default(io, x)
+ 
+ show(x) = show(stdout, x)
+ 
+ # avoid inferring show_default on the type of `x`
+-show_default(io::IO, @nospecialize(x)) = _show_default(io, inferencebarrier(x))
++@inline @nospecializeinfer show_default(@nospecialize(io::IO), @nospecialize(x)) =
++    via_printbuf(_show_default, io, inferencebarrier(x))
+ 
+ function _show_default(io::IO, @nospecialize(x))
+     t = typeof(x)
+@@ -1066,7 +1180,10 @@ function show_unionaliases(io::IO, x::Union)
+     return true
+ end
+ 
+-function show(io::IO, ::MIME"text/plain", @nospecialize(x::Type))
++@inline @nospecializeinfer show(@nospecialize(io::IO), ::MIME"text/plain", @nospecialize(x::Type)) =
++    via_printbuf(_show_text, io, x)
++
++function _show_text(io::IO, @nospecialize(x::Type))
+     if !print_without_params(x)
+         if make_typealias(x, io) !== nothing || (unwrap_unionall(x) isa Union && x <: make_typealiases(x)[2])
+             show(IOContext(io, :compact => true), x)
+@@ -1096,7 +1213,10 @@ function show_typeegal(io::IO, @nospecialize(x::Core.TypeEgal))
+     show(io, type_parameter(x))
+     print(io, "}")
+ end
+-function show(io::IO, @nospecialize(x::Core.AnyType))
++@inline @nospecializeinfer show(@nospecialize(io::IO), @nospecialize(x::Core.AnyType)) =
++    via_printbuf(_show_repr, io, x)
++
++function _show_repr(io::IO, @nospecialize(x::Core.AnyType))
+     if x isa Core.TypeofBottom
+         print(io, "Union{}")
+     elseif x isa Core.TypeEgal
+@@ -1526,7 +1646,9 @@ function gettypeinfos(io::IO, p::Pair)
+         Any => Any
+ end
+ 
+-function show(io::IO, p::Pair)
++@inline @nospecializeinfer show(@nospecialize(io::IO), p::Pair) = via_printbuf(_show_repr, io, p)
++
++function _show_repr(io::IO, p::Pair)
+     isdelimited(io, p) && return show_pairtyped(io, p)
+     typeinfos = gettypeinfos(io, p)
+     for i = (1, 2)
+@@ -1646,6 +1768,7 @@ function show_delim_array(io::IO, itr::Union{AbstractArray,SimpleVector}, op, de
+                     x = itr[i]
+                     show(recur_io, x)
+                 end
++                printbuf_checkpoint(io)
+                 if i == l
+                     delim_one && first && print(io, delim)
+                     break
+@@ -1680,6 +1803,7 @@ function show_delim_array(io::IO, itr, op, delim, cl, delim_one, i1=1, n=typemax
+                                              fieldtype(typeinfo, i1+i0) :
+                                              typeinfo),
+                      x)
++                printbuf_checkpoint(io)
+                 i1 += 1
+                 if y === nothing || i1 > n
+                     delim_one && first && print(io, delim)
+@@ -1694,7 +1818,8 @@ function show_delim_array(io::IO, itr, op, delim, cl, delim_one, i1=1, n=typemax
+     print(io, cl)
+ end
+ 
+-show(io::IO, t::Tuple) = show_delim_array(io, t, '(', ',', ')', true)
++@inline @nospecializeinfer show(@nospecialize(io::IO), t::Tuple) = via_printbuf(_show_repr, io, t)
++_show_repr(io::IO, t::Tuple) = show_delim_array(io, t, '(', ',', ')', true)
+ show(io::IO, v::SimpleVector) = show_delim_array(io, v, "svec(", ',', ')', false)
+ 
+ show(io::IO, s::Symbol) = show_quoted_sym(io, s)
+diff --git a/base/stream.jl b/base/stream.jl
+index 20e043fc..9b8eee6b 100644
+--- a/base/stream.jl
++++ b/base/stream.jl
+@@ -55,6 +55,8 @@ If `stream isa LibuvStream`, it must obey the following interface:
+ """
+ abstract type LibuvStream <: IO end
+ 
++use_printbuf(::LibuvStream) = true
++
+ function getproperty(stream::LibuvStream, name::Symbol)
+     if name === :handle
+         return getfield(stream, :handle)::Ptr{Cvoid}
+diff --git a/contrib/generate_precompile.jl b/contrib/generate_precompile.jl
+index 25a46252..0f31535a 100644
+--- a/contrib/generate_precompile.jl
++++ b/contrib/generate_precompile.jl
+@@ -139,6 +139,23 @@ precompile(Tuple{Type{Base.VersionNumber}, Int32, Int32, Int32})
+ # Presence tested in the tests
+ precompile(Tuple{typeof(Base.print), Base.IOStream, String})
+ 
++# print buffers (base/show.jl): what depends on the type of the stream that is printed to.
++# The workload below prints into an `IOBuffer`, so that it does not trace these.
++precompile(Tuple{typeof(Base.with_printbuf), Any, IO, Vararg{Any}})
++precompile(Tuple{typeof(Base.use_printbuf), Base.IOStream})
++precompile(Tuple{typeof(Base.use_printbuf), Base.TTY})
++precompile(Tuple{typeof(Base.use_printbuf), Base.PipeEndpoint})
++precompile(Tuple{typeof(Base.use_printbuf), Base.DevNull})
++precompile(Tuple{typeof(Base.use_printbuf), Base.Filesystem.File})
++precompile(Tuple{typeof(Base.get), Base.IOStream, Symbol, Bool})
++precompile(Tuple{typeof(Base.get), Base.DevNull, Symbol, Bool})
++precompile(Tuple{typeof(Base.unsafe_write), Base.IOStream, Ptr{UInt8}, UInt})
++precompile(Tuple{typeof(Base.unsafe_write), Base.PipeEndpoint, Ptr{UInt8}, UInt})
++precompile(Tuple{typeof(Base.unsafe_write), Base.DevNull, Ptr{UInt8}, UInt})
++precompile(Tuple{typeof(Base.displaysize), Base.IOStream})
++precompile(Tuple{typeof(Base.displaysize), Base.PipeEndpoint})
++precompile(Tuple{typeof(Base.displaysize), Base.TTY})
++
+ # precompilepkgs
+ precompile(Tuple{typeof(Base.get), Type{Array{String, 1}}, Base.Dict{String, Any}, String})
+ precompile(Tuple{typeof(Base.get), Type{Base.Dict{String, Any}}, Base.Dict{String, Any}, String})
+@@ -222,6 +239,21 @@ end
+ # interactive startup uses this
+ write(IOBuffer(), "")
+ 
++# Printing of containers and types. Their `show` methods print through an `IOContext{IOBuffer}`
++# whatever the stream is (see "Print buffers" in base/show.jl), so that this covers files,
++# pipes and terminals as well.
++let io = IOBuffer(), lim = IOContext(io, :limit => true, :displaysize => (24, 80)), mime = MIME"text/plain"()
++    for x in Any[[1, 2], [1.0, 2.0], ["a", "b"], [:a, :b], ['a', 'b'], [true, false], Any[1, "a"], Float32[1.5],
++                 [1 2; 3 4], [1.0 2.0; 3.0 4.0], ["a" "b"; "c" "d"], Any[1 "a"], 1:3, 1.0:0.5:2.0,
++                 Dict(:a => 1), Dict("a" => 1), Dict(1 => 2), Dict{Symbol,Any}(:a => 1), Dict{String,Any}("a" => 1), Dict{Any,Any}(1 => "a"),
++                 Set([1, 2]), Set(["a"]), Set(Any[1]), (1, 2), (1, 2.0), (1, "a"), ("a", "b"), (1, 2.0, "a"), (:a, 1),
++                 (a = 1, b = 2), (a = 1, b = "b"), 1 => 2, :a => 1, "a" => 1, :a => "b",
++                 Int, Float64, String, Vector{Int}, Matrix{Float64}, Dict{Symbol,Any}, Union{Nothing,Int}, Tuple{Int,String}, typeof(sin), Array]
++        show(io, x); show(io, mime, x); show(lim, mime, x); print(io, x); repr(x); string(x)
++        truncate(io, 0)
++    end
++end
++
+ # precompile @time report generation and printing
+ @time @eval Base.Experimental.@force_compile
+ """
+diff --git a/stdlib/REPL/src/REPL.jl b/stdlib/REPL/src/REPL.jl
+index ce4f36ca..c137b90c 100644
+--- a/stdlib/REPL/src/REPL.jl
++++ b/stdlib/REPL/src/REPL.jl
+@@ -585,6 +585,8 @@ function Base.showerror(io::IO, e::LimitIOException)
+ end
+ 
+ Base.displaysize(io::LimitIO) = _displaysize(io.io)
++# passes the bytes on (up to the limit): containers can be printed through a buffer
++Base.use_printbuf(::LimitIO) = true
+ 
+ function Base.write(io::LimitIO, v::UInt8)
+     io.n > io.maxbytes && throw(LimitIOException(io.maxbytes))

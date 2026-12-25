@@ -1,0 +1,65 @@
+[
+ {
+  "name": "permacro",
+  "n": 5,
+  "w": 1,
+  "cmds": {
+   "base": "JULIA_DEPOT_PATH=/opt/jl/pc/base/none:/opt/jl/depot: JULIA_OBJCACHE=0 /opt/jl/build/usr/bin/julia --startup-file=no /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/permacro.jl ",
+   "new": "JULIA_DEPOT_PATH=/opt/jl/pc/base/none:/opt/jl/depot: JULIA_OBJCACHE=0 /opt/jl/wt/macrointerp/usr/bin/julia --startup-file=no /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/permacro.jl "
+  }
+ },
+ {
+  "name": "g1_context_10000",
+  "n": 3,
+  "w": 0,
+  "cmds": {
+   "base": "JULIA_DEPOT_PATH=/opt/jl/pc/base/none:/opt/jl/depot: JULIA_OBJCACHE=0 /opt/jl/build/usr/bin/julia --startup-file=no /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/g1_context.jl 10000",
+   "new": "JULIA_DEPOT_PATH=/opt/jl/pc/base/none:/opt/jl/depot: JULIA_OBJCACHE=0 /opt/jl/wt/macrointerp/usr/bin/julia --startup-file=no /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/g1_context.jl 10000"
+  }
+ },
+ {
+  "name": "g1v2_bigloop_10000",
+  "n": 5,
+  "w": 1,
+  "cmds": {
+   "base": "JULIA_DEPOT_PATH=/opt/jl/pc/base/none:/opt/jl/depot: JULIA_OBJCACHE=0 /opt/jl/build/usr/bin/julia --startup-file=no /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/g1_bigloop.jl 10000",
+   "new": "JULIA_DEPOT_PATH=/opt/jl/pc/base/none:/opt/jl/depot: JULIA_OBJCACHE=0 /opt/jl/wt/macrointerp/usr/bin/julia --startup-file=no /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/g1_bigloop.jl 10000"
+  }
+ },
+ {
+  "name": "g1v2_bigloop_1000",
+  "n": 5,
+  "w": 1,
+  "cmds": {
+   "base": "JULIA_DEPOT_PATH=/opt/jl/pc/base/none:/opt/jl/depot: JULIA_OBJCACHE=0 /opt/jl/build/usr/bin/julia --startup-file=no /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/g1_bigloop.jl 1000",
+   "new": "JULIA_DEPOT_PATH=/opt/jl/pc/base/none:/opt/jl/depot: JULIA_OBJCACHE=0 /opt/jl/wt/macrointerp/usr/bin/julia --startup-file=no /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/g1_bigloop.jl 1000"
+  }
+ },
+ {
+  "name": "g2_hot_view_100000_b",
+  "n": 9,
+  "w": 1,
+  "cmds": {
+   "base": "JULIA_DEPOT_PATH=/opt/jl/pc/base/none:/opt/jl/depot: JULIA_OBJCACHE=0 /opt/jl/build/usr/bin/julia --startup-file=no /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/g2_hot.jl view 100000",
+   "new": "JULIA_DEPOT_PATH=/opt/jl/pc/base/none:/opt/jl/depot: JULIA_OBJCACHE=0 /opt/jl/wt/macrointerp/usr/bin/julia --startup-file=no /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/g2_hot.jl view 100000"
+  }
+ },
+ {
+  "name": "g2_hot_enum_20000_b",
+  "n": 9,
+  "w": 1,
+  "cmds": {
+   "base": "JULIA_DEPOT_PATH=/opt/jl/pc/base/none:/opt/jl/depot: JULIA_OBJCACHE=0 /opt/jl/build/usr/bin/julia --startup-file=no /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/g2_hot.jl enum 20000",
+   "new": "JULIA_DEPOT_PATH=/opt/jl/pc/base/none:/opt/jl/depot: JULIA_OBJCACHE=0 /opt/jl/wt/macrointerp/usr/bin/julia --startup-file=no /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/g2_hot.jl enum 20000"
+  }
+ },
+ {
+  "name": "g2_hot_enum100_2000",
+  "n": 5,
+  "w": 1,
+  "cmds": {
+   "base": "JULIA_DEPOT_PATH=/opt/jl/pc/base/none:/opt/jl/depot: JULIA_OBJCACHE=0 /opt/jl/build/usr/bin/julia --startup-file=no /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/g2_hot.jl enum100 2000",
+   "new": "JULIA_DEPOT_PATH=/opt/jl/pc/base/none:/opt/jl/depot: JULIA_OBJCACHE=0 /opt/jl/wt/macrointerp/usr/bin/julia --startup-file=no /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/g2_hot.jl enum100 2000"
+  }
+ }
+]

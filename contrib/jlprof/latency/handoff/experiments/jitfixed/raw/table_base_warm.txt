@@ -1,0 +1,57 @@
+run base.warm: window wall 642.2 us/fn; main-thread CPU samples 3843 = 640.8 us/fn; other threads 30.5 us/fn
+   us/fn      %  malloc  kernel  step
+     5.2   0.8%     0.0     0.2  garbage collection
+    20.3   3.2%     1.0     0.0  zstd: create compression context
+    33.0   5.2%     0.5     2.0  zstd: compress debug copy of object
+     7.2   1.1%     0.3     2.7  eh-frame registration (__register_frame, libunwind)
+    15.5   2.4%     1.5     1.7  registerJITObject: symbol table walk, maps, locks
+     2.2   0.3%     0.8     0.0  debuginfo plugin: notifyEmitted other
+     2.2   0.3%     0.3     0.0  debuginfo plugin: object copy + re-parse
+     3.3   0.5%     0.0     1.0  JITLink: memory manager allocate
+     0.5   0.1%     0.0     0.0  JITLink: memory manager finalize
+     6.8   1.1%     1.2     0.0  ORC: notifyEmitted/notifyResolved bookkeeping
+     9.3   1.5%     1.2     0.0  ORC: dependency registration
+     1.3   0.2%     0.3     0.0  JITLink: external symbol lookup
+     3.5   0.5%     0.2     0.0  JITLink: phase 3 (fixups, copy to memory)
+     2.3   0.4%     0.7     0.0  JITLink: phase 2 (after allocation)
+    21.0   3.3%     2.2     0.0  JITLink: phase 1 (prune, eh-frame passes, layout)
+     4.3   0.7%     2.0     0.0  JITLink: destroy linker + graph
+    24.8   3.9%     7.2     0.0  JITLink: build link graph from object
+     2.2   0.3%     0.3     0.0  linkOutput: symbol renaming, define absolute symbols
+   113.6  17.7%    14.3     0.2  object cache: key hashing (bitcode writer + SHA1)
+    20.8   3.3%     0.0    20.7  object cache: wake writer thread (futex)
+     6.7   1.0%     0.7     0.2  object cache: LMDB lookup + checksum
+     0.7   0.1%     0.0     0.0  legacy PM: run loop self (FPPassManager, PrettyStackTrace)
+    28.8   4.5%     5.7     0.0  destroy LLVMContext + Module
+    10.5   1.6%     1.3     0.2  materialize: other (flags, opt level, ObjCache::get glue)
+    36.7   5.7%     4.3     0.2  ORC: lookup, dispatch, query completion
+    14.7   2.3%     7.5     0.0  IR gen: new LLVMContext
+     7.5   1.2%     1.2     0.0  IR gen: new Module (+flags, datalayout)
+    30.8   4.8%     4.2     0.0  IR gen: invoke wrapper (gen_invoke_wrapper)
+    11.5   1.8%     2.8     0.0  IR gen: debug-info type cache init (per function)
+    44.4   6.9%     4.3     0.0  IR gen: function body (emit_function)
+     3.2   0.5%     0.8     0.0  IR gen: addOutput (materialization unit, JD.define)
+     7.2   1.1%     0.3     0.0  IR gen: batch driver (jl_emit_codeinsts_to_jit)
+     6.0   0.9%     0.0     0.0  codegen queue in Julia (add_codeinsts_to_jit!)
+   116.6  18.2%     0.0     0.3  inference + Julia-level optimizer
+    15.3   2.4%     0.0     0.0  runtime: dispatch, method cache, compile driver
+     0.8   0.1%     0.0     0.0  unattributed
+   640.8 100.0%    67.2    29.2  TOTAL
+
+groups:
+   141.1  22.0%  objcache
+   122.6  19.1%  infer
+   119.2  18.6%  irgen
+    81.7  12.8%  link
+    78.2  12.2%  register
+    47.2   7.4%  orc
+    28.8   4.5%  ctx
+    15.3   2.4%  runtime
+     5.2   0.8%  gc
+     0.8   0.1%  other
+     0.7   0.1%  legacypm
+
+unattributed leafs:
+     0.5  [jit] <- do_call <- eval_value_full <- eval_value
+     0.2  jl_symbol_order <- symtab_lookup <- _jl_symbol <- ijl_symbol_n
+     0.2  assert_syntax <- fill_context <- mapchildren <- rebase_layers

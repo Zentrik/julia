@@ -1,0 +1,274 @@
+diff --git a/src/gf.c b/src/gf.c
+index 2b31edc2..97746f0c 100644
+--- a/src/gf.c
++++ b/src/gf.c
+@@ -4410,6 +4410,114 @@ static jl_value_t *normalize_to_cacheable_sig(jl_method_instance_t *mi JL_PROPAG
+     return mi2->specTypes;
+ }
+ 
++// ---- prototype switches, read once from the environment (not part of the proposed change) ----
++//   JULIA_MACRO_INTERP=0  macro expanders are compiled as before
++//                     =1  they run in the interpreter and stay there
++//                     =2  those without a loop in their body do; the others are compiled at once
++//                     =3  (default) they run in the interpreter, and one whose call takes more than
++//                         JULIA_MACRO_INTERP_HOT (default 1000) backward branches is then compiled
++//   JULIA_MACRO_INTERP_STATS=FILE  each process appends its counts to FILE (see interpreter.c)
++int jl_macro_interp_mode = -1;
++size_t jl_macro_hot_backedges = ~(size_t)0;
++const char *jl_macro_interp_stats = NULL;
++
++static void jl_macro_interp_init(void) JL_NOTSAFEPOINT
++{
++    const char *s = getenv("JULIA_MACRO_INTERP");
++    int mode = s && *s ? atoi(s) : 3;
++    if (mode == 3) {
++        const char *h = getenv("JULIA_MACRO_INTERP_HOT");
++        jl_macro_hot_backedges = h && *h ? (size_t)strtoull(h, NULL, 10) : 1000;
++    }
++    s = getenv("JULIA_MACRO_INTERP_STATS");
++    jl_macro_interp_stats = s && *s ? s : NULL;
++    jl_macro_interp_mode = mode;
++}
++
++// a backward branch, as for top-level code (body_attributes)
++static int jl_code_has_loop(jl_code_info_t *src) JL_NOTSAFEPOINT
++{
++    size_t i, n = jl_array_nrows(src->code);
++    for (i = 0; i < n; i++) {
++        jl_value_t *stmt = jl_array_ptr_ref(src->code, i);
++        if (jl_is_gotonode(stmt) ? (size_t)jl_gotonode_label(stmt) <= i :
++            jl_is_gotoifnot(stmt) && (size_t)jl_gotoifnot_label(stmt) <= i)
++            return 1;
++    }
++    return 0;
++}
++
++// Whether a call of the method `def`, which has no code yet, should run in the interpreter
++// although compilation is enabled. This is so for macro expanders: they are not inferred
++// (see below), no image holds code for them, and most run a few times per process, so
++// compiling their unspecialized code in every process costs more than it saves.
++static int jl_macro_runs_interpreted(jl_method_t *def, jl_method_instance_t *unspec, size_t world) JL_CANSAFEPOINT
++{
++    if (!jl_is_method(def) || !jl_method_is_macro(def))
++        return 0;
++    if (def->source == NULL || def->source == jl_nothing)
++        return 0;
++    // an explicit `--compile` or `@compiler_options compile` setting decides by itself,
++    // and the interpreter does not attribute allocations to lines
++    if (jl_options.compile_enabled != JL_OPTIONS_COMPILE_DEFAULT ||
++        jl_get_module_compile(def->module) != -1 ||
++        jl_options.malloc_log != JL_LOG_NONE)
++        return 0;
++    if (jl_macro_interp_mode < 0)
++        jl_macro_interp_init();
++    if (jl_macro_interp_mode == 0)
++        return 0;
++    jl_code_info_t *src = jl_code_for_interpreter(unspec, world);
++    // the method only holds `src` until another thread publishes its own copy
++    JL_GC_PUSH1(&src);
++    int interpretable = !jl_code_requires_compiler(src, 1);
++    if (interpretable && jl_macro_interp_mode == 2)
++        interpretable = !jl_code_has_loop(src);
++    JL_GC_POP();
++    return interpretable;
++}
++
++// The macro expander of `interp`, which runs in the interpreter by the rule above, took many
++// backward branches in one call: the work is in its own statements, where the interpreter is
++// two to three times slower than compiled code. Compile it for the calls to come.
++void jl_compile_hot_macro(jl_code_instance_t *interp)
++{
++    jl_method_instance_t *mi = jl_get_ci_mi(interp);
++    jl_method_t *def = mi->def.method;
++    if (!jl_is_method(def) || !jl_method_is_macro(def))
++        return;
++    // code that is interpreted because of `--compile=min` or `@compiler_options` stays so
++    if (jl_options.compile_enabled != JL_OPTIONS_COMPILE_DEFAULT ||
++        jl_get_module_compile(def->module) != -1)
++        return;
++    // only once: a failed attempt (codegen fell back to the interpreter) leaves a second
++    // CodeInstance too
++    if (mi != jl_atomic_load_relaxed(&def->unspecialized) ||
++        jl_atomic_load_relaxed(&mi->cache) != interp ||
++        jl_atomic_load_relaxed(&interp->next) != NULL)
++        return;
++    // `interp` cannot be compiled in place (the JIT takes a CodeInstance without `invoke`),
++    // so compile another one and adopt its code
++    jl_code_instance_t *ci = jl_new_codeinst(mi, jl_nothing, (jl_value_t*)jl_any_type,
++        (jl_value_t*)jl_any_type, NULL, NULL, 0, 1, ~(size_t)0, 0, NULL, NULL, NULL);
++    JL_GC_PUSH1(&ci);
++    jl_mi_cache_insert(mi, ci);
++    jl_generate_fptr_for_unspecialized(ci);
++    uint8_t specsigflags;
++    jl_callptr_t invoke;
++    void *fptr;
++    jl_read_codeinst_invoke(ci, &specsigflags, &invoke, &fptr, 1);
++    if (fptr != NULL && !(specsigflags & JL_CI_FLAGS_SPECPTR_SPECIALIZED)) {
++        void *prev_fptr = NULL;
++        // see jitlayers.cpp for the ordering restrictions here
++        if (jl_atomic_cmpswap_acqrel(&interp->specptr.fptr, &prev_fptr, fptr)) {
++            jl_atomic_store_release(&interp->invoke, invoke);
++            jl_atomic_fetch_or_relaxed(&interp->flags, JL_CI_FLAGS_INVOKE_MATCHES_SPECPTR);
++        }
++    }
++    JL_GC_POP();
++}
++
+ static jl_code_instance_t *jl_compile_method_very_internal(jl_method_instance_t *mi JL_PROPAGATES_ROOT, size_t world,
+     jl_value_t *F, jl_value_t **args, uint32_t nargs,
+     enum internal_compilation_triggers cause) JL_CANSAFEPOINT
+@@ -4606,7 +4714,13 @@ static jl_code_instance_t *jl_compile_method_very_internal(jl_method_instance_t
+                             jl_typeinf_timing_end(inference_start, is_recompile);
+                             jl_throw(jl_new_struct(jl_missingcodeerror_type, (jl_value_t*)mi));
+                         }
+-                        jl_generate_fptr_for_unspecialized(codeinst);
++                        // a request for code that is not a call (`precompile`,
++                        // `code_native`) still gets native code
++                        if (!(cause == TRIGGER_FOREIGN && F == NULL) &&
++                            jl_macro_runs_interpreted(def, unspec, world))
++                            jl_atomic_cmpswap(&codeinst->invoke, &ucache_invoke, jl_fptr_interpret_call);
++                        else
++                            jl_generate_fptr_for_unspecialized(codeinst);
+                     }
+                 }
+                 if (need_copy_to_mi_cache(mi->sparam_vals, unspec, cause)) {
+diff --git a/src/interpreter.c b/src/interpreter.c
+index 0fe74373..3dc1e085 100644
+--- a/src/interpreter.c
++++ b/src/interpreter.c
+@@ -1,6 +1,8 @@
+ // This file is a part of Julia. License is MIT: https://julialang.org/license
+ 
+ #include <stdlib.h>
++#include <stdio.h>
++#include <unistd.h>
+ #include <setjmp.h>
+ #ifdef _OS_WINDOWS_
+ #include <malloc.h>
+@@ -28,6 +30,7 @@ typedef struct JL_GC_TRACKED_TYPE {
+     size_t nslots, nssa; // the slots and SSA values of src (see frame_set_src)
+     size_t world; // the world the frame runs in, which a method body cannot change, or 0
+                   // for a top-level thunk, which moves to the latest world as it goes
++    size_t nbackward; // backward branches taken (see jl_compile_hot_macro)
+ } interpreter_state;
+ 
+ STATIC_INLINE size_t frame_world(interpreter_state *s) JL_NOTSAFEPOINT
+@@ -729,11 +732,13 @@ static jl_value_t *eval_body(jl_array_t *stmts, interpreter_state *s, size_t ip,
+         assert(!jl_is_phinode(stmt) && !jl_is_phicnode(stmt) && "malformed IR");
+         if (jl_is_gotonode(stmt)) {
+             next_ip = jl_gotonode_label(stmt) - 1;
++            s->nbackward += next_ip <= ip;
+         }
+         else if (jl_is_gotoifnot(stmt)) {
+             jl_value_t *cond = eval_value(jl_gotoifnot_cond(stmt), s);
+             if (cond == jl_false) {
+                 next_ip = jl_gotoifnot_label(stmt) - 1;
++                s->nbackward += next_ip <= ip;
+             }
+             else if (cond != jl_true) {
+                 jl_type_error("if", (jl_value_t*)jl_bool_type, cond);
+@@ -1050,6 +1055,46 @@ static jl_genericmemory_t *call_sites(jl_method_t *m, jl_code_info_t *src, size_
+     return sites;
+ }
+ 
++// ---- prototype statistics (JULIA_MACRO_INTERP_STATS=FILE, see gf.c; not part of the proposed change) ----
++// calls of macro expanders that ran in the interpreter, the time in them (callees included),
++// the backward branches they took, and the call that took most
++static _Atomic(size_t) mstat_calls, mstat_ns, mstat_backward, mstat_calls100, mstat_calls1000;
++static size_t mstat_max;
++static char mstat_maxname[64];
++static _Atomic(int) mstat_registered;
++
++static void macro_interp_report(void)
++{
++    FILE *f = fopen(jl_macro_interp_stats, "a");
++    if (f == NULL)
++        return;
++    fprintf(f, "pid=%d mode=%d calls=%zu ms=%.3f backward=%zu calls_over_100=%zu calls_over_1000=%zu max_backward=%zu max_macro=%s\n",
++            (int)getpid(), jl_macro_interp_mode, jl_atomic_load_relaxed(&mstat_calls),
++            jl_atomic_load_relaxed(&mstat_ns) / 1e6, jl_atomic_load_relaxed(&mstat_backward),
++            jl_atomic_load_relaxed(&mstat_calls100), jl_atomic_load_relaxed(&mstat_calls1000),
++            mstat_max, mstat_max ? mstat_maxname : "-");
++    fclose(f);
++}
++
++static void macro_interp_count(jl_method_instance_t *mi, size_t nbackward, uint64_t t0)
++{
++    if (t0 == 0 || !jl_is_method(mi->def.value) || !jl_method_is_macro(mi->def.method))
++        return;
++    if (!jl_atomic_exchange(&mstat_registered, 1))
++        atexit(macro_interp_report);
++    jl_atomic_fetch_add_relaxed(&mstat_calls, 1);
++    jl_atomic_fetch_add_relaxed(&mstat_ns, jl_hrtime() - t0);
++    jl_atomic_fetch_add_relaxed(&mstat_backward, nbackward);
++    if (nbackward > 100)
++        jl_atomic_fetch_add_relaxed(&mstat_calls100, 1);
++    if (nbackward > 1000)
++        jl_atomic_fetch_add_relaxed(&mstat_calls1000, 1);
++    if (nbackward > mstat_max) {
++        mstat_max = nbackward;
++        strncpy(mstat_maxname, jl_symbol_name(mi->def.method->name), sizeof(mstat_maxname) - 1);
++    }
++}
++
+ // interpreter entry points
+ 
+ jl_value_t *NOINLINE jl_fptr_interpret_call(jl_value_t *f, jl_value_t **args, uint32_t nargs, jl_code_instance_t *codeinst)
+@@ -1104,8 +1149,16 @@ jl_value_t *NOINLINE jl_fptr_interpret_call(jl_value_t *f, jl_value_t **args, ui
+     s->world = world;
+     s->sites = call_sites(jl_is_method(mi->def.value) ? mi->def.method : NULL, src, jl_array_nrows(stmts));
+     locals[2] = (jl_value_t*)s->sites;
++    s->nbackward = 0;
++    uint64_t t0 = jl_macro_interp_stats ? jl_hrtime() : 0; // prototype statistics
+     JL_GC_ENABLEFRAME(s);
+     jl_value_t *r = eval_body(stmts, s, 0, 0);
++    if (__unlikely(jl_macro_interp_stats != NULL))
++        macro_interp_count(mi, s->nbackward, t0);
++    if (__unlikely(s->nbackward > jl_macro_hot_backedges)) {
++        locals[1] = r; // the statements stay rooted by the code
++        jl_compile_hot_macro(codeinst);
++    }
+     JL_GC_POP();
+     return r;
+ }
+@@ -1155,6 +1208,7 @@ jl_value_t *jl_interpret_opaque_closure(jl_opaque_closure_t *oc, jl_value_t **ar
+     s->mi = NULL;
+     s->ci = NULL;
+     s->sites = NULL;
++    s->nbackward = 0;
+     s->world = 0;
+     size_t defargs = source->nargs;
+     int isva = source->isva;
+@@ -1189,6 +1243,7 @@ jl_value_t *NOINLINE jl_interpret_toplevel_thunk(jl_module_t *m, jl_code_info_t
+     s->mi = NULL;
+     s->ci = NULL;
+     s->sites = NULL;
++    s->nbackward = 0;
+     s->world = 0;
+     JL_GC_ENABLEFRAME(s);
+     jl_value_t *r = eval_body(stmts, s, 0, 1);
+@@ -1214,6 +1269,7 @@ jl_value_t *NOINLINE jl_interpret_toplevel_expr_in(jl_module_t *m, jl_value_t *e
+     s->mi = NULL;
+     s->ci = NULL;
+     s->sites = NULL;
++    s->nbackward = 0;
+     s->world = 0;
+     JL_GC_ENABLEFRAME(s);
+     jl_value_t *v = eval_value(e, s);
+diff --git a/src/julia_internal.h b/src/julia_internal.h
+index bdd2a3a3..174a1be9 100644
+--- a/src/julia_internal.h
++++ b/src/julia_internal.h
+@@ -895,6 +895,12 @@ JL_DLLEXPORT int jl_compile_hint(jl_tupletype_t *types) JL_CANSAFEPOINT;
+ jl_code_info_t *jl_code_for_interpreter(jl_method_instance_t *lam JL_PROPAGATES_ROOT, size_t world) JL_CANSAFEPOINT;
+ jl_value_t *jl_code_or_ci_for_interpreter(jl_method_instance_t *lam JL_PROPAGATES_ROOT, size_t world) JL_CANSAFEPOINT;
+ int jl_code_requires_compiler(jl_code_info_t *src, int include_force_compile) JL_CANSAFEPOINT;
++void jl_compile_hot_macro(jl_code_instance_t *interp) JL_CANSAFEPOINT;
++// prototype switches (see gf.c)
++extern int jl_macro_interp_mode;
++extern size_t jl_macro_hot_backedges;
++extern const char *jl_macro_interp_stats;
++JL_DLLEXPORT int jl_method_is_macro(jl_method_t *m);
+ jl_code_info_t *jl_new_code_info_from_ir(jl_expr_t *ast) JL_CANSAFEPOINT;
+ JL_DLLEXPORT jl_code_info_t *jl_new_code_info_uninit(void) JL_CANSAFEPOINT;
+ JL_DLLEXPORT void jl_resolve_definition_effects_in_ir(jl_array_t *stmts, jl_module_t *m, jl_svec_t *sparam_vals, jl_value_t *binding_edge,

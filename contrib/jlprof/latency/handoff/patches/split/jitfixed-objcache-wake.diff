@@ -1,0 +1,86 @@
+diff --git a/src/objcache.cpp b/src/objcache.cpp
+index d511aeea..cdc7ea05 100644
+--- a/src/objcache.cpp
++++ b/src/objcache.cpp
+@@ -31,6 +31,20 @@ static constexpr uint8_t OBJCACHE_VALUE_FORMAT = 1;
+ // nanoseconds of the new one, to avoid excessive LRU bookkeeping writes.
+ static constexpr int64_t OBJCACHE_ATIME_GRANULARITY = 300;
+ 
++// After a batch, the writer looks at the queue again by itself for this long before it
++// sleeps until woken, so that a run of cache hits does not wake it once per hit.
++static constexpr int OBJCACHE_WRITER_LINGER_MS = 20;
++
++// EXPERIMENT SWITCH, not part of the change: JULIA_JITFIXED_OFF=wake (or all) turns it off.
++static bool jitfixed_wake_on() JL_NOTSAFEPOINT
++{
++    static const bool On = [] {
++        const char *Off = getenv("JULIA_JITFIXED_OFF");
++        return !(Off && (strstr(Off, "wake") || strstr(Off, "all")));
++    }();
++    return On;
++}
++
+ static uint64_t parseEnvU64(const char *Name, uint64_t Default)
+ {
+     const char *S = getenv(Name);
+@@ -351,13 +365,19 @@ ObjCache::~ObjCache()
+ 
+ bool ObjCache::enqueue(const Hash &H, std::unique_ptr<llvm::MemoryBuffer> Obj) JL_NOTSAFEPOINT
+ {
++    bool Wake;
+     {
+         std::unique_lock<std::mutex> Lock{Mutex};
+         if (Damaged.load(memory_order_relaxed))
+             return false;
++        // An access time update can wait until the writer looks again by itself (see
++        // writerThread): waking it is a system call, paid by the thread that compiles,
++        // for every cache hit. An object to write always wakes it.
++        Wake = Obj || !WriterLingering;
+         ObjQueue.push_back({H, std::move(Obj)});
+     }
+-    QueueCond.notify_one();
++    if (Wake)
++        QueueCond.notify_one();
+     return true;
+ }
+ 
+@@ -787,9 +807,16 @@ void ObjCache::writerThread()
+         LocalQueue.clear();
+         {
+             std::unique_lock Lock{Mutex};
+-            QueueCond.wait(Lock, [this]() {
++            auto Ready = [this]() {
+                 return Exiting.load(memory_order_relaxed) || !ObjQueue.empty();
+-            });
++            };
++            // While WriterLingering is set, enqueue does not wake this thread for access
++            // time updates; they are picked up when the timed wait ends.
++            if (WriterLingering &&
++                !QueueCond.wait_for(Lock, std::chrono::milliseconds(OBJCACHE_WRITER_LINGER_MS), Ready))
++                WriterLingering = false;
++            if (!WriterLingering)
++                QueueCond.wait(Lock, Ready);
+             if (Exiting.load(memory_order_relaxed))
+                 return;
+             if (Damaged.load(memory_order_relaxed)) {
+@@ -797,6 +824,7 @@ void ObjCache::writerThread()
+                 return;
+             }
+             std::swap(LocalQueue, ObjQueue);
++            WriterLingering = jitfixed_wake_on();
+         }
+ 
+         MDBTxn Txn{Env};
+diff --git a/src/objcache.h b/src/objcache.h
+index 6b048cdd..dc7dfb2c 100644
+--- a/src/objcache.h
++++ b/src/objcache.h
+@@ -97,6 +97,8 @@ private:
+     // Non-null MemoryBuffer -> cache miss, want to write new entry
+     // Null MemoryBuffer     -> cache hit, want to update atime
+     std::vector<std::pair<Hash, std::unique_ptr<llvm::MemoryBuffer>>> ObjQueue;
++    // Set by the writer (under Mutex) while it looks at the queue again by itself
++    bool WriterLingering = false;
+     std::mutex Mutex;
+     std::mutex LogMutex;
+     std::condition_variable QueueCond;

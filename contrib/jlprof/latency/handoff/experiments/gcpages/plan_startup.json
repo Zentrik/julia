@@ -1,0 +1,68 @@
+{
+ "cells": [
+  {
+   "id": "U.e0",
+   "bench": "startup.e0",
+   "variants": [
+    "mb",
+    "off",
+    "pf8",
+    "pf32",
+    "pf128",
+    "pf128r",
+    "huge",
+    "both",
+    "reuse"
+   ],
+   "rounds": 30,
+   "stats": 0
+  },
+  {
+   "id": "U.hello",
+   "bench": "startup.hello",
+   "variants": [
+    "mb",
+    "off",
+    "pf8",
+    "pf32",
+    "pf128",
+    "pf128r",
+    "huge",
+    "both",
+    "reuse"
+   ],
+   "rounds": 30,
+   "stats": 0
+  },
+  {
+   "id": "UA.e0",
+   "bench": "startup.e0",
+   "variants": [
+    "adv:mb",
+    "adv:off",
+    "adv:pf32",
+    "adv:pf128",
+    "adv:pf128r",
+    "adv:huge",
+    "adv:both"
+   ],
+   "rounds": 30,
+   "stats": 0
+  },
+  {
+   "id": "UA.hello",
+   "bench": "startup.hello",
+   "variants": [
+    "adv:mb",
+    "adv:off",
+    "adv:pf32",
+    "adv:pf128",
+    "adv:pf128r",
+    "adv:huge",
+    "adv:both"
+   ],
+   "rounds": 30,
+   "stats": 0
+  }
+ ]
+}

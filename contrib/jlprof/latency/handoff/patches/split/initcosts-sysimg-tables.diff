@@ -1,0 +1,60 @@
+diff --git a/src/processor.cpp b/src/processor.cpp
+index da49f83..60b45a4 100644
+--- a/src/processor.cpp
++++ b/src/processor.cpp
+@@ -64,10 +64,15 @@ static inline jl_image_t load_sysimg_target(jl_image_buf_t image, F &&callback,
+         jl_error("Image file is not compatible with this version of Julia");
+     }
+ 
+-    std::vector<void*> fvars(pointers->header->nfvars);
++    // The function pointers are collected in the table that is returned, and the
++    // list of clones gets its room at once (a function has at most one clone):
++    // copying these costs page faults at every startup.
++    size_t nfvars = pointers->header->nfvars;
++    void **fvars = nfvars ? (void**) calloc(nfvars, sizeof(void*)) : nullptr;
+     std::vector<const char*> gvars(pointers->header->ngvars);
+ 
+     std::vector<std::pair<uint32_t, void*>> clones;
++    clones.reserve(nfvars);
+ 
+     for (unsigned i = 0; i < pointers->header->nshards; i++) {
+         auto shard = pointers->shards[i];
+@@ -174,14 +179,12 @@ static inline jl_image_t load_sysimg_target(jl_image_buf_t image, F &&callback,
+         }
+     }
+ 
+-    if (!fvars.empty()) {
+-        auto ptrs = (void**) malloc(sizeof(void*) * fvars.size());
+-        for (size_t i = 0; i < fvars.size(); i++) {
++    if (nfvars != 0) {
++        for (size_t i = 0; i < nfvars; i++) {
+             assert(fvars[i] && "Missing function pointer!");
+-            ptrs[i] = fvars[i];
+         }
+-        res.fptrs.ptrs = ptrs;
+-        res.fptrs.nptrs = fvars.size();
++        res.fptrs.ptrs = fvars;
++        res.fptrs.nptrs = nfvars;
+     }
+ 
+     if (!gvars.empty()) {
+@@ -196,16 +199,16 @@ static inline jl_image_t load_sysimg_target(jl_image_buf_t image, F &&callback,
+     }
+ 
+     if (!clones.empty()) {
+-        assert(!fvars.empty());
++        assert(nfvars != 0);
+         // The clones have to be in the order of their function index. A function
+         // has at most one clone, so the place of each is the number of cloned
+         // functions before it: count them in a bitmap, which costs far less at
+         // every startup than sorting the clones of a system image.
+-        size_t nwords = (fvars.size() + 63) / 64;
++        size_t nwords = (nfvars + 63) / 64;
+         std::vector<uint64_t> cloned(nwords);
+         for (auto &clone : clones) {
+             uint32_t idx = clone.first & jl_sysimg_val_mask;
+-            assert(idx < fvars.size());
++            assert(idx < nfvars);
+             assert(!(cloned[idx / 64] & ((uint64_t)1 << (idx % 64))) && "Function cloned twice!");
+             cloned[idx / 64] |= (uint64_t)1 << (idx % 64);
+         }

@@ -1,0 +1,179 @@
+diff --git a/stdlib/REPL/src/LineEdit.jl b/stdlib/REPL/src/LineEdit.jl
+index 5ce39a33..c0d06684 100644
+--- a/stdlib/REPL/src/LineEdit.jl
++++ b/stdlib/REPL/src/LineEdit.jl
+@@ -324,9 +324,11 @@ mutable struct PromptState <: ModeState
+     # indentation of lines which do not include the prompt
+     # if negative, the width of the prompt is used
+     indent::Int
+-    refresh_lock::Threads.SpinLock
++    refresh_lock::ReentrantLock # held by the task that blinks the prompt, see `beep`
+     # this would better be Threads.Atomic{Float64}, but not supported on some platforms
+     beeping::Float64
++    # what the blinking task waits on; `cancel_beep` closes it to end the blink
++    beep_timer::Union{Timer,Nothing}
+     # this option is to detect when code is pasted in non-"bracketed paste mode" :
+     last_newline::Float64 # register when last newline was entered
+     # this option is to speed up output
+@@ -447,13 +449,17 @@ function beep(s::PromptState, duration::Real=options(s).beep_duration,
+                     prefix = colors[mod1(i+=1, end)]
+                     s.p.prompt_prefix = prefix
+                     refresh_multi_line(s, beeping=true)
+-                    sleep(blink)
++                    # as `sleep(blink)`, but `cancel_beep` can end it
++                    timer = s.beep_timer = Timer(blink)
++                    s.beeping > 0.0 && Base._trywait(timer)
++                    close(timer)
+                     s.beeping -= blink
+                 end
+                 s.p.prompt_prefix = orig_prefix
+                 refresh_multi_line(s, beeping=true)
+                 s.beeping = 0.0
+             finally
++                s.beep_timer = nothing
+                 unlock(s.refresh_lock)
+             end
+         end)
+@@ -462,10 +468,13 @@ function beep(s::PromptState, duration::Real=options(s).beep_duration,
+ end
+ 
+ function cancel_beep(s::PromptState)
+-    # wait till beeping finishes
+-    while !trylock(s.refresh_lock)
++    if !trylock(s.refresh_lock)
++        # The prompt is blinking: end that now instead of waiting for it, so that the key
++        # which got us here is not held up, and wait until the prompt is restored.
+         s.beeping = 0.0
+-        sleep(.05)
++        timer = s.beep_timer
++        timer === nothing || close(timer)
++        lock(s.refresh_lock)
+     end
+     unlock(s.refresh_lock)
+     nothing
+@@ -3296,7 +3305,7 @@ run_interface(::Prompt) = nothing
+ 
+ init_state(terminal, prompt::Prompt) =
+     PromptState(terminal, prompt, IOBuffer(), :off, nothing, IOBuffer[], 1, InputAreaState(1, 1),
+-                #=indent(spaces)=# -1, Threads.SpinLock(), 0.0, -Inf, nothing, "")
++                #=indent(spaces)=# -1, ReentrantLock(), 0.0, nothing, -Inf, nothing, "")
+ 
+ function init_state(terminal, m::ModalInterface)
+     s = MIState(m, Main, m.modes[1], false, IdDict{Any,Any}())
+diff --git a/stdlib/REPL/src/precompile.jl b/stdlib/REPL/src/precompile.jl
+index 776f420c..5e2952ae 100644
+--- a/stdlib/REPL/src/precompile.jl
++++ b/stdlib/REPL/src/precompile.jl
+@@ -24,6 +24,9 @@ function repl_workload()
+     allowed_errors = [
+         "BoundsError: attempt to access 0-element Vector{Any} at index [1]",
+         "MethodError: no method matching f(::$Int, ::$Int)",
++        "MethodError: no method matching +(::$Int, ::String)",
++        "DomainError with -1.0",
++        "UndefVarError: `undefined_name` not defined",
+         "Padding of type", # reinterpret docstring has ERROR examples
+     ]
+ 
+@@ -72,19 +75,28 @@ function repl_workload()
+ 
+     repl_script = """
+     2+2
++    $UP_ARROW
+     print("")
+     printstyled("a", "b")
++    println("a", 1, "b")
+     display([1])
+     display([1 2; 3 4])
+     display("a string")
++    1.5
++    [1.5 2.5; 3.5 4.5]
+     foo(x) = 1
+     @time @eval foo(1)
+     ;
+     $CTRL_C
++    ;unset JULIA_REPL_PRECOMPILE
++    \x7f$CTRL_C
+     $CTRL_R$CTRL_C#
+     ? reinterpret
++    ? sin
+     using Ra\t$CTRL_C
+     \\alpha\t$CTRL_C
++    prin\t\tl\t$CTRL_C
++    Base.Iterators.par\t$CTRL_C
+     \e[200~paste here ;)\e[201~"$CTRL_C
+     $UP_ARROW$DOWN_ARROW$CTRL_C
+     123\b\b\b$CTRL_C
+@@ -92,6 +104,9 @@ function repl_workload()
+     f(x) = x03
+     f(1,2)
+     [][1]
++    sqrt(-1)
++    undefined_name
++    1 + "a"
+     cd("complete_path\t\t$CTRL_C
+     \x12?\x7f\e[A\e[B\t history\r
+     println("done")
+@@ -142,6 +157,10 @@ function repl_workload()
+         orig_stdin = stdin
+         orig_stdout = stdout
+         orig_stderr = stderr
++        # Most sessions run in a color terminal, where the REPL styles the input and what it
++        # prints. Ask for that here, as `TERM` is empty and this process may have `--color=no`.
++        orig_have_color = Base.have_color
++        Base.have_color = true
+         repltask = @task try
+             Base.run_std_repl(REPL, false, :yes, true)
+         finally
+@@ -188,6 +207,7 @@ function repl_workload()
+             redirect_stdin(isopen(orig_stdin) ? orig_stdin : devnull)
+             redirect_stdout(isopen(orig_stdout) ? orig_stdout : devnull)
+             close(pts)
++            Base.have_color = orig_have_color
+         end
+         wait(tee)
+     end
+@@ -207,6 +227,14 @@ let
+             precompile(Tuple{typeof(Base.setindex!), Base.Dict{Any, Any}, Any, Char})
+             precompile(Tuple{typeof(Base.setindex!), Base.Dict{Any, Any}, Any, Int})
+             precompile(Tuple{typeof(Base.delete!), Base.Set{Any}, String})
++            # The prompt of the Pkg mode before Pkg is loaded: the workload cannot enter it,
++            # as that loads Pkg.
++            precompile(Tuple{typeof(REPL.Pkg_promptf)})
++            precompile(Tuple{typeof(REPL.projname), String})
++            precompile(Tuple{typeof(REPL.safe_realpath), String})
++            # The blink of the prompt for a key that does nothing, which `LineEdit.beep` skips
++            # in the workload as it is not interactive.
++            precompile(Tuple{typeof(Core.kwcall), @NamedTuple{beeping::Bool}, typeof(REPL.LineEdit.refresh_multi_line), REPL.Terminals.TTYTerminal, REPL.LineEdit.PromptState})
+         finally
+             ccall(:jl_tag_newly_inferred_disable, Cvoid, ())
+         end
+diff --git a/stdlib/REPL/test/lineedit.jl b/stdlib/REPL/test/lineedit.jl
+index 2cbd2cf1..5fed0f16 100644
+--- a/stdlib/REPL/test/lineedit.jl
++++ b/stdlib/REPL/test/lineedit.jl
+@@ -1263,6 +1263,25 @@ end
+     out = String(take!(term.out_stream))
+     @test occursin("\e[41m", out)
+     @test endswith(first(out, findlast('>', out)), "\e[0K\e[1m\e[1mtest>") # the last redraw restored the prefix
++
++    # a redraw during the blink, as for a key press, ends the blink instead of waiting for it
++    @eval Base is_interactive = true
++    try
++        LineEdit.beep(s, 30.0, 30.0, 30.0; colors=["\e[41m"], use_current=true)
++        yield() # let it start
++        @test prompt.prompt_prefix == "\e[41m"
++        @test s.beep_timer isa Timer
++        @test (@elapsed LineEdit.refresh_line(s)) < 15
++    finally
++        @eval Base is_interactive = $old
++    end
++    @test s.beeping <= 0.0
++    @test s.beep_timer === nothing
++    @test prompt.prompt_prefix == "\e[1m"
++    @test trylock(s.refresh_lock) # the blinking task is done
++    unlock(s.refresh_lock)
++    out = String(take!(term.out_stream))
++    @test endswith(first(out, findlast('>', out)), "\e[0K\e[1m\e[1mtest>")
+ end
+ 
+ @testset "Hints at the terminal edge" begin

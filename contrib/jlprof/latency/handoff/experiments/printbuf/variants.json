@@ -1,0 +1,4 @@
+{
+  "base": {"julia": "/opt/jl/build/usr/bin/julia", "pc": "/opt/jl/pc/base"},
+  "printbuf": {"julia": "/opt/jl/wt/printbuf/usr/bin/julia", "pc": "/opt/jl/pc/printbuf"}
+}

@@ -1,0 +1,4 @@
+{"base":    {"julia": "/opt/jl/build/usr/bin/julia",      "pc": "/opt/jl/pc/base"},
+ "dupspec": {"julia": "/opt/jl/wt/dupspec/usr/bin/julia", "pc": "/opt/jl/pc/dupspec/v"},
+ "pcbase":  {"julia": "/opt/jl/build/usr/bin/julia",      "pc": "/opt/jl/pc/dupspec/a"},
+ "pcnew":   {"julia": "/opt/jl/wt/dupspec/usr/bin/julia", "pc": "/opt/jl/pc/dupspec/b"}}

@@ -1,0 +1,514 @@
+diff --git a/Compiler/src/precompile.jl b/Compiler/src/precompile.jl
+index 7553db7a..24105c97 100644
+--- a/Compiler/src/precompile.jl
++++ b/Compiler/src/precompile.jl
+@@ -671,8 +671,13 @@ enable_finalizers(b::Bool) =
+ 
+ function wait_and_disable_finalizers()
+     wait_for_other_tasks() # wait for most work to finish (except possibly finalizers)
+-    ccall(:jl_gc_collect, Cvoid, (Cint,), 1) # full
+-    ccall(:jl_gc_collect, Cvoid, (Cint,), 2) # incremental, to sweep finalizers
++    # Run the finalizers of dead objects and clear the weak references to them, so that neither
++    # changes what is reachable later. The finalizers of the system image do not, and most
++    # processes that precompile a package have no others.
++    if ccall(:jl_gc_has_external_finalizers_or_weakrefs, Cint, ()) != 0
++        ccall(:jl_gc_collect, Cvoid, (Cint,), 1) # full
++        ccall(:jl_gc_collect, Cvoid, (Cint,), 2) # incremental, to sweep finalizers
++    end
+     enable_finalizers(false) # disable finalizers, which could otherwise schedule new tasks
+     wait_for_other_tasks()   # then make sure we have finished all existing work
+     return nothing
+diff --git a/base/loading.jl b/base/loading.jl
+index 910da4a0..36479fb3 100644
+--- a/base/loading.jl
++++ b/base/loading.jl
+@@ -3910,11 +3910,13 @@ function include_package_for_output(pkg::PkgId, input::String, edition::Tuple{In
+         cumulative_compile_timing(false)
+         _precompile_track_dep_load[] = false
+         if Base.get_bool_env("JULIA_PRECOMP_REPORT_TIMING", false) === true
+-            println(stderr, PRECOMPILE_VERBOSE_TIMING_MARKER,
+-                    " include_ns=", t_include_end -% t_include_start,
+-                    " deps_ns=", _precompile_dep_load_ns[],
+-                    " compilation_ns=", t_comp_after -% t_comp_before,
+-                    " methods=", length(newly_inferred))
++            # Build the line first: printing the parts to `stderr`, whose type is not known
++            # here, would compile a method for them in every worker.
++            print(stderr, string(PRECOMPILE_VERBOSE_TIMING_MARKER,
++                                 " include_ns=", t_include_end -% t_include_start,
++                                 " deps_ns=", _precompile_dep_load_ns[],
++                                 " compilation_ns=", t_comp_after -% t_comp_before,
++                                 " methods=", length(newly_inferred), "\n"))
+         end
+         ccall(:jl_set_newly_inferred, Cvoid, (Any,), nothing)
+     end
+@@ -3939,36 +3941,37 @@ end
+ 
+ # protects against PkgId and UUID being imported and losing Base prefix
+ _pkg_str(_pkg::PkgId) = (_pkg.uuid === nothing) ? "Base.PkgId($(repr(_pkg.name)))" : "Base.PkgId(Base.UUID(\"$(_pkg.uuid)\"), $(repr(_pkg.name)))"
+-_pkg_str(_pkg::Vector) = sprint(show, eltype(_pkg); context = :module=>nothing) * "[" * join(map(_pkg_str, _pkg), ",") * "]"
++_pkg_str(_pkg::Vector) = _vector_str(sprint(show, eltype(_pkg); context = :module=>nothing), join(map(_pkg_str, _pkg), ","))
+ _pkg_str(_pkg::Pair{PkgId}) = _pkg_str(_pkg.first) * " => " * repr(_pkg.second)
+ _pkg_str(_pkg::Nothing) = "nothing"
+ 
++# `T[a, b, ...]` calls a method that is specialized on the number of elements, which the
++# worker would have to compile. `Any[...]` is not specialized.
++_vector_str(T::String, elements::String) = "Vector{" * T * "}(Any[" * elements * "])"
++
+ # Every PkgId is spelled once and referred to by index, which keeps this short to parse.
+ function _preresolved_str(entries::Vector{PreresolvedPkg})
+     isempty(entries) && return "Base.PreresolvedPkg[]"
+     ids = PkgId[]
+     index = Dict{PkgId,Int}()
+     idx(pkg) = get!(() -> length(push!(ids, pkg)), index, pkg)
+-    idxs(pkgs) = "P[Int[" * join(map(idx, pkgs), ",") * "]]"
++    idxs(pkgs) = "V(Any[" * join(("P[$(idx(pkg))]" for pkg in pkgs), ",") * "])"
+     io = IOBuffer()
+     for e in entries
+         print(io, "Base.PreresolvedPkg(P[", idx(e.pkg), "],", idxs(e.deps), ",")
+         spec = e.spec
+         spec === nothing ? print(io, "nothing") : print(io, "Base.PkgLoadSpec(", repr(spec.path), ",", repr(spec.julia_edition), ")")
+-        print(io, ",", repr(e.cachefile), ",", e.build_id == 0 ? "0" : repr(e.build_id), ",")
++        print(io, ",", repr(e.cachefile), ",", e.build_id == 0 ? "UInt128(0)" : repr(e.build_id), ",")
+         exts = e.exts
+         if exts === nothing
+             print(io, "nothing")
+         else
+-            print(io, "Base.Pair{String,Vector{Base.PkgId}}[")
+-            for (ext, triggers) in exts
+-                print(io, repr(ext), "=>", idxs(triggers), ",")
+-            end
+-            print(io, "]")
++            pairs = String[repr(ext) * "=>" * idxs(triggers) for (ext, triggers) in exts]
++            print(io, _vector_str("Base.Pair{String,Vector{Base.PkgId}}", join(pairs, ",")))
+         end
+         print(io, "),\n")
+     end
+-    return "let P = " * _pkg_str(ids) * "\nBase.PreresolvedPkg[\n" * String(take!(io)) * "]\nend"
++    return "let P = " * _pkg_str(ids) * ", V = Vector{Base.PkgId}\n" * _vector_str("Base.PreresolvedPkg", "\n" * String(take!(io))) * "\nend"
+ end
+ 
+ const PRECOMPILE_TRACE_COMPILE = Ref{String}()
+@@ -4952,13 +4955,13 @@ end
+ function get_preferences_blob()
+     isempty(COMPILETIME_PREFERENCES) && return ""
+     observed = Dict{String, Any}()
+-    unset = Dict{String, Any}()
++    unset = Dict{String, Set{Any}}()
+     for (uuid, pref_keys) in COMPILETIME_PREFERENCES
+         uuid_prefs = get_preferences(uuid)
+         uuid_str = string(uuid)
+         for key in pref_keys
+             if haskey(uuid_prefs, key)
+-                uuid_observed = get!(Dict{String, Any}, observed, uuid_str)
++                uuid_observed = get!(Dict{String, Any}, observed, uuid_str)::Dict{String, Any}
+                 uuid_observed[key] = uuid_prefs[key]
+             else
+                 # preferences that were not set are tracked in a
+@@ -4968,11 +4971,10 @@ function get_preferences_blob()
+             end
+         end
+     end
+-    for (uuid, uuid_unset) in pairs(unset)
+-        unset[uuid] = sort!(collect(uuid_unset))
+-    end
+     if !isempty(unset)
+-        observed["unset"] = unset
++        # Give `sort!` a known type: a package that adds a method to it would invalidate
++        # this function otherwise.
++        observed["unset"] = Dict{String, Any}(uuid => sort!(collect(uuid_unset)) for (uuid, uuid_unset) in unset)
+     end
+     buf = IOBuffer()
+     TOML.Printer.print(buf, observed; sorted=true)
+diff --git a/contrib/generate_precompile.jl b/contrib/generate_precompile.jl
+index 25a46252..9c2c4207 100644
+--- a/contrib/generate_precompile.jl
++++ b/contrib/generate_precompile.jl
+@@ -58,6 +58,17 @@ precompile(Tuple{typeof(Base.getindex), Type{Pair{Base.PkgId, UInt128}}, Pair{Ba
+ precompile(Tuple{typeof(Base.Compiler.ir_to_codeinf!), Base.Compiler.OptimizationState{Base.Compiler.NativeInterpreter}, Core.SimpleVector})
+ precompile(Base.include_package_for_output, (Base.PkgId, String, Tuple{Int, Int}, Vector{String}, Vector{String}, Vector{String}, Nothing, Vector{Base.PreresolvedPkg}))
+ precompile(Base.include_package_for_output, (Base.PkgId, String, Tuple{Int, Int}, Vector{String}, Vector{String}, Vector{String}, String, Vector{Base.PreresolvedPkg}))
++# Called in precompile workers, mostly by the script that `Base.create_expr_cache` passes them
++precompile(Tuple{Type{Vector{Base.PkgId}}, Vector{Any}})
++precompile(Tuple{Type{Vector{Base.PreresolvedPkg}}, Vector{Any}})
++precompile(Tuple{Type{Vector{Pair{String, Vector{Base.PkgId}}}}, Vector{Any}})
++precompile(Tuple{Type{Pair{A, B} where B where A}, String, Vector{Base.PkgId}})
++precompile(Base.PreresolvedPkg, (Base.PkgId, Vector{Base.PkgId}, Base.PkgLoadSpec, String, UInt128, Vector{Pair{String, Vector{Base.PkgId}}}))
++precompile(Base.PreresolvedPkg, (Base.PkgId, Vector{Base.PkgId}, Base.PkgLoadSpec, Nothing, UInt128, Vector{Pair{String, Vector{Base.PkgId}}}))
++precompile(Tuple{typeof(Base.setproperty!), Module, Symbol, Vector{Base.PkgId}})
++precompile(Base.Iterators.flatten, (Tuple{Tuple{String}, typeof(Base.lazy_cachefile_candidates(Base.PkgId("Base"), "", String[]))},))
++precompile(Tuple{typeof(Base.print), Base.PipeEndpoint, String})
++precompile(Tuple{typeof(Base.hashindex), Tuple{Module, String, UInt64, UInt32, Float64}, Int})
+ precompile(Base.create_expr_cache, (Base.PkgId, Base.PkgLoadSpec, String, String, Cmd, Base.CacheFlags, Base.Redirectable, Base.Redirectable))
+ precompile(Base.create_expr_cache, (Base.PkgId, Base.PkgLoadSpec, String, Nothing, Cmd, Base.CacheFlags, Base.Redirectable, Base.Redirectable))
+ 
+diff --git a/src/aotcompile.cpp b/src/aotcompile.cpp
+index 099df61f..9256d9ca 100644
+--- a/src/aotcompile.cpp
++++ b/src/aotcompile.cpp
+@@ -1653,7 +1653,13 @@ static void emit_native(Module &M, TargetMachine &TM, SmallVectorImpl<char> &buf
+     legacy::PassManager emitter;
+     addTargetPasses(&emitter, TM.getTargetTriple(), TM.getTargetIRAnalysis());
+     auto type = asm_ ? CodeGenFileType::AssemblyFile : CodeGenFileType::ObjectFile;
+-    if (TM.addPassesToEmitFile(emitter, OS, nullptr, type, false))
++    // As with `assert(!verifyLLVMIR(M))`, only verify when assertions are enabled.
++#ifdef NDEBUG
++    const bool disable_verify = true;
++#else
++    const bool disable_verify = false;
++#endif
++    if (TM.addPassesToEmitFile(emitter, OS, nullptr, type, disable_verify))
+         jl_safe_printf("ERROR: target does not support generation of %s files\n",
+                        asm_ ? "assembly" : "object");
+     emitter.run(M);
+@@ -1804,6 +1810,28 @@ static auto serializeModule(const Module &M) {
+     return ClonedModuleBuffer;
+ }
+ 
++// While this is alive, reading bitcode does not upgrade its debug info. The upgrade runs the
++// verifier over the whole module, which is wasted on bitcode this process has just written.
++class SkipDebugInfoUpgrade {
++#ifdef NDEBUG
++    cl::opt<bool> *Opt;
++    bool Old;
++public:
++    SkipDebugInfoUpgrade() JL_NOTSAFEPOINT
++        : Opt(static_cast<cl::opt<bool>*>(cl::getRegisteredOptions().lookup("disable-auto-upgrade-debug-info"))),
++          Old(Opt && *Opt)
++    {
++        if (Opt)
++            *Opt = true;
++    }
++    ~SkipDebugInfoUpgrade() JL_NOTSAFEPOINT
++    {
++        if (Opt)
++            *Opt = Old;
++    }
++#endif
++};
++
+ // Modules are deserialized lazily by LLVM, to avoid deserializing
+ // unnecessary functions. We take advantage of this by serializing
+ // the entire module once, then deleting the bodies of functions
+@@ -2075,6 +2103,7 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, Stri
+     // token as soon as its thread runs out of work.
+     {
+         JL_TIMING(NATIVE_AOT, NATIVE_Opt);
++        [[maybe_unused]] SkipDebugInfoUpgrade skip_upgrade;
+         std::atomic<unsigned> next_partition{0};
+         std::mutex pool_mutex; // guards held_tokens and live_threads
+         unsigned held_tokens = 0;
+diff --git a/src/ast.c b/src/ast.c
+index 10b95338..c3bd8774 100644
+--- a/src/ast.c
++++ b/src/ast.c
+@@ -1128,6 +1128,23 @@ static jl_value_t *jl_expand_macros(jl_value_t *expr, jl_module_t *inmodule, str
+     return expr;
+ }
+ 
++// Whether `jl-expand-macroscope` has anything to do in `expr`. It resolves the scopes that
++// expanding a macro introduces, and returns an expression without any unchanged.
++static int has_macroscope(jl_value_t *expr) JL_NOTSAFEPOINT
++{
++    if (!jl_is_expr(expr))
++        return 0;
++    jl_expr_t *e = (jl_expr_t*)expr;
++    if (e->head == jl_hygienicscope_sym || e->head == jl_escape_sym || e->head == jl_quote_sym)
++        return 1;
++    for (size_t i = 0; i < jl_array_nrows(e->args); i++) {
++        jl_value_t *a = jl_array_ptr_ref(e->args, i);
++        if (a != NULL && has_macroscope(a))
++            return 1;
++    }
++    return 0;
++}
++
+ JL_DLLEXPORT jl_value_t *jl_macroexpand(jl_value_t *expr, jl_module_t *inmodule, int recursive, int inplace, int expand_scope) JL_CANSAFEPOINT
+ {
+     JL_TIMING(LOWERING, LOWERING);
+@@ -1135,7 +1152,8 @@ JL_DLLEXPORT jl_value_t *jl_macroexpand(jl_value_t *expr, jl_module_t *inmodule,
+     if (!inplace)
+         expr = jl_copy_ast(expr);
+     expr = jl_expand_macros(expr, inmodule, NULL, !recursive, jl_atomic_load_acquire(&jl_world_counter), 0);
+-    if (expand_scope)
++    // The first call into flisp loads its system image, so avoid it where it does nothing.
++    if (expand_scope && has_macroscope(expr))
+         expr = jl_call_scm_on_ast("jl-expand-macroscope", expr, inmodule);
+     JL_GC_POP();
+     return expr;
+diff --git a/src/gc-interface.h b/src/gc-interface.h
+index 4f954dd6..54c25b7f 100644
+--- a/src/gc-interface.h
++++ b/src/gc-interface.h
+@@ -138,6 +138,10 @@ typedef enum {
+     JL_GC_FULL = 1, // force a full collection
+     JL_GC_INCREMENTAL = 2, // force an incremental collection
+ } jl_gc_collection_t;
++// Returns whether a collection could clear a `WeakRef`, or run a finalizer that code outside
++// of the system image registered. May return 1 if it could not.
++// Must not be called while other threads are running Julia code.
++JL_DLLEXPORT int jl_gc_has_external_finalizers_or_weakrefs(void) JL_NOTSAFEPOINT;
+ // Enables or disables (depending on the value of the argument) the collector. Returns
+ // whether GC was previously enabled.
+ JL_DLLEXPORT int jl_gc_enable(int on);
+diff --git a/src/gc-mmtk/gc-mmtk.c b/src/gc-mmtk/gc-mmtk.c
+index 5390731a..cc9fde21 100644
+--- a/src/gc-mmtk/gc-mmtk.c
++++ b/src/gc-mmtk/gc-mmtk.c
+@@ -1087,6 +1087,11 @@ JL_DLLEXPORT jl_weakref_t *jl_gc_new_weakref_th(jl_ptls_t ptls, jl_value_t *valu
+     return wr;
+ }
+ 
++JL_DLLEXPORT int jl_gc_has_external_finalizers_or_weakrefs(void)
++{
++    return 1; // MMTk does not say how many `WeakRef`s there are
++}
++
+ JL_DLLEXPORT void* jl_gc_get_thread_finalizer_list(void* ptls_raw) {
+     jl_ptls_t ptls = (jl_ptls_t) ptls_raw;
+     return (void*)&ptls->finalizers;
+diff --git a/src/gc-stock.c b/src/gc-stock.c
+index a93828bc..60ee177b 100644
+--- a/src/gc-stock.c
++++ b/src/gc-stock.c
+@@ -539,6 +539,42 @@ STATIC_INLINE int weak_ref_is_old(jl_weakref_t *wr) JL_NOTSAFEPOINT
+            jl_astaggedvalue(jl_atomic_load_relaxed(&wr->value))->bits.gc == GC_OLD_MARKED;
+ }
+ 
++// Whether the type of `v` is defined in the system image.
++static int is_sysimage_type(jl_value_t *v) JL_NOTSAFEPOINT
++{
++    return jl_external_blob_index((jl_value_t*)((jl_datatype_t*)jl_typeof(v))->name) == 0;
++}
++
++static int has_external_finalizers(arraylist_t *list) JL_NOTSAFEPOINT
++{
++    for (size_t i = 0; i < list->len; i += 2) {
++        void *v0 = list->items[i];
++        if (v0 == NULL || gc_ptr_tag(v0, GC_FIN_COBJ_TAG))
++            continue; // already finalized, or an object of the runtime
++        if (!is_sysimage_type((jl_value_t*)gc_ptr_clear_tag(v0, GC_FIN_TAG_MASK)))
++            return 1;
++        if (!gc_ptr_tag(v0, GC_FIN_CFUNC_TAG) && !is_sysimage_type((jl_value_t*)list->items[i + 1]))
++            return 1;
++    }
++    return 0;
++}
++
++JL_DLLEXPORT int jl_gc_has_external_finalizers_or_weakrefs(void)
++{
++    if (has_external_finalizers(&finalizer_list_marked) || has_external_finalizers(&to_finalize))
++        return 1;
++    int nthreads = jl_atomic_load_acquire(&jl_n_threads);
++    jl_ptls_t *all_tls_states = jl_atomic_load_relaxed(&jl_all_tls_states);
++    for (int i = 0; i < nthreads; i++) {
++        jl_ptls_t ptls2 = all_tls_states[i];
++        if (ptls2 != NULL && (ptls2->gc_tls_common.heap.weak_refs.len != 0 ||
++                              ptls2->gc_tls.heap.old_weak_refs.len != 0 ||
++                              has_external_finalizers(&ptls2->finalizers)))
++            return 1;
++    }
++    return 0;
++}
++
+ static void sweep_weak_refs(void) JL_NOTSAFEPOINT
+ {
+     assert(gc_n_threads != 0);
+diff --git a/src/jl_exported_funcs.inc b/src/jl_exported_funcs.inc
+index 99b0d032..e3960e6d 100644
+--- a/src/jl_exported_funcs.inc
++++ b/src/jl_exported_funcs.inc
+@@ -150,6 +150,7 @@
+     XX(jl_gc_enable_finalizers) \
+     XX(jl_gc_find_taggedvalue_pool) \
+     XX(jl_gc_get_total_bytes) \
++    XX(jl_gc_has_external_finalizers_or_weakrefs) \
+     XX(jl_gc_get_max_memory) \
+     XX(jl_gc_internal_obj_base_ptr) \
+     XX(jl_gc_is_enabled) \
+diff --git a/src/llvm-multiversioning.cpp b/src/llvm-multiversioning.cpp
+index 820f43b1..06ec388e 100644
+--- a/src/llvm-multiversioning.cpp
++++ b/src/llvm-multiversioning.cpp
+@@ -278,7 +278,6 @@ static void set_target_specs(Module &M, ArrayRef<TargetSpec> specs) {
+ 
+ static void annotate_module_clones(Module &M) {
+     auto TT = Triple(M.getTargetTriple());
+-    CallGraph CG(M);
+     SmallVector<Function *, 0> orig_funcs;
+     for (auto &F: M) {
+         if (F.isDeclaration())
+@@ -303,6 +302,13 @@ static void annotate_module_clones(Module &M) {
+         jl_free_clone_targets(&full);
+         set_target_specs(M, specs);
+     }
++    // With only one target, as when precompiling a package, there is nothing to clone and no
++    // need to look for what would have to be.
++    if (specs.size() == 1) {
++        M.addModuleFlag(Module::Error, "julia.mv.annotated", 1);
++        return;
++    }
++    CallGraph CG(M);
+     SmallVector<APInt, 0> clones(orig_funcs.size(), APInt(specs.size(), 0));
+     BitVector subtarget_cloned(orig_funcs.size());
+ 
+diff --git a/src/staticdata.c b/src/staticdata.c
+index e0e87189..a9e1e06a 100644
+--- a/src/staticdata.c
++++ b/src/staticdata.c
+@@ -394,6 +394,7 @@ static htable_t memory_trims;
+ static jl_genericmemory_t *content_dedup_list;
+ static jl_genericmemory_t *content_dedup_keyset;
+ static size_t content_dedup_max;
++static arraylist_t content_dedup_hashes; // the hash of each object in `content_dedup_list`
+ 
+ // Strings and plain immutables are interchangeable with any egal copy. Types and
+ // singletons are excluded, since the runtime relies on their identity.
+@@ -404,6 +405,40 @@ static int dedup_by_content(jl_value_t *v, jl_datatype_t *t) JL_NOTSAFEPOINT
+     return !t->name->mutabl && !jl_is_type(v) && !jl_is_vararg(v) && !jl_is_datatype_singleton(t);
+ }
+ 
++// Hashing by content can walk a large object, so do it once per object and not each time
++// that the set grows.
++static uint_t content_dedup_hash(size_t idx, jl_value_t *data) JL_NOTSAFEPOINT
++{
++    return (uint_t)(uintptr_t)content_dedup_hashes.items[idx];
++}
++
++static int content_dedup_eq(size_t idx, const void *y, jl_value_t *data, uint_t hv) JL_NOTSAFEPOINT
++{
++    return content_dedup_hash(idx, data) == hv &&
++        jl_egal(jl_genericmemory_ptr_ref(data, idx), (jl_value_t*)y);
++}
++
++static jl_value_t *content_dedup_get(jl_value_t *v, uint_t hv) JL_NOTSAFEPOINT
++{
++    ssize_t idx = smallintset_lookup_(content_dedup_keyset, content_dedup_eq, v,
++                                      (jl_value_t*)content_dedup_list, hv, 0);
++    return idx == -1 ? NULL : jl_genericmemory_ptr_ref(content_dedup_list, idx);
++}
++
++static void content_dedup_put(jl_value_t *v, uint_t hv) JL_CANSAFEPOINT
++{
++    ssize_t idx;
++    content_dedup_list = jl_idset_put_key(content_dedup_list, v, &content_dedup_max, &idx);
++    // objects are never removed, so inserting one does not move the others
++    assert(idx >= 0 && (size_t)idx == content_dedup_hashes.len);
++    arraylist_push(&content_dedup_hashes, (void*)(uintptr_t)hv);
++    _Atomic(jl_genericmemory_t*) keyset = content_dedup_keyset;
++    JL_GC_PUSH1(&keyset);
++    jl_smallintset_insert(&keyset, NULL, content_dedup_hash, idx, (jl_value_t*)content_dedup_list);
++    JL_GC_POP();
++    content_dedup_keyset = jl_atomic_load_relaxed(&keyset);
++}
++
+ 
+ typedef struct {
+     ios_t *s;                   // the main stream
+@@ -1273,11 +1308,10 @@ static void jl_queue_for_serialization_(jl_serializer_state *s, jl_value_t *v, i
+         jl_error("Cannot serialize instances of foreign datatypes");
+     }
+     if (dedup_by_content(v, t)) {
+-        jl_value_t *dup = jl_idset_get(content_dedup_list, content_dedup_keyset, v);
++        uint_t hv = jl_object_id(v);
++        jl_value_t *dup = content_dedup_get(v, hv);
+         if (dup == NULL) {
+-            ssize_t idx;
+-            content_dedup_list = jl_idset_put_key(content_dedup_list, v, &content_dedup_max, &idx);
+-            content_dedup_keyset = jl_idset_put_idx(content_dedup_list, content_dedup_keyset, idx);
++            content_dedup_put(v, hv);
+         }
+         else if (dup != v) {
+             // an egal object is already queued: _backref_id redirects references to it
+@@ -1456,7 +1490,7 @@ static jl_value_t *written_object(jl_value_t *v) JL_NOTSAFEPOINT
+     if (replacement != HT_NOTFOUND)
+         return written_object(replacement);
+     if (dedup_by_content(v, (jl_datatype_t*)jl_typeof(v))) {
+-        jl_value_t *dup = jl_idset_get(content_dedup_list, content_dedup_keyset, v);
++        jl_value_t *dup = content_dedup_get(v, jl_object_id(v));
+         if (dup != NULL)
+             return dup;
+     }
+@@ -3304,6 +3338,7 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
+     content_dedup_list = jl_alloc_memory_any(0);
+     content_dedup_keyset = jl_alloc_memory_any(0);
+     content_dedup_max = 0;
++    arraylist_new(&content_dedup_hashes, 0);
+     htable_new(&nullptrs, 0);
+     arraylist_new(&object_worklist, 0);
+     arraylist_new(&serialization_queue, 0);
+@@ -3607,6 +3642,7 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
+     htable_free(&serialization_order);
+     content_dedup_list = NULL;
+     content_dedup_keyset = NULL;
++    arraylist_free(&content_dedup_hashes);
+     htable_free(&nullptrs);
+     htable_free(&fptr_to_id);
+     htable_free(&new_methtables);
+diff --git a/src/symbol.c b/src/symbol.c
+index 25006963..335359e2 100644
+--- a/src/symbol.c
++++ b/src/symbol.c
+@@ -18,6 +18,11 @@ extern "C" {
+ uv_mutex_t symtab_lock;
+ static _Atomic(jl_sym_t*) symtab = NULL;
+ 
++// The symbols looked up last, by hash. Finding a symbol here takes two memory accesses, instead
++// of one for each of the 20 or so levels of the tree, which are rarely in the CPU's cache.
++#define SYMCACHE_SIZE 1024
++static _Atomic(jl_sym_t*) symcache[SYMCACHE_SIZE];
++
+ #define MAX_SYM_LEN ((size_t)INTPTR_MAX - sizeof(jl_taggedvalue_t) - sizeof(jl_sym_t) - 1)
+ 
+ static uintptr_t hash_symbol(const char *str, size_t len) JL_NOTSAFEPOINT
+@@ -49,10 +54,9 @@ static jl_sym_t *mk_symbol(const char *str, size_t len) JL_NOTSAFEPOINT
+     return sym;
+ }
+ 
+-static jl_sym_t *symtab_lookup(_Atomic(jl_sym_t*) *ptree, const char *str, size_t len, _Atomic(jl_sym_t*) **slot) JL_NOTSAFEPOINT
++static jl_sym_t *symtab_lookup(_Atomic(jl_sym_t*) *ptree, uintptr_t h, const char *str, size_t len, _Atomic(jl_sym_t*) **slot) JL_NOTSAFEPOINT
+ {
+     jl_sym_t *node = jl_atomic_load_relaxed(ptree); // consume
+-    uintptr_t h = hash_symbol(str, len);
+ 
+     while (node != NULL) {
+         int x = jl_symbol_order(h, str, len, node);
+@@ -81,19 +85,23 @@ jl_sym_t *_jl_symbol(const char *str, size_t len) JL_NOTSAFEPOINT // (or throw)
+         jl_exceptionf(jl_argumenterror_type, "Symbol name too long");
+ #endif
+     assert(!memchr(str, 0, len));
++    uintptr_t h = hash_symbol(str, len);
++    _Atomic(jl_sym_t*) *cached = &symcache[h % SYMCACHE_SIZE];
++    jl_sym_t *node = jl_atomic_load_relaxed(cached); // consume
++    if (node != NULL && jl_symbol_order(h, str, len, node) == 0)
++        return node;
+     _Atomic(jl_sym_t*) *slot;
+-    jl_sym_t *node = symtab_lookup(&symtab, str, len, &slot);
++    node = symtab_lookup(&symtab, h, str, len, &slot);
+     if (node == NULL) {
+         uv_mutex_lock(&symtab_lock);
+         // Someone might have updated it, check and look up again
+-        if (jl_atomic_load_relaxed(slot) != NULL && (node = symtab_lookup(slot, str, len, &slot))) {
+-            uv_mutex_unlock(&symtab_lock);
+-            return node;
++        if (jl_atomic_load_relaxed(slot) == NULL || !(node = symtab_lookup(slot, h, str, len, &slot))) {
++            node = mk_symbol(str, len);
++            jl_atomic_store_release(slot, node);
+         }
+-        node = mk_symbol(str, len);
+-        jl_atomic_store_release(slot, node);
+         uv_mutex_unlock(&symtab_lock);
+     }
++    jl_atomic_store_release(cached, node);
+     return node;
+ }
+ 
+@@ -104,7 +112,8 @@ JL_DLLEXPORT jl_sym_t *jl_symbol(const char *str) JL_NOTSAFEPOINT // (or throw)
+ 
+ JL_DLLEXPORT jl_sym_t *jl_symbol_lookup(const char *str) JL_NOTSAFEPOINT
+ {
+-    return symtab_lookup(&symtab, str, strlen(str), NULL);
++    size_t len = strlen(str);
++    return symtab_lookup(&symtab, hash_symbol(str, len), str, len, NULL);
+ }
+ 
+ JL_DLLEXPORT jl_sym_t *jl_symbol_n(const char *str, size_t len)

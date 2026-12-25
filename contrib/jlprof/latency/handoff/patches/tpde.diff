@@ -1,0 +1,934 @@
+diff --git a/Make.inc b/Make.inc
+index 7640fee5..10cb865e 100644
+--- a/Make.inc
++++ b/Make.inc
+@@ -125,6 +125,10 @@ WITH_NVTX := 0
+ 
+ # Enable Tracy support
+ WITH_TRACY := 0
++
++# Use the TPDE baseline back-end for JIT code compiled at -O0/-O1 (experimental; x86_64 and
++# aarch64 Linux only). See deps/tpde.mk for the build requirements.
++USE_TPDE ?= 0
+ WITH_TRACY_CALLSTACKS := 0
+ 
+ # Enable Apple Instruments support
+@@ -1850,6 +1854,10 @@ JCPPFLAGS_COMMON += -DJULIA_NUM_THREADS=$(JULIA_THREADS)
+ endif
+ 
+ # Intel VTune Amplifier
++ifeq ($(USE_TPDE), 1)
++JCPPFLAGS_COMMON += -DJL_USE_TPDE
++endif
++
+ ifeq ($(USE_INTEL_JITEVENTS), 1)
+ JCPPFLAGS_COMMON += -DJL_USE_INTEL_JITEVENTS
+ endif
+diff --git a/deps/Makefile b/deps/Makefile
+index f37f4aaa..a9881c94 100644
+--- a/deps/Makefile
++++ b/deps/Makefile
+@@ -91,6 +91,10 @@ endif
+ 
+ DEP_LIBS += cpufeatures
+ 
++ifeq ($(USE_TPDE), 1)
++DEP_LIBS += tpde
++endif
++
+ ifeq ($(USE_FRAMEHOP), 1)
+ DEP_LIBS += framehopunwind
+ endif
+@@ -219,7 +223,7 @@ DEP_LIBS_STAGED_ALL := llvm llvm-tools clang llvmunwind unwind libuv pcre \
+ 	dsfmt blastrampoline openblas lapack gmp mpfr patchelf utf8proc \
+ 	objconv openssl libssh2 nghttp2 curl libgit2 libwhich zlib zstd lmdb p7zip libpicosat csl \
+ 	sanitizers libsuitesparse lld libtracyclient ittapi nvtx \
+-	terminfo cpufeatures mimalloc framehopunwind
++	terminfo cpufeatures mimalloc framehopunwind tpde
+ DEP_LIBS_ALL := $(DEP_LIBS_STAGED_ALL)
+ 
+ ifneq ($(USE_BINARYBUILDER_OPENBLAS),0)
+@@ -291,6 +295,9 @@ include $(SRCDIR)/gmp.mk
+ include $(SRCDIR)/mpfr.mk
+ include $(SRCDIR)/patchelf.mk
+ include $(SRCDIR)/cpufeatures.mk
++ifeq ($(USE_TPDE), 1)
++include $(SRCDIR)/tpde.mk
++endif
+ include $(SRCDIR)/framehopunwind.mk
+ include $(SRCDIR)/openssl.mk
+ include $(SRCDIR)/libssh2.mk
+diff --git a/deps/patches/tpde-fminimum.patch b/deps/patches/tpde-fminimum.patch
+new file mode 100644
+index 00000000..514591b8
+--- /dev/null
++++ b/deps/patches/tpde-fminimum.patch
+@@ -0,0 +1,56 @@
++TPDE: Support llvm.minimum and llvm.maximum on float and double
++
++Julia's `min` and `max` on floats lower to these intrinsics. TPDE rejects a
++whole module for one unsupported instruction, so every module that reached
++either of them was compiled by LLVM instead.
++
++TPDE's other float min/max intrinsics are C snippets built on Clang builtins.
++The snippets for these two are commented out upstream until Clang has builtins
++that lower to them, which Clang 23 still does not, so they are written in LLVM
++IR instead, next to the snippets that are already in IR.
++
++diff --git a/tpde-llvm/src/LLVMCompilerBase.hpp b/tpde-llvm/src/LLVMCompilerBase.hpp
++index 1b62cd4..93c0f2c 100644
++--- a/tpde-llvm/src/LLVMCompilerBase.hpp
+++++ b/tpde-llvm/src/LLVMCompilerBase.hpp
++@@ -5099,6 +5099,8 @@ bool LLVMCompilerBase<Adaptor, Derived, Config>::compile_intrin(
++   }
++   case llvm::Intrinsic::minnum:
++   case llvm::Intrinsic::maxnum:
+++  case llvm::Intrinsic::minimum:
+++  case llvm::Intrinsic::maximum:
++   case llvm::Intrinsic::minimumnum:
++   case llvm::Intrinsic::maximumnum:
++   case llvm::Intrinsic::copysign: {
++@@ -5113,6 +5115,8 @@ bool LLVMCompilerBase<Adaptor, Derived, Config>::compile_intrin(
++         using enum llvm::Intrinsic::IndependentIntrinsics;
++       case minnum: fn = &Derived::encode_minnumf32; break;
++       case maxnum: fn = &Derived::encode_maxnumf32; break;
+++      case minimum: fn = &Derived::encode_minimumf32; break;
+++      case maximum: fn = &Derived::encode_maximumf32; break;
++       case minimumnum: fn = &Derived::encode_minimumnumf32; break;
++       case maximumnum: fn = &Derived::encode_maximumnumf32; break;
++       case copysign: fn = &Derived::encode_copysignf32; break;
++@@ -5124,6 +5128,8 @@ bool LLVMCompilerBase<Adaptor, Derived, Config>::compile_intrin(
++         using enum llvm::Intrinsic::IndependentIntrinsics;
++       case minnum: fn = &Derived::encode_minnumf64; break;
++       case maxnum: fn = &Derived::encode_maxnumf64; break;
+++      case minimum: fn = &Derived::encode_minimumf64; break;
+++      case maximum: fn = &Derived::encode_maximumf64; break;
++       case minimumnum: fn = &Derived::encode_minimumnumf64; break;
++       case maximumnum: fn = &Derived::encode_maximumnumf64; break;
++       case copysign: fn = &Derived::encode_copysignf64; break;
++diff --git a/tpde-llvm/src/encode_template.ll b/tpde-llvm/src/encode_template.ll
++index 5961c64..73a4dd9 100644
++--- a/tpde-llvm/src/encode_template.ll
+++++ b/tpde-llvm/src/encode_template.ll
++@@ -9,3 +9,9 @@ define {i128, i1} @of_sub_i128(i128 %a, i128 %b) { %r = call {i128, i1} @llvm.ss
++ define {i128, i1} @of_sub_u128(i128 %a, i128 %b) { %r = call {i128, i1} @llvm.usub.with.overflow(i128 %a, i128 %b) ret {i128, i1} %r}
++ define {i128, i1} @of_mul_i128(i128 %a, i128 %b) { %r = call {i128, i1} @llvm.smul.with.overflow(i128 %a, i128 %b) ret {i128, i1} %r}
++ define {i128, i1} @of_mul_u128(i128 %a, i128 %b) { %r = call {i128, i1} @llvm.umul.with.overflow(i128 %a, i128 %b) ret {i128, i1} %r}
+++
+++; Clang has no builtins that lower to llvm.minimum/llvm.maximum.
+++define float @minimumf32(float %a, float %b) { %r = call float @llvm.minimum(float %a, float %b) ret float %r}
+++define double @minimumf64(double %a, double %b) { %r = call double @llvm.minimum(double %a, double %b) ret double %r}
+++define float @maximumf32(float %a, float %b) { %r = call float @llvm.maximum(float %a, float %b) ret float %r}
+++define double @maximumf64(double %a, double %b) { %r = call double @llvm.maximum(double %a, double %b) ret double %r}
+diff --git a/deps/patches/tpde-i128-ext.patch b/deps/patches/tpde-i128-ext.patch
+new file mode 100644
+index 00000000..3551f77b
+--- /dev/null
++++ b/deps/patches/tpde-i128-ext.patch
+@@ -0,0 +1,28 @@
++TPDE: Accept zeroext/signext on i128 call arguments
++
++TPDE gives up on a call that passes a two-word integer with zeroext or signext.
++The check dates from the change that made every integer of 65 to 128 bits a
++two-word value: for i65 to i127 the attribute asks for the unused high bits to
++be filled, which TPDE does not do. An i128 has no unused bits, so there the
++attribute asks for nothing, and before that change TPDE passed such arguments
++through. Julia puts one of the two attributes on every integer argument.
++
++The check stays for the narrower types.
++
++diff --git a/tpde-llvm/src/LLVMCompilerBase.hpp b/tpde-llvm/src/LLVMCompilerBase.hpp
++index 93c0f2c..200bb87 100644
++--- a/tpde-llvm/src/LLVMCompilerBase.hpp
+++++ b/tpde-llvm/src/LLVMCompilerBase.hpp
++@@ -4070,8 +4070,10 @@ bool LLVMCompilerBase<Adaptor, Derived, Config>::handle_call(
++       break;
++     case LLVMBasicValType::i128:
++       arg.byval_align = 16;
++-      if (call->paramHasAttr(i, llvm::Attribute::AttrKind::ZExt) ||
++-          call->paramHasAttr(i, llvm::Attribute::AttrKind::SExt)) {
+++      // Extension is a no-op for i128, which has no unused bits.
+++      if (op->getType()->getIntegerBitWidth() != 128 &&
+++          (call->paramHasAttr(i, llvm::Attribute::AttrKind::ZExt) ||
+++           call->paramHasAttr(i, llvm::Attribute::AttrKind::SExt))) {
++         return false;
++       }
++       break;
+diff --git a/deps/patches/tpde-returns-twice.patch b/deps/patches/tpde-returns-twice.patch
+new file mode 100644
+index 00000000..0210c0de
+--- /dev/null
++++ b/deps/patches/tpde-returns-twice.patch
+@@ -0,0 +1,111 @@
++TPDE: Do not reuse stack slots in functions that call a returns_twice function
++
++A value that is live at a call to setjmp can be read after the call returns a
++second time. The liveness analysis has no edge for that, so the value's stack
++slot could be freed and given to another value between the two returns. Julia's
++try/catch is built on setjmp: the saved exception-stack state was overwritten
++this way, and the GC then crashed on the exception stack.
++
++LLVM likewise stops sharing stack slots in functions that expose returns_twice.
++Registers need no change: those live across the call are callee-saved, which
++longjmp restores.
++
++Not upstream yet.
++---
++diff --git a/tpde-llvm/src/LLVMAdaptor.cpp b/tpde-llvm/src/LLVMAdaptor.cpp
++index a766575..b97a770 100644
++--- a/tpde-llvm/src/LLVMAdaptor.cpp
+++++ b/tpde-llvm/src/LLVMAdaptor.cpp
++@@ -203,6 +203,12 @@ llvm::Instruction *LLVMAdaptor::handle_inst_in_block(llvm::Instruction *inst) {
++     func_has_dynamic_alloca = true;
++   }
++ 
+++  if (const auto *call = llvm::dyn_cast<llvm::CallBase>(inst)) {
+++    if (call->hasFnAttr(llvm::Attribute::ReturnsTwice)) [[unlikely]] {
+++      func_calls_returns_twice = true;
+++    }
+++  }
+++
++   // Check operands for constants; PHI nodes are handled by predecessors.
++   if (!llvm::isa<llvm::PHINode>(inst)) {
++     for (llvm::Use &use : inst->operands()) {
++@@ -270,6 +276,7 @@ bool LLVMAdaptor::switch_func(const IRFuncRef function) {
++   block_succ_ranges.clear();
++   initial_stack_slot_indices.clear();
++   func_has_dynamic_alloca = false;
+++  func_calls_returns_twice = false;
++   values.clear();
++ 
++   const size_t arg_count = function->arg_size();
++diff --git a/tpde-llvm/src/LLVMAdaptor.hpp b/tpde-llvm/src/LLVMAdaptor.hpp
++index 3ab7728..a655170 100644
++--- a/tpde-llvm/src/LLVMAdaptor.hpp
+++++ b/tpde-llvm/src/LLVMAdaptor.hpp
++@@ -222,6 +222,8 @@ struct LLVMAdaptor {
++   llvm::Function *cur_func = nullptr;
++   bool func_unsupported = false;
++   bool func_has_dynamic_alloca = false;
+++  /// Whether the function contains a call marked returns_twice.
+++  bool func_calls_returns_twice = false;
++ 
++   tpde::util::SmallVector<BlockInfo, 128> blocks;
++   tpde::util::SmallVector<u32, 256> block_succ_indices;
++diff --git a/tpde-llvm/src/LLVMCompilerBase.hpp b/tpde-llvm/src/LLVMCompilerBase.hpp
++index 88b40a0..dbda4f2 100644
++--- a/tpde-llvm/src/LLVMCompilerBase.hpp
+++++ b/tpde-llvm/src/LLVMCompilerBase.hpp
++@@ -289,6 +289,10 @@ struct LLVMCompilerBase : public LLVMCompiler,
++   // TODO(ts): check if it helps to check this
++   static bool cur_func_may_emit_calls() { return true; }
++ 
+++  bool cur_func_calls_returns_twice() const {
+++    return this->adaptor->func_calls_returns_twice;
+++  }
+++
++   SymRef cur_personality_func() const;
++ 
++   static bool try_force_fixed_assignment(IRValueRef) { return false; }
++diff --git a/tpde/include/tpde/CompilerBase.hpp b/tpde/include/tpde/CompilerBase.hpp
++index cd6429d..117098c 100644
++--- a/tpde/include/tpde/CompilerBase.hpp
+++++ b/tpde/include/tpde/CompilerBase.hpp
++@@ -138,6 +138,11 @@ struct CompilerBase {
++     /// can be converted into dynamic allocas, this is only valid after static
++     /// allocas were processed.
++     bool has_dynamic_alloca;
+++    /// Whether freed stack slots may be given to other values. Cleared for
+++    /// functions that call a function which can return twice (setjmp): a value
+++    /// that is live at such a call can be read after the second return, which
+++    /// liveness does not see, so its slot must keep its contents.
+++    bool reuse_slots;
++     /// Whether the function is guaranteed to be a leaf function. Throughout the
++     /// entire function, the compiler may assume the absence of function calls.
++     bool is_leaf_function;
++@@ -374,6 +379,10 @@ public:
++   /// @{
++ 
+++  /// Whether the current function calls a function that can return twice
+++  /// (e.g., setjmp). Derived compilers can shadow this.
+++  static bool cur_func_calls_returns_twice() { return false; }
+++
++   /// Allocate a static stack slot.
++   i32 allocate_stack_slot(u32 size);
++   /// Free a static stack slot.
++   void free_stack_slot(i32 slot, u32 size);
++@@ -1158,6 +1167,8 @@ void CompilerBase<Adaptor, Derived, Config>::free_stack_slot(i32 slot,
++   if (size == 0) [[unlikely]] {
++     assert(slot == 0 && "unexpected slot for zero-sized stack-slot?");
++     // Do nothing.
+++  } else if (!stack.reuse_slots) [[unlikely]] {
+++    // Keep the slot's contents, see reuse_slots.
++   } else if (size <= 16) [[likely]] {
++     u32 free_list_idx = size == 1 ? 0 : 32 - util::cnt_lz<u32>(size - 1);
++     stack.fixed_free_lists[free_list_idx].push_back(slot);
++@@ -2337,6 +2348,7 @@ bool CompilerBase<Adaptor, Derived, Config>::compile_func(const IRFuncRef func,
++   // TODO: sort out the inconsistency about adaptor vs. compiler methods.
++   stack.has_dynamic_alloca = this->adaptor->cur_has_dynamic_alloca();
++   stack.is_leaf_function = !derived()->cur_func_may_emit_calls();
+++  stack.reuse_slots = !derived()->cur_func_calls_returns_twice();
++   stack.generated_call = false;
++   stack.frame_used = false;
++ 
+diff --git a/deps/patches/tpde-swiftcc.patch b/deps/patches/tpde-swiftcc.patch
+new file mode 100644
+index 00000000..8e68f181
+--- /dev/null
++++ b/deps/patches/tpde-swiftcc.patch
+@@ -0,0 +1,266 @@
++TPDE: Support the Swift calling convention on x86-64
++
++Julia passes `pgcstack` to its specialized functions as the `swiftself`
++argument of a `swiftcc` function. TPDE rejected such functions and calls.
++
++On x86-64, swiftcc differs from the C convention in three ways that matter
++here: the swiftself argument is passed in R13, which stays callee-saved; the
++struct return pointer is passed in RAX; and up to four values per register bank
++are returned in registers (RAX, RDX, RCX, R8 and XMM0-3). Returns that do not fit make the assigner fail, as before, so LLVM
++compiles the module.
++
++A fixed assignment must not sit in R13 in a function that passes arguments in
++it, because the call builder evicts the argument registers. Fixed assignments
++therefore avoid R13 in functions that are swiftcc or contain a swiftcc call.
++
++swifterror and swiftasync are not handled. AArch64 is not done.
++
++Not upstream yet.
++---
++diff --git a/tpde-llvm/src/LLVMAdaptor.cpp b/tpde-llvm/src/LLVMAdaptor.cpp
++index b97a770..92c6ad8 100644
++--- a/tpde-llvm/src/LLVMAdaptor.cpp
+++++ b/tpde-llvm/src/LLVMAdaptor.cpp
++@@ -207,6 +207,9 @@ llvm::Instruction *LLVMAdaptor::handle_inst_in_block(llvm::Instruction *inst) {
++     if (call->hasFnAttr(llvm::Attribute::ReturnsTwice)) [[unlikely]] {
++       func_calls_returns_twice = true;
++     }
+++    if (call->getCallingConv() == llvm::CallingConv::Swift) {
+++      func_uses_swiftcc = true;
+++    }
++   }
++ 
++   // Check operands for constants; PHI nodes are handled by predecessors.
++@@ -277,6 +280,7 @@ bool LLVMAdaptor::switch_func(const IRFuncRef function) {
++   initial_stack_slot_indices.clear();
++   func_has_dynamic_alloca = false;
++   func_calls_returns_twice = false;
+++  func_uses_swiftcc = function->getCallingConv() == llvm::CallingConv::Swift;
++   values.clear();
++ 
++   const size_t arg_count = function->arg_size();
++diff --git a/tpde-llvm/src/LLVMAdaptor.hpp b/tpde-llvm/src/LLVMAdaptor.hpp
++index a655170..a3098cd 100644
++--- a/tpde-llvm/src/LLVMAdaptor.hpp
+++++ b/tpde-llvm/src/LLVMAdaptor.hpp
++@@ -224,6 +224,8 @@ struct LLVMAdaptor {
++   bool func_has_dynamic_alloca = false;
++   /// Whether the function contains a call marked returns_twice.
++   bool func_calls_returns_twice = false;
+++  /// Whether the function or one of its calls uses the Swift convention.
+++  bool func_uses_swiftcc = false;
++ 
++   tpde::util::SmallVector<BlockInfo, 128> blocks;
++   tpde::util::SmallVector<u32, 256> block_succ_indices;
++@@ -475,6 +477,12 @@ public:
++         cur_func->getParamByValType(idx));
++   }
++ 
+++  bool cur_arg_is_swift_self(const u32 idx) const {
+++    return func_uses_swiftcc &&
+++           cur_func->hasParamAttribute(idx,
+++                                       llvm::Attribute::AttrKind::SwiftSelf);
+++  }
+++
++   bool cur_arg_is_sret(const u32 idx) const {
++     return cur_func->hasParamAttribute(idx,
++                                        llvm::Attribute::AttrKind::StructRet);
++diff --git a/tpde-llvm/src/LLVMCompilerBase.hpp b/tpde-llvm/src/LLVMCompilerBase.hpp
++index dbda4f2..1b62cd4 100644
++--- a/tpde-llvm/src/LLVMCompilerBase.hpp
+++++ b/tpde-llvm/src/LLVMCompilerBase.hpp
++@@ -4048,6 +4048,9 @@ bool LLVMCompilerBase<Adaptor, Derived, Config>::handle_call(
++         }
++       } else if (call->paramHasAttr(i, llvm::Attribute::AttrKind::StructRet)) {
++         arg.flag = CallArg::Flag::sret;
+++      } else if (call->getCallingConv() == llvm::CallingConv::Swift &&
+++                 call->paramHasAttr(i, llvm::Attribute::AttrKind::SwiftSelf)) {
+++        arg.flag = CallArg::Flag::swift_self;
++       }
++       break;
++     case LLVMBasicValType::i8:
++diff --git a/tpde-llvm/src/x64/LLVMCompilerX64.cpp b/tpde-llvm/src/x64/LLVMCompilerX64.cpp
++index 19c32a2..b249030 100644
++--- a/tpde-llvm/src/x64/LLVMCompilerX64.cpp
+++++ b/tpde-llvm/src/x64/LLVMCompilerX64.cpp
++@@ -46,7 +46,10 @@ struct LLVMCompilerX64 : tpde::x64::CompilerX64<LLVMAdaptor,
++ 
++   std::unique_ptr<LLVMAdaptor> adaptor;
++ 
++-  std::variant<std::monostate, tpde::x64::CCAssignerSysV> cc_assigners;
+++  std::variant<std::monostate,
+++               tpde::x64::CCAssignerSysV,
+++               tpde::x64::CCAssignerSwift>
+++      cc_assigners;
++ 
++   static constexpr std::array<AsmReg, 2> LANDING_PAD_RES_REGS = {AsmReg::AX,
++                                                                  AsmReg::DX};
++@@ -79,6 +82,13 @@ struct LLVMCompilerX64 : tpde::x64::CompilerX64<LLVMAdaptor,
++ 
++   void load_address_of_var_reference(AsmReg dst, tpde::AssignmentPartRef ap);
++ 
+++  /// Calls with the Swift convention pass the context argument in R13.
+++  u64 cur_func_fixed_assignment_exclude() const {
+++    return this->adaptor->func_uses_swiftcc
+++               ? (u64{1} << tpde::x64::AsmReg{tpde::x64::AsmReg::R13}.id())
+++               : 0;
+++  }
+++
++   tpde::CCAssigner *get_ccassigner(llvm::CallingConv::ID cc,
++                                    llvm::FunctionType *ft);
++ 
++@@ -237,6 +247,9 @@ tpde::CCAssigner *LLVMCompilerX64::get_ccassigner(llvm::CallingConv::ID cc,
++     // x86_64_sysvcc.
++     cc_assigners = tpde::x64::CCAssignerSysV(var_arg);
++     return &std::get<tpde::x64::CCAssignerSysV>(cc_assigners);
+++  case llvm::CallingConv::Swift:
+++    cc_assigners = tpde::x64::CCAssignerSwift(var_arg);
+++    return &std::get<tpde::x64::CCAssignerSwift>(cc_assigners);
++   default: return nullptr;
++   }
++ }
++diff --git a/tpde/include/tpde/CompilerBase.hpp b/tpde/include/tpde/CompilerBase.hpp
++index 117098c..4c85b55 100644
++--- a/tpde/include/tpde/CompilerBase.hpp
+++++ b/tpde/include/tpde/CompilerBase.hpp
++@@ -53,6 +53,10 @@ struct CCAssignment {
++   /// explicitly copy the value.
++   bool byval : 1 = false;
++ 
+++  /// Argument is the context argument of the Swift calling convention, which
+++  /// has a dedicated callee-saved register.
+++  bool swift_self : 1 = false;
+++
++   /// Extend integer argument. Highest bit indicates signed-ness, lower bits
++   /// indicate the source width from which the argument should be extended.
++   u8 int_ext = 0;
++@@ -234,6 +238,7 @@ public:
++       sret,        ///< Struct return pointer.
++       byval,       ///< Value is copied into corresponding stack slot.
++       allow_split, ///< Value parts can be split across stack/registers.
+++      swift_self,  ///< Context argument of the Swift calling convention.
++     };
++ 
++     explicit CallArg(IRValueRef value,
++@@ -732,6 +737,8 @@ void CompilerBase<Adaptor, Derived, Config>::CallBuilderBase<
++                        CCAssignment{
++                            .consecutive = u8(allow_split ? 0 : remaining),
++                            .sret = arg.flag == CallArg::Flag::sret,
+++                           .swift_self =
+++                               arg.flag == CallArg::Flag::swift_self,
++                            .int_ext = int_ext,
++                            .align = u8(part_idx == 0 ? align : 1),
++                        });
++@@ -1235,6 +1242,10 @@ void CompilerBase<Adaptor, Derived, Config>::prologue_assign_arg(
++         .bank = vp.bank(),
++         .size = vp.part_size(),
++     };
+++    // Optional in the adaptor: only IRs with the Swift convention have it.
+++    if constexpr (requires { adaptor->cur_arg_is_swift_self(arg_idx); }) {
+++      cca.swift_self = adaptor->cur_arg_is_swift_self(arg_idx);
+++    }
++     cc_assigner->assign_arg(cca);
++     derived()->prologue_assign_arg_part(std::move(vp), cca);
++   }
++diff --git a/tpde/include/tpde/x64/CompilerX64.hpp b/tpde/include/tpde/x64/CompilerX64.hpp
++index ff1c03a..cd9a1b0 100644
++--- a/tpde/include/tpde/x64/CompilerX64.hpp
+++++ b/tpde/include/tpde/x64/CompilerX64.hpp
++@@ -147,12 +147,16 @@ public:
++       .red_zone_size = 128,
++   };
++ 
++-private:
+++protected:
++   u32 gp_cnt = 0, xmm_cnt = 0, stack = 0;
++   // The next N assignments must go to the stack.
++   unsigned must_assign_stack = 0;
++   u32 ret_gp_cnt = 0, ret_xmm_cnt = 0;
++ 
+++  CCAssignerSysV(const CCInfo &info, bool vararg) : CCAssigner(info) {
+++    this->vararg = vararg;
+++  }
+++
++ public:
++   CCAssignerSysV(bool vararg = false) : CCAssigner(Info) {
++     this->vararg = vararg;
++@@ -242,6 +246,59 @@ public:
++   }
++ };
++ 
+++/// Swift calling convention (LLVM's swiftcc): System V, except that the context
+++/// argument (swiftself) is passed in R13, which stays callee-saved, that the
+++/// struct return pointer is passed in RAX, and that up to four values per
+++/// register bank are returned in registers.
+++class CCAssignerSwift : public CCAssignerSysV {
+++public:
+++  static constexpr CCInfo Info{
+++      .allocatable_regs = CCAssignerSysV::Info.allocatable_regs,
+++      .callee_saved_regs = CCAssignerSysV::Info.callee_saved_regs,
+++      .arg_regs = CCAssignerSysV::Info.arg_regs |
+++                  create_bitmask({AsmReg::R13, AsmReg::AX}),
+++      .red_zone_size = CCAssignerSysV::Info.red_zone_size,
+++  };
+++
+++  CCAssignerSwift(bool vararg = false) : CCAssignerSysV(Info, vararg) {}
+++
+++  void assign_arg(CCAssignment &arg) override {
+++    if (arg.swift_self) {
+++      assert(arg.bank == RegBank{0} && !arg.byval);
+++      arg.reg = Reg{AsmReg::R13};
+++      return;
+++    }
+++    if (arg.sret) {
+++      arg.reg = Reg{AsmReg::AX};
+++      return;
+++    }
+++    CCAssignerSysV::assign_arg(arg);
+++  }
+++
+++  void assign_ret(CCAssignment &arg) override {
+++    assert(!arg.byval && !arg.sret);
+++    if (arg.bank == RegBank{0}) {
+++      static constexpr std::array<AsmReg, 4> gp_ret_regs{
+++          AsmReg::AX, AsmReg::DX, AsmReg::CX, AsmReg::R8};
+++      if (ret_gp_cnt + arg.consecutive < gp_ret_regs.size()) {
+++        arg.reg = gp_ret_regs[ret_gp_cnt];
+++        ret_gp_cnt += 1;
+++      } else {
+++        error = true;
+++      }
+++    } else if (arg.bank == RegBank{1}) {
+++      if (ret_xmm_cnt + arg.consecutive < 4) {
+++        arg.reg = Reg{AsmReg::XMM0 + ret_xmm_cnt};
+++        ret_xmm_cnt += 1;
+++      } else {
+++        error = true;
+++      }
+++    } else {
+++      error = true;
+++    }
+++  }
+++};
+++
++ struct PlatformConfig : CompilerConfigDefault {
++   using Assembler = tpde::elf::AssemblerElfX64;
++   using AsmReg = tpde::x64::AsmReg;
++@@ -444,6 +501,11 @@ struct CompilerX64 : BaseTy<Adaptor, Derived, Config> {
++ 
++   AsmReg select_fixed_assignment_reg(AssignmentPartRef, IRValueRef);
++ 
+++  /// Registers that must not hold a fixed assignment in the current function,
+++  /// e.g. because calls pass arguments in them. Derived compilers can shadow
+++  /// this.
+++  static u64 cur_func_fixed_assignment_exclude() { return 0; }
+++
++   /// Jump conditions.
++   enum class Jump {
++     jo = 0, ///< Jump if overflow (OF=1).
++@@ -1325,6 +1387,7 @@ AsmReg
++   assert(bank.id() <= Config::NUM_BANKS);
++   auto reg_mask = this->register_file.bank_regs(bank);
++   reg_mask &= ~fixed_assignment_nonallocatable_mask;
+++  reg_mask &= ~this->derived()->cur_func_fixed_assignment_exclude();
++ 
++   const auto find_possible_regs = [this,
++                                    reg_mask](const u64 preferred_regs) -> u64 {
+diff --git a/deps/tpde.mk b/deps/tpde.mk
+new file mode 100644
+index 00000000..9c6cc2b8
+--- /dev/null
++++ b/deps/tpde.mk
+@@ -0,0 +1,86 @@
++## TPDE ##
++# Optional baseline back-end for the JIT (USE_TPDE=1). Built from a pinned git commit
++# against the LLVM that libjulia-codegen uses. TPDE needs a C++20 compiler and, at build
++# time, a clang of the same major version as LLVM to generate its instruction encoders;
++# the clang that `install-clang` provides serves as both.
++include $(SRCDIR)/tpde.version
++
++ifeq ($(ARCH),x86_64)
++TPDE_TARGET := x86_64
++else ifeq ($(ARCH),aarch64)
++TPDE_TARGET := aarch64
++else
++$(error USE_TPDE=1 is only supported on x86_64 and aarch64)
++endif
++
++TPDE_SRCDIR := $(SRCCACHE)/tpde-$(TPDE_SHA1)
++TPDE_BUILDDIR := $(BUILDDIR)/tpde-$(TPDE_SHA1)
++TPDE_CC ?= $(build_depsbindir)/clang
++TPDE_CXX ?= $(build_depsbindir)/clang++
++TPDE_CLANG_DIR ?= $(build_depsbindir)
++
++TPDE_CMAKE_OPTS := -DCMAKE_BUILD_TYPE=Release
++TPDE_CMAKE_OPTS += -DCMAKE_C_COMPILER="$(TPDE_CC)" -DCMAKE_CXX_COMPILER="$(TPDE_CXX)"
++TPDE_CMAKE_OPTS += -DCMAKE_PROGRAM_PATH="$(TPDE_CLANG_DIR)"
++TPDE_CMAKE_OPTS += -DLLVM_DIR="$(build_libdir)/cmake/llvm"
++TPDE_CMAKE_OPTS += -DTPDE_TARGETS=$(TPDE_TARGET)
++TPDE_CMAKE_OPTS += -DTPDE_INCLUDE_TESTS=OFF -DTPDE_LOGGING=OFF -DTPDE_ENABLE_LLVM_PLUGIN=OFF
++
++# The repository's submodules are needed, so this is a git checkout rather than a tarball.
++$(TPDE_SRCDIR)/source-extracted:
++	rm -rf $(TPDE_SRCDIR)
++	mkdir -p $(TPDE_SRCDIR)
++	git -C $(TPDE_SRCDIR) init -q
++	git -C $(TPDE_SRCDIR) fetch -q --depth 1 $(TPDE_GIT_URL) $(TPDE_SHA1)
++	git -C $(TPDE_SRCDIR) checkout -q FETCH_HEAD
++	git -C $(TPDE_SRCDIR) submodule -q update --init --depth 1 deps/fadec deps/disarm
++	echo 1 > $@
++
++# Patches that are not upstream yet, see the header of each.
++$(TPDE_SRCDIR)/tpde-returns-twice.patch-applied: $(TPDE_SRCDIR)/source-extracted
++	cd $(dir $@) && patch -p1 -f < $(SRCDIR)/patches/tpde-returns-twice.patch
++	echo 1 > $@
++
++$(TPDE_SRCDIR)/tpde-swiftcc.patch-applied: $(TPDE_SRCDIR)/tpde-returns-twice.patch-applied
++	cd $(dir $@) && patch -p1 -f < $(SRCDIR)/patches/tpde-swiftcc.patch
++	echo 1 > $@
++
++$(TPDE_SRCDIR)/tpde-fminimum.patch-applied: $(TPDE_SRCDIR)/tpde-swiftcc.patch-applied
++	cd $(dir $@) && patch -p1 -f < $(SRCDIR)/patches/tpde-fminimum.patch
++	echo 1 > $@
++
++$(TPDE_SRCDIR)/tpde-i128-ext.patch-applied: $(TPDE_SRCDIR)/tpde-fminimum.patch-applied
++	cd $(dir $@) && patch -p1 -f < $(SRCDIR)/patches/tpde-i128-ext.patch
++	echo 1 > $@
++
++$(TPDE_BUILDDIR)/build-configured: $(TPDE_SRCDIR)/tpde-i128-ext.patch-applied | $(build_prefix)/manifest/llvm $(build_prefix)/manifest/llvm-tools $(build_prefix)/manifest/clang
++	mkdir -p $(dir $@)
++	cd $(dir $@) && $(CMAKE) $(TPDE_SRCDIR) $(TPDE_CMAKE_OPTS)
++	echo 1 > $@
++
++$(TPDE_BUILDDIR)/build-compiled: $(TPDE_BUILDDIR)/build-configured
++	$(CMAKE) --build $(dir $<) --target tpde tpde_llvm
++	echo 1 > $@
++
++$(build_prefix)/manifest/tpde: $(TPDE_BUILDDIR)/build-compiled | $(build_prefix)/manifest
++	mkdir -p $(build_libdir) $(build_includedir)
++	cp $(TPDE_BUILDDIR)/tpde-llvm/libtpde_llvm.a $(TPDE_BUILDDIR)/tpde/libtpde.a $(build_libdir)/
++	cp $(TPDE_BUILDDIR)/tpde/deps/fadec/libfadec.a $(TPDE_BUILDDIR)/tpde/deps/disarm/libdisarm64.a $(build_libdir)/
++	rm -rf $(build_includedir)/tpde-llvm
++	cp -R $(TPDE_SRCDIR)/tpde-llvm/include/tpde-llvm $(build_includedir)/
++	echo tpde-$(TPDE_SHA1) > $@
++
++clean-tpde:
++	-rm -f $(TPDE_BUILDDIR)/build-configured $(TPDE_BUILDDIR)/build-compiled
++	-rm -f $(build_prefix)/manifest/tpde
++
++distclean-tpde:
++	rm -rf $(TPDE_SRCDIR) $(TPDE_BUILDDIR)
++
++get-tpde: $(TPDE_SRCDIR)/source-extracted
++extract-tpde: get-tpde
++configure-tpde: $(TPDE_BUILDDIR)/build-configured
++compile-tpde: $(TPDE_BUILDDIR)/build-compiled
++fastcheck-tpde: check-tpde
++check-tpde: compile-tpde
++install-tpde: $(build_prefix)/manifest/tpde
+diff --git a/deps/tpde.version b/deps/tpde.version
+new file mode 100644
+index 00000000..4ef93fe2
+--- /dev/null
++++ b/deps/tpde.version
+@@ -0,0 +1,4 @@
++# -*- makefile -*-
++## source build only (USE_TPDE=1); must be built against the same LLVM as libjulia-codegen
++TPDE_GIT_URL := https://github.com/tpde2/tpde.git
++TPDE_SHA1 := f0af16b920c301219422b36b6eadb9a479daef47
+diff --git a/src/Makefile b/src/Makefile
+index 0ec93ba2..fefd5002 100644
+--- a/src/Makefile
++++ b/src/Makefile
+@@ -232,6 +232,10 @@ endif
+ RT_LIBS += $(FRAMEHOPUNWIND)
+ CG_LIBS += $(FRAMEHOPUNWIND)
+ 
++ifeq ($(USE_TPDE), 1)
++CG_LIBS := $(build_libdir)/libtpde_llvm.a $(build_libdir)/libtpde.a $(build_libdir)/libfadec.a $(build_libdir)/libdisarm64.a $(CG_LIBS)
++endif
++
+ ifeq ($(USEGCC),1)
+ ifeq ($(USE_RT_STATIC_LIBGCC),1)
+ RT_LIBS += -static-libgcc
+diff --git a/src/ccall.cpp b/src/ccall.cpp
+index 9aa8051d..99d41a45 100644
+--- a/src/ccall.cpp
++++ b/src/ccall.cpp
+@@ -320,8 +320,9 @@ static GlobalVariable *emit_plt_thunk(
+             // Ref https://bugs.llvm.org/show_bug.cgi?id=47058
+             // LLVM, as of 10.0.1 emits wrong/worse code when musttail is set
+             // Apple silicon macs give an LLVM ERROR if musttail is set here #44107.
++            // TPDE rejects the whole module for a `musttail` call, so only hint at it there.
+             if (!attrs.hasAttrSomewhere(Attribute::ByVal))
+-                ret->setTailCallKind(CallInst::TCK_MustTail);
++                ret->setTailCallKind(jl_tpde_enabled() ? CallInst::TCK_Tail : CallInst::TCK_MustTail);
+         }
+         if (functype->getReturnType() == getVoidTy(irbuilder.getContext())) {
+             irbuilder.CreateRetVoid();
+diff --git a/src/debug-registry.h b/src/debug-registry.h
+index 5b8a6880..7209fcdb 100644
+--- a/src/debug-registry.h
++++ b/src/debug-registry.h
+@@ -152,7 +152,7 @@ public:
+ 
+     libc_frames_t libc_frames{};
+ 
+-    jl_code_instance_t *lookupCodeInstance(size_t pointer) JL_NOTSAFEPOINT;
++    jl_code_instance_t *lookupCodeInstance(size_t pointer, size_t *start = nullptr) JL_NOTSAFEPOINT;
+     void registerJITObject(const llvm::object::ObjectFile &Object,
+                            std::function<uint64_t(const llvm::StringRef &)> getLoadAddress,
+                            const jl_linker_info_t &Info) JL_NOTSAFEPOINT;
+diff --git a/src/debuginfo.cpp b/src/debuginfo.cpp
+index e1892931..d90655b8 100644
+--- a/src/debuginfo.cpp
++++ b/src/debuginfo.cpp
+@@ -86,14 +86,18 @@ static void processFDEs(const char *EHFrameAddr, size_t EHFrameSize, callback f)
+ }
+ #endif
+ 
+-jl_code_instance_t *JITDebugInfoRegistry::lookupCodeInstance(size_t pointer)
++// `start`, if given, receives the address of the function that contains `pointer`.
++jl_code_instance_t *JITDebugInfoRegistry::lookupCodeInstance(size_t pointer, size_t *start)
+ {
+     if (!jl_lock_profile_rd())
+         return nullptr;
+     auto region = cimap.lower_bound(pointer);
+     jl_code_instance_t *linfo = NULL;
+-    if (region != cimap.end() && pointer < region->first + region->second.first)
++    if (region != cimap.end() && pointer < region->first + region->second.first) {
+         linfo = region->second.second;
++        if (start)
++            *start = region->first;
++    }
+     jl_unlock_profile();
+     return linfo;
+ }
+@@ -1338,8 +1342,30 @@ extern "C" JL_DLLEXPORT_CODEGEN int jl_getFunctionInfo_impl(jl_frame_t **frames_
+     uint64_t slide;
+     uint64_t symsize;
+     if (jl_DI_for_fptr(pointer, &symsize, &slide, &Section, &context)) {
+-        frames[0].ci = getJITDebugRegistry().lookupCodeInstance(pointer);
++        size_t start = 0;
++        frames[0].ci = getJITDebugRegistry().lookupCodeInstance(pointer, &start);
+         int nf = lookup_pointer(Section, context, frames_out, pointer, slide, true, noInline);
++        // Code from a back-end that emits no line tables (TPDE) has no DWARF to name the
++        // frame: describe it by its method, at the line of the definition, rather than
++        // dropping it from the backtrace as a C frame. The `jfptr` wrapper of a function
++        // with a specialized signature stays hidden, as it is when LLVM compiles it.
++        jl_frame_t *frame = &(*frames_out)[nf - 1];
++        bool wrapper = frame->ci != NULL &&
++            (jl_atomic_load_relaxed(&frame->ci->flags) & JL_CI_FLAGS_SPECPTR_SPECIALIZED) &&
++            start != (size_t)jl_atomic_load_relaxed(&frame->ci->specptr.fptr);
++        if (frame->func_name == NULL && frame->ci != NULL && !wrapper) {
++            jl_method_instance_t *mi = jl_get_ci_mi(frame->ci);
++            if (jl_is_method(mi->def.value)) {
++                jl_method_t *m = mi->def.method;
++                frame->func_name = strdup(jl_symbol_name(m->name));
++                frame->file_name = strdup(jl_symbol_name(m->file));
++                frame->line = m->line;
++            }
++            else {
++                frame->func_name = strdup("top-level scope");
++            }
++            frame->fromC = 0;
++        }
+         return nf;
+     }
+     return jl_getDylibFunctionInfo(frames_out, pointer, skipC, noInline);
+diff --git a/src/jitlayers.cpp b/src/jitlayers.cpp
+index 76521609..2dd3ddac 100644
+--- a/src/jitlayers.cpp
++++ b/src/jitlayers.cpp
+@@ -56,6 +56,9 @@
+ using namespace llvm;
+ 
+ #include "jitlayers.h"
++#ifdef JL_USE_TPDE
++#include <tpde-llvm/LLVMCompiler.hpp>
++#endif
+ #include "julia_assert.h"
+ #include "processor.h"
+ #include "julia-task-dispatcher.h"
+@@ -718,6 +721,43 @@ static void selectOptLevel(Module &M) JL_NOTSAFEPOINT {
+     M.addModuleFlag(Module::Warning, "julia.optlevel", opt_level);
+ }
+ 
++#ifdef JL_USE_TPDE
++static int tpde_env_int(const char *name, int dflt) JL_NOTSAFEPOINT
++{
++    const char *s = getenv(name);
++    return s && *s ? atoi(s) : dflt;
++}
++
++int jl_tpde_enabled(void) JL_NOTSAFEPOINT
++{
++    static int enabled = []() JL_NOTSAFEPOINT {
++        const char *s = getenv("JULIA_TPDE");
++        return s && *s && strcmp(s, "0") != 0;
++    }();
++    return enabled;
++}
++
++static _Atomic(size_t) tpde_selected{0};
++static _Atomic(size_t) tpde_compiled{0};
++static _Atomic(size_t) tpde_rejected{0};
++
++// Marks the modules that TPDE compiles, which also makes the back-end part of the object
++// cache's key. `JULIA_TPDE_LIMIT=N` stops after the first N modules, to bisect a miscompile.
++static void selectBackend(Module &M) JL_NOTSAFEPOINT
++{
++    if (!jl_tpde_enabled())
++        return;
++    // TPDE emits unwind info but no debug info, so `-g2` keeps LLVM's back-end.
++    if (jl_options.debug_level > 1)
++        return;
++    static int limit = tpde_env_int("JULIA_TPDE_LIMIT", -1);
++    size_t n = jl_atomic_fetch_add_relaxed(&tpde_selected, 1);
++    if (limit >= 0 && n >= (size_t)limit)
++        return;
++    M.addModuleFlag(Module::Warning, "julia.tpde", 1);
++}
++#endif
++
+ static bool isJITLinkEHFrameSection(StringRef Name) JL_NOTSAFEPOINT
+ {
+     // Runtime EH-frame registration is owned by the EH-frame registration
+@@ -1135,6 +1175,9 @@ public:
+             // Embeds the optlevel, CPU, and features into the module, so they form part of
+             // the cache key.
+             selectOptLevel(*Out.module);
++#ifdef JL_USE_TPDE
++            selectBackend(*Out.module);
++#endif
+             Out.module->addModuleFlag(Module::Warning, "julia.cpu",
+                                       MDString::get(*Out.ctx, JIT.getTargetCPU()));
+             Out.module->addModuleFlag(Module::Warning, "julia.cpu.features",
+@@ -1272,6 +1315,9 @@ static Function *emitDeferredStub(jl_codegen_output_t &out, Function *F, jl_code
+                                                      : deferred_stub_asm_aarch64;
+     else if (TT.getArch() == Triple::x86_64)
+         Code = deferred_stub_asm_x86_64;
++    // TPDE does not compile inline assembly: give it the stub written in IR.
++    if (jl_tpde_enabled())
++        Code = nullptr;
+     if (Code) {
+         Stub->addFnAttr(Attribute::Naked);
+         Stub->addFnAttr(Attribute::NoInline);
+@@ -1554,6 +1600,9 @@ namespace {
+             auto TM = cantFail(JTMB.createTargetMachine());
+             fixupTM(*TM);
+             auto options = OptimizationOptions::defaults();
++            // The inline thread-pointer read is inline assembly, which TPDE does not compile.
++            if (jl_tpde_enabled())
++                options.tls_getters = true;
+             auto NPM = std::make_unique<NewPM>(std::move(TM), O, options);
+             // TODO this needs to be locked, as different resource pools may add to the printer vector at the same time
+             {
+@@ -1705,6 +1754,50 @@ namespace {
+         SmallVector<char, 0> ObjBuffer;
+         std::unique_ptr<raw_svector_ostream> ObjStream;
+ 
++#ifdef JL_USE_TPDE
++        // Not thread-safe, like the pass manager: one per emitter.
++        std::unique_ptr<tpde_llvm::LLVMCompiler> TPDE;
++
++        // Returns false if TPDE does not support something in the module. It may have
++        // rewritten constant expressions into instructions by then, which LLVM compiles alike.
++        bool emitTPDE(Module &M, SmallVector<char, 0> &Out) JL_NOTSAFEPOINT {
++            if (!TPDE) {
++#ifndef __clang_gcanalyzer__ // TPDE never calls into the runtime, which the analyzer cannot see
++                TPDE = tpde_llvm::LLVMCompiler::create(TM->getTargetTriple());
++#endif
++                if (!TPDE)
++                    return false;
++            }
++            static const char *dumpdir = getenv("JULIA_TPDE_DUMP");
++            static int log = tpde_env_int("JULIA_TPDE_LOG", 0);
++            size_t id = jl_atomic_load_relaxed(&tpde_compiled) + jl_atomic_load_relaxed(&tpde_rejected);
++            if (dumpdir) {
++                std::error_code EC;
++                raw_fd_ostream OS((Twine(dumpdir) + "/" + Twine(id) + ".bc").str(), EC);
++                if (!EC)
++                    WriteBitcodeToFile(M, OS);
++            }
++            std::vector<uint8_t> Buf;
++            bool ok = false;
++#ifndef __clang_gcanalyzer__ // as above
++            ok = TPDE->compile_to_elf(M, Buf);
++#endif
++            jl_atomic_fetch_add_relaxed(ok ? &tpde_compiled : &tpde_rejected, 1);
++            // `JULIA_TPDE_DUMP_REJECTED=<dir>` keeps each module that TPDE rejects, to find out why.
++            static const char *rejdir = getenv("JULIA_TPDE_DUMP_REJECTED");
++            if (!ok && rejdir) {
++                std::error_code EC;
++                raw_fd_ostream OS((Twine(rejdir) + "/" + Twine((unsigned)uv_os_getpid()) + "-" + Twine(id) + ".bc").str(), EC);
++                if (!EC)
++                    WriteBitcodeToFile(M, OS);
++            }
++            if (log)
++                jl_safe_printf("tpde: %s #%zu %s\n", ok ? "compiled" : "rejected", id, M.getModuleIdentifier().c_str());
++            if (ok)
++                Out.assign(Buf.begin(), Buf.end());
++            return ok;
++        }
++#endif
+         EmitterT(std::unique_ptr<TargetMachine> TM) JL_NOTSAFEPOINT : TM(std::move(TM)) {}
+         ~EmitterT() JL_NOTSAFEPOINT = default;
+ 
+@@ -1760,6 +1853,9 @@ namespace {
+                 M.setDataLayout((*Emitter)->TM->createDataLayout());
+ 
+             SmallVector<char, 0> ObjBufferSV;
++#ifdef JL_USE_TPDE
++            if (!M.getModuleFlag("julia.tpde") || !(*Emitter)->emitTPDE(M, ObjBufferSV))
++#endif
+             if (Error Err = (*Emitter)->emit(M, ObjBufferSV))
+                 return std::move(Err);
+ 
+@@ -2969,6 +3065,18 @@ void JuliaOJIT::addBytes(size_t bytes)
+ 
+ void JuliaOJIT::printTimers()
+ {
++#ifdef JL_USE_TPDE
++    if (tpde_env_int("JULIA_TPDE_LOG", 0))
++        jl_safe_printf("tpde: %zu modules compiled, %zu rejected\n",
++                       (size_t)jl_atomic_load_relaxed(&tpde_compiled),
++                       (size_t)jl_atomic_load_relaxed(&tpde_rejected));
++    if (const char *rejdir = getenv("JULIA_TPDE_DUMP_REJECTED")) {
++        std::error_code EC;
++        raw_fd_ostream OS((Twine(rejdir) + "/" + Twine((unsigned)uv_os_getpid()) + ".count").str(), EC);
++        if (!EC)
++            OS << jl_atomic_load_relaxed(&tpde_compiled) << " " << jl_atomic_load_relaxed(&tpde_rejected) << "\n";
++    }
++#endif
+     for (auto &printer : PrintLLVMTimers) {
+         printer();
+     }
+diff --git a/src/jitlayers.h b/src/jitlayers.h
+index 40e876d2..96ffc4cd 100644
+--- a/src/jitlayers.h
++++ b/src/jitlayers.h
+@@ -1023,6 +1023,14 @@ static inline const char *jl_symbol_prefix(jl_symbol_prefix_t type,
+ 
+ CodeGenOptLevel CodeGenOptLevelFor(int optlevel) JL_NOTSAFEPOINT;
+ 
++// Whether the TPDE back-end compiles JIT modules (`JULIA_TPDE` set to anything but 0; off by
++// default). LLVM still runs the IR passes, and compiles whatever TPDE rejects.
++#ifdef JL_USE_TPDE
++int jl_tpde_enabled(void) JL_NOTSAFEPOINT;
++#else
++static inline int jl_tpde_enabled(void) JL_NOTSAFEPOINT { return 0; }
++#endif
++
+ void jl_jit_add_bytes(size_t bytes) JL_NOTSAFEPOINT;
+ 
+ void jl_register_jit_object(const object::ObjectFile &Object,

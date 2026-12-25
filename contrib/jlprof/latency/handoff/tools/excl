@@ -1,0 +1,38 @@
+#!/usr/bin/env python3
+"""excl CMD [ARG...]: run CMD while holding the machine lock, so that it never overlaps a timed benchmark run.
+
+Jobs with priority go first: while one waits for the machine or has it (a ticket in /opt/jl/vip, named by its process
+id), other jobs do not ask for the lock. They ask without blocking and try again, so they also step back when a job with
+priority arrives later. JL_VIP=1 makes this command a job with priority."""
+import fcntl, os, sys, time
+
+VIP = "/opt/jl/vip"
+
+
+def vip_live():
+    live = False
+    try: names = os.listdir(VIP)
+    except OSError: return False
+    for n in names:
+        try: os.kill(int(n), 0); live = True
+        except PermissionError: live = True
+        except (ValueError, ProcessLookupError):  # its owner is gone
+            try: os.unlink(os.path.join(VIP, n))
+            except OSError: pass
+    return live
+
+
+if len(sys.argv) < 2: sys.exit(__doc__)
+fd = os.open("/opt/jl/machine.lock", os.O_RDWR | os.O_CREAT, 0o644)
+os.set_inheritable(fd, True)  # the command keeps the lock until it and its children are gone, as with flock(1)
+if os.environ.get("JL_VIP"):
+    os.makedirs(VIP, exist_ok=True); open(os.path.join(VIP, str(os.getpid())), "w").close()  # the command keeps this process id
+    fcntl.flock(fd, fcntl.LOCK_EX)
+else:
+    while True:
+        if not vip_live():
+            try: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB); break
+            except BlockingIOError: pass
+        time.sleep(0.25)
+try: os.execvp(sys.argv[1], sys.argv[1:])
+except OSError as e: sys.exit(f"excl: {sys.argv[1]}: {e}")

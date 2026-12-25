@@ -1,0 +1,277 @@
+diff --git a/src/codegen.cpp b/src/codegen.cpp
+index cbb8fd84..4cee5236 100644
+--- a/src/codegen.cpp
++++ b/src/codegen.cpp
+@@ -9509,6 +9509,29 @@ static DIFile *get_difile(jl_codectx_t &ctx, DIBuilder &dbuilder, StringRef file
+     return dbuilder.createFile(file, ".");
+ }
+ 
++// A top-level thunk with more statements than this is compiled without optimization
++#define JL_THUNK_OPTNONE_STMTS 1000
++
++#ifdef JL_OPTNONE_EXPERIMENT
++// experiment knobs, read once from the environment
++static int jl_xp_uninf = -1, jl_xp_thunk_optnone = -1, jl_xp_all = 0;
++static FILE *jl_xp_log = nullptr;
++static void jl_xp_init() JL_NOTSAFEPOINT
++{
++    if (jl_xp_uninf >= 0)
++        return;
++    const char *s = getenv("JL_XP_THUNK_OPTNONE"); // statement threshold, 0 = never
++    jl_xp_thunk_optnone = s ? atoi(s) : JL_THUNK_OPTNONE_STMTS;
++    const char *lg = getenv("JL_XP_LOG");
++    if (lg)
++        jl_xp_log = fopen(lg, "a");
++    s = getenv("JL_XP_ALL"); // stress test: every function is optnone
++    jl_xp_all = s ? atoi(s) : 0;
++    s = getenv("JL_XP_UNINF"); // 0 off, 1 optnone, 2 module level 0, 3 both
++    jl_xp_uninf = s ? atoi(s) : 1;
++}
++#endif
++
+ // Compile to LLVM IR, using a specialized signature if applicable.
+ static jl_llvm_functions_t
+     emit_function(
+@@ -9865,6 +9888,26 @@ static jl_llvm_functions_t
+         FnAttrs.addAttribute("julia-optimization-level", optLevelStrings[optlevel]);
+     }
+ 
++    // Code from uninferred source is all dynamic calls on boxed values, and a very
++    // large top-level thunk is not a hot loop: optimizing them costs more than it
++    // can save. `optnone` also selects the fast instruction selector.
++    bool uninferred = !jl_is_array(src->ssavaluetypes);
++    bool big_thunk = !jl_is_method(lam->def.method) && stmtslen > JL_THUNK_OPTNONE_STMTS;
++#ifdef JL_OPTNONE_EXPERIMENT
++    jl_xp_init();
++    big_thunk = !jl_is_method(lam->def.method) && jl_xp_thunk_optnone > 0 && stmtslen > (size_t)jl_xp_thunk_optnone;
++    if (uninferred && (jl_xp_uninf & 2))
++        FnAttrs.addAttribute("julia-optimization-level", "0");
++    if (uninferred && !(jl_xp_uninf & 1))
++        uninferred = false;
++    if (jl_xp_all)
++        big_thunk = true;
++#endif
++    if (uninferred || big_thunk) {
++        FnAttrs.addAttribute(Attribute::OptimizeNone);
++        FnAttrs.addAttribute(Attribute::NoInline);
++    }
++
+     // A function whose own IPO effects are reset_safe (the same condition
+     // under which call sites to it may carry the julia.reset_safe tag) can
+     // execute inside a caller's still-published compiled reset region. Mark
+@@ -11268,6 +11311,15 @@ static jl_llvm_functions_t
+         ctx.topalloca = nullptr;
+     }
+ 
++#ifdef JL_OPTNONE_EXPERIMENT
++    if (jl_xp_log) {
++        // E thunk uninferred optnone nstmts llvm_instructions name
++        fprintf(jl_xp_log, "E %d %d %d %zu %u %s\n", !jl_is_method(lam->def.method), !jl_is_array(src->ssavaluetypes),
++                (int)f->hasFnAttribute(Attribute::OptimizeNone), stmtslen, f->getInstructionCount(), ctx.name);
++        fflush(jl_xp_log);
++    }
++#endif
++
+     JL_GC_POP();
+     return declarations;
+ }
+diff --git a/src/gf.c b/src/gf.c
+index 2b31edc2..7b14f262 100644
+--- a/src/gf.c
++++ b/src/gf.c
+@@ -5084,6 +5084,12 @@ jl_value_t *jl_invoke_oneshot(jl_value_t *F, jl_value_t **args, uint32_t nargs,
+ #endif
+     errno = last_errno;
+ 
++#ifdef JL_OPTNONE_EXPERIMENT
++    {
++        extern uint64_t jl_xp_invoke_start;
++        jl_xp_invoke_start = jl_hrtime();
++    }
++#endif
+     jl_value_t *res = invoke(F, args,  nargs, codeinst);
+     return verify_type(res);
+ }
+diff --git a/src/jitlayers.cpp b/src/jitlayers.cpp
+index 76521609..8697455a 100644
+--- a/src/jitlayers.cpp
++++ b/src/jitlayers.cpp
+@@ -1614,7 +1614,21 @@ namespace {
+                 JL_TIMING(LLVM_JIT, JIT_Opt);
+                 TimeTraceScope OptimizeScope("JIT Optimize", M.getModuleIdentifier());
+                 //Run the optimization
++#ifdef JL_OPTNONE_EXPERIMENT
++                // experiment: run the IR verifier on every module before and after the pipeline
++                static int xp_verify = -1;
++                if (xp_verify < 0) {
++                    const char *s = getenv("JL_XP_VERIFY");
++                    xp_verify = s ? atoi(s) : 0;
++                }
++                if (xp_verify && verifyLLVMIR(M))
++                    abort();
++#endif
+                 (****PMs[PoolIdx]).run(M);
++#ifdef JL_OPTNONE_EXPERIMENT
++                if (xp_verify && verifyLLVMIR(M))
++                    abort();
++#endif
+                 assert(!verifyLLVMIR(M));
+             }
+ 
+diff --git a/src/passes.h b/src/passes.h
+index 0dfdbe18..24ef66f4 100644
+--- a/src/passes.h
++++ b/src/passes.h
+@@ -44,9 +44,17 @@ struct CancellationLoweringPass : RequiredPassInfoMixin<CancellationLoweringPass
+     PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) JL_NOTSAFEPOINT;
+ };
+ 
+-struct ExpandAtomicModifyPass : OptionalPassInfoMixin<ExpandAtomicModifyPass> {
++#ifdef JL_OPTNONE_EXPERIMENT
++// experiment: JL_XP_ATOMIC_OPTIONAL=1 brings back the old classification as an optional pass
++struct ExpandAtomicModifyPass : PassInfoMixin<ExpandAtomicModifyPass> {
+     PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) JL_NOTSAFEPOINT;
++    static bool isRequired() JL_NOTSAFEPOINT { return getenv("JL_XP_ATOMIC_OPTIONAL") == nullptr; }
+ };
++#else
++struct ExpandAtomicModifyPass : RequiredPassInfoMixin<ExpandAtomicModifyPass> {
++    PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) JL_NOTSAFEPOINT;
++};
++#endif
+ 
+ 
+ // Module Passes
+diff --git a/src/toplevel.c b/src/toplevel.c
+index e7281c4d..e077f338 100644
+--- a/src/toplevel.c
++++ b/src/toplevel.c
+@@ -377,6 +377,41 @@ JL_DLLEXPORT jl_module_t *jl_base_relative_to(jl_module_t *m)
+     return jl_top_module;
+ }
+ 
++#ifdef JL_OPTNONE_EXPERIMENT
++// experiment knobs, read once from the environment
++static int jl_xp_knob(const char *name, int dflt) JL_NOTSAFEPOINT
++{
++    const char *s = getenv(name);
++    return s ? atoi(s) : dflt;
++}
++static int jl_xp_evalloop = -1, jl_xp_thunk_interp = -1;
++static FILE *jl_xp_log = NULL;
++uint64_t jl_xp_invoke_start = 0;
++static void jl_xp_init(void) JL_NOTSAFEPOINT
++{
++    if (jl_xp_evalloop >= 0)
++        return;
++    jl_xp_thunk_interp = jl_xp_knob("JL_XP_THUNK_INTERP", 0);
++    const char *lg = getenv("JL_XP_LOG");
++    if (lg)
++        jl_xp_log = fopen(lg, "a");
++    jl_xp_evalloop = jl_xp_knob("JL_XP_EVALLOOP", 1);
++}
++#endif
++
++// The function that JuliaLowering's `@eval` expands to a call of. Lowering puts the
++// function itself into the code, and hands it the quoted code as a `Syntax` value.
++static int jl_is_at_eval_hook(jl_value_t *f) JL_NOTSAFEPOINT
++{
++    static jl_sym_t *hook_sym = NULL, *mod_sym = NULL;
++    if (hook_sym == NULL) {
++        mod_sym = jl_symbol("JuliaLowering");
++        hook_sym = jl_symbol("at_eval_hook");
++    }
++    jl_typename_t *tn = ((jl_datatype_t*)jl_typeof(f))->name;
++    return tn->singletonname == hook_sym && tn->module->name == mod_sym;
++}
++
+ static void expr_attributes(jl_value_t *v, jl_array_t *body, int *has_ccall, int *has_defs, int *needs_resolve) JL_CANSAFEPOINT
+ {
+     if (!jl_is_expr(v))
+@@ -428,6 +463,15 @@ static void expr_attributes(jl_value_t *v, jl_array_t *body, int *has_ccall, int
+         else if (jl_is_quotenode(f)) {
+             called = jl_quotenode_value(f);
+         }
++        else if (jl_is_at_eval_hook(f)
++#ifdef JL_OPTNONE_EXPERIMENT
++                 && (jl_xp_evalloop & 1)
++#endif
++                 ) {
++            // `@eval` as JuliaLowering expands it: there is no `copyast` (see above)
++            // that would show that this block evaluates code
++            *has_defs = 1;
++        }
+         if (called != NULL) {
+             if (jl_is_intrinsic(called) && jl_unbox_int32(called) == (int)llvmcall) {
+                 *has_ccall = 1;
+@@ -468,6 +512,21 @@ static void body_attributes(jl_array_t *body, int *has_ccall, int *has_defs, int
+ {
+     size_t i;
+     *has_loops = 0;
++#ifdef JL_OPTNONE_EXPERIMENT
++    // alternative to the callee test: a loop whose body ends the world age evaluates code
++    // (`@eval`, `include`) on every iteration, and cannot be inferred past that point
++    jl_xp_init();
++    size_t n_latestworld = 0; // 1 + index of the last `latestworld` so far
++    for (i = 0; (jl_xp_evalloop & 2) && i < jl_array_nrows(body); i++) {
++        jl_value_t *stmt = jl_array_ptr_ref(body,i);
++        if (jl_is_expr(stmt) && ((jl_expr_t*)stmt)->head == jl_latestworld_sym)
++            n_latestworld = i + 1;
++        else if (jl_is_gotonode(stmt) && (size_t)jl_gotonode_label(stmt) <= n_latestworld)
++            *has_defs = 1;
++        else if (jl_is_gotoifnot(stmt) && (size_t)jl_gotoifnot_label(stmt) <= n_latestworld)
++            *has_defs = 1;
++    }
++#endif
+     for(i=0; i < jl_array_nrows(body); i++) {
+         jl_value_t *stmt = jl_array_ptr_ref(body,i);
+         if (!*has_loops) {
+@@ -755,6 +814,16 @@ JL_DLLEXPORT jl_value_t *jl_eval_thunk(jl_module_t *JL_NONNULL m, jl_code_info_t
+     jl_method_instance_t *mfunc = NULL;
+     jl_value_t *result;
+     JL_GC_PUSH1(&mfunc);
++#ifdef JL_OPTNONE_EXPERIMENT
++    jl_xp_init();
++    int xp_compiled = 0;
++    uint64_t xp_outer_start = jl_xp_invoke_start; // thunks nest (`include`, `eval`)
++    uint64_t xp_t0 = jl_xp_log ? jl_hrtime() : 0, xp_t1 = xp_t0;
++    size_t xp_nstmts = jl_array_nrows(thk->code);
++    // alternative for big thunks: interpret them
++    if (jl_xp_thunk_interp > 0 && xp_nstmts > (size_t)jl_xp_thunk_interp && !forced_compile)
++        has_loops = 0;
++#endif
+     if (has_ccall ||
+             ((forced_compile || (!has_defs && fast && has_loops)) &&
+             jl_options.compile_enabled != JL_OPTIONS_COMPILE_OFF &&
+@@ -772,6 +841,13 @@ JL_DLLEXPORT jl_value_t *jl_eval_thunk(jl_module_t *JL_NONNULL m, jl_code_info_t
+         if (!has_defs && jl_get_module_infer(m) != 0) {
+             (void)jl_type_infer(mfunc, world, SOURCE_MODE_ABI);
+         }
++#ifdef JL_OPTNONE_EXPERIMENT
++        xp_compiled = 1 + (!has_defs && jl_get_module_infer(m) != 0);
++        if (jl_xp_log) {
++            xp_t1 = jl_hrtime();
++            jl_xp_invoke_start = 0;
++        }
++#endif
+         result = jl_invoke_oneshot(/*func*/ NULL, /*args*/ NULL, /*nargs*/ 0, mfunc);
+     }
+     else {
+@@ -782,6 +858,18 @@ JL_DLLEXPORT jl_value_t *jl_eval_thunk(jl_module_t *JL_NONNULL m, jl_code_info_t
+         }
+         result = jl_interpret_toplevel_thunk(m, thk);
+     }
++#ifdef JL_OPTNONE_EXPERIMENT
++    if (jl_xp_log) {
++        // T nstmts ccall defs loops forced compiled(0 interp, 1 uninferred, 2 inferred) infer_ns compile_ns run_ns line
++        uint64_t xp_t3 = jl_hrtime();
++        uint64_t xp_t2 = xp_compiled && jl_xp_invoke_start ? jl_xp_invoke_start : xp_t1;
++        fprintf(jl_xp_log, "T %zu %d %d %d %d %d %llu %llu %llu %s:%d\n", xp_nstmts, has_ccall, has_defs, has_loops, forced_compile,
++                xp_compiled, (unsigned long long)(xp_t1 - xp_t0), (unsigned long long)(xp_t2 - xp_t1),
++                (unsigned long long)(xp_t3 - xp_t2), toplevel_filename, toplevel_lineno);
++        fflush(jl_xp_log);
++    }
++    jl_xp_invoke_start = xp_outer_start;
++#endif
+     ct->world_age = last_age;
+     jl_atomic_store_relaxed(&jl_lineno, last_lineno);
+     jl_atomic_store_relaxed(&jl_filename, last_filename);

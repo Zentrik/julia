@@ -1,0 +1,92 @@
+[
+ {
+  "name": "macro_time@cold",
+  "n": 7,
+  "w": 1,
+  "cmds": {
+   "base": "d=$(mktemp -d -p /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/oc cold.XXXXXX); JULIA_DEPOT_PATH=/opt/jl/pc/base/none:/opt/jl/depot: JULIA_OBJCACHE_PATH=$d /opt/jl/build/usr/bin/julia --startup-file=no /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/m_macro_time.jl; rc=$?; rm -rf $d; exit $rc",
+   "new": "d=$(mktemp -d -p /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/oc cold.XXXXXX); JULIA_DEPOT_PATH=/opt/jl/pc/base/none:/opt/jl/depot: JULIA_OBJCACHE_PATH=$d /opt/jl/wt/macrointerp/usr/bin/julia --startup-file=no /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/m_macro_time.jl; rc=$?; rm -rf $d; exit $rc"
+  }
+ },
+ {
+  "name": "macro_time@warm",
+  "n": 7,
+  "w": 1,
+  "cmds": {
+   "base": "mkdir -p /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/oc/warm_base_m_macro_time.jl; JULIA_DEPOT_PATH=/opt/jl/pc/base/none:/opt/jl/depot: JULIA_OBJCACHE_PATH=/tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/oc/warm_base_m_macro_time.jl /opt/jl/build/usr/bin/julia --startup-file=no /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/m_macro_time.jl",
+   "new": "mkdir -p /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/oc/warm_new_m_macro_time.jl; JULIA_DEPOT_PATH=/opt/jl/pc/base/none:/opt/jl/depot: JULIA_OBJCACHE_PATH=/tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/oc/warm_new_m_macro_time.jl /opt/jl/wt/macrointerp/usr/bin/julia --startup-file=no /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/m_macro_time.jl"
+  }
+ },
+ {
+  "name": "base_macros_first_use@off",
+  "n": 7,
+  "w": 1,
+  "cmds": {
+   "base": "JULIA_DEPOT_PATH=/opt/jl/pc/base/none:/opt/jl/depot: JULIA_OBJCACHE=0 /opt/jl/build/usr/bin/julia --startup-file=no /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/m_base_macros_first_use.jl",
+   "new": "JULIA_DEPOT_PATH=/opt/jl/pc/base/none:/opt/jl/depot: JULIA_OBJCACHE=0 /opt/jl/wt/macrointerp/usr/bin/julia --startup-file=no /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/m_base_macros_first_use.jl"
+  }
+ },
+ {
+  "name": "base_macros_first_use@cold",
+  "n": 7,
+  "w": 1,
+  "cmds": {
+   "base": "d=$(mktemp -d -p /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/oc cold.XXXXXX); JULIA_DEPOT_PATH=/opt/jl/pc/base/none:/opt/jl/depot: JULIA_OBJCACHE_PATH=$d /opt/jl/build/usr/bin/julia --startup-file=no /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/m_base_macros_first_use.jl; rc=$?; rm -rf $d; exit $rc",
+   "new": "d=$(mktemp -d -p /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/oc cold.XXXXXX); JULIA_DEPOT_PATH=/opt/jl/pc/base/none:/opt/jl/depot: JULIA_OBJCACHE_PATH=$d /opt/jl/wt/macrointerp/usr/bin/julia --startup-file=no /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/m_base_macros_first_use.jl; rc=$?; rm -rf $d; exit $rc"
+  }
+ },
+ {
+  "name": "base_macros_first_use@warm",
+  "n": 7,
+  "w": 1,
+  "cmds": {
+   "base": "mkdir -p /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/oc/warm_base_m_base_macros_first_use.jl; JULIA_DEPOT_PATH=/opt/jl/pc/base/none:/opt/jl/depot: JULIA_OBJCACHE_PATH=/tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/oc/warm_base_m_base_macros_first_use.jl /opt/jl/build/usr/bin/julia --startup-file=no /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/m_base_macros_first_use.jl",
+   "new": "mkdir -p /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/oc/warm_new_m_base_macros_first_use.jl; JULIA_DEPOT_PATH=/opt/jl/pc/base/none:/opt/jl/depot: JULIA_OBJCACHE_PATH=/tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/oc/warm_new_m_base_macros_first_use.jl /opt/jl/wt/macrointerp/usr/bin/julia --startup-file=no /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/m_base_macros_first_use.jl"
+  }
+ },
+ {
+  "name": "macro_first_use@off",
+  "n": 7,
+  "w": 1,
+  "cmds": {
+   "base": "JULIA_DEPOT_PATH=/opt/jl/pc/base/none:/opt/jl/depot: JULIA_OBJCACHE=0 /opt/jl/build/usr/bin/julia --startup-file=no /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/m_macro_first_use.jl",
+   "new": "JULIA_DEPOT_PATH=/opt/jl/pc/base/none:/opt/jl/depot: JULIA_OBJCACHE=0 /opt/jl/wt/macrointerp/usr/bin/julia --startup-file=no /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/m_macro_first_use.jl"
+  }
+ },
+ {
+  "name": "macro_first_use@cold",
+  "n": 7,
+  "w": 1,
+  "cmds": {
+   "base": "d=$(mktemp -d -p /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/oc cold.XXXXXX); JULIA_DEPOT_PATH=/opt/jl/pc/base/none:/opt/jl/depot: JULIA_OBJCACHE_PATH=$d /opt/jl/build/usr/bin/julia --startup-file=no /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/m_macro_first_use.jl; rc=$?; rm -rf $d; exit $rc",
+   "new": "d=$(mktemp -d -p /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/oc cold.XXXXXX); JULIA_DEPOT_PATH=/opt/jl/pc/base/none:/opt/jl/depot: JULIA_OBJCACHE_PATH=$d /opt/jl/wt/macrointerp/usr/bin/julia --startup-file=no /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/m_macro_first_use.jl; rc=$?; rm -rf $d; exit $rc"
+  }
+ },
+ {
+  "name": "macro_first_use@warm",
+  "n": 7,
+  "w": 1,
+  "cmds": {
+   "base": "mkdir -p /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/oc/warm_base_m_macro_first_use.jl; JULIA_DEPOT_PATH=/opt/jl/pc/base/none:/opt/jl/depot: JULIA_OBJCACHE_PATH=/tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/oc/warm_base_m_macro_first_use.jl /opt/jl/build/usr/bin/julia --startup-file=no /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/m_macro_first_use.jl",
+   "new": "mkdir -p /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/oc/warm_new_m_macro_first_use.jl; JULIA_DEPOT_PATH=/opt/jl/pc/base/none:/opt/jl/depot: JULIA_OBJCACHE_PATH=/tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/oc/warm_new_m_macro_first_use.jl /opt/jl/wt/macrointerp/usr/bin/julia --startup-file=no /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/m_macro_first_use.jl"
+  }
+ },
+ {
+  "name": "base_macros_first_use@off-O0",
+  "n": 7,
+  "w": 1,
+  "cmds": {
+   "base": "JULIA_DEPOT_PATH=/opt/jl/pc/base/none:/opt/jl/depot: JULIA_OBJCACHE=0 /opt/jl/build/usr/bin/julia --startup-file=no -O0 /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/m_base_macros_first_use.jl",
+   "new": "JULIA_DEPOT_PATH=/opt/jl/pc/base/none:/opt/jl/depot: JULIA_OBJCACHE=0 /opt/jl/wt/macrointerp/usr/bin/julia --startup-file=no -O0 /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/m_base_macros_first_use.jl"
+  }
+ },
+ {
+  "name": "base_macros_first_use@warm-O0",
+  "n": 7,
+  "w": 1,
+  "cmds": {
+   "base": "mkdir -p /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/oc/warm_base_m_base_macros_first_use.jl-O0; JULIA_DEPOT_PATH=/opt/jl/pc/base/none:/opt/jl/depot: JULIA_OBJCACHE_PATH=/tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/oc/warm_base_m_base_macros_first_use.jl-O0 /opt/jl/build/usr/bin/julia --startup-file=no -O0 /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/m_base_macros_first_use.jl",
+   "new": "mkdir -p /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/oc/warm_new_m_base_macros_first_use.jl-O0; JULIA_DEPOT_PATH=/opt/jl/pc/base/none:/opt/jl/depot: JULIA_OBJCACHE_PATH=/tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/oc/warm_new_m_base_macros_first_use.jl-O0 /opt/jl/wt/macrointerp/usr/bin/julia --startup-file=no -O0 /tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/m_base_macros_first_use.jl"
+  }
+ }
+]

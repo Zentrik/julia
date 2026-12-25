@@ -1,0 +1,20 @@
+--extra
+print2=println("x = ", 2.5)\r=\nx = 2\.5\n
+--extra
+vec=[1.0, 2.0, 3.0]\r=3-element Vector
+--extra
+err2=log(-1)\r=DomainError
+--extra
+err3=error("boom")\r=ERROR: boom
+--extra
+help2=?cos\r=Compute cosine
+--extra
+tab2=Base.Meta.pars\t=Base\.Meta\.parse
+--extra
+dict=Dict(:a => 1)\r=with 1 entry
+--extra
+str="hello"\r=\n"hello"\n
+--slow
+print=println("hello")\r=\nhello\n
+--slow
+eval=x = 40 + 2\r=\n42\n

@@ -1,0 +1,588 @@
+diff --git a/JuliaLowering/src/eval.jl b/JuliaLowering/src/eval.jl
+index c1989cb8..ea63311a 100644
+--- a/JuliaLowering/src/eval.jl
++++ b/JuliaLowering/src/eval.jl
+@@ -250,18 +250,18 @@ struct SourceByteTable
+     end
+ end
+ function SourceByteTable(sf::SourceCode, spans::Vector{Tuple{Int32, Int32}})
+-    # Trim all newlines outside SBT's range
+-    line_starts = map(ls->Int32(ls+sf.byte_offset), sf.line_starts)
+-    first_line = sf.first_line
+-    while length(line_starts) >= 2 && line_starts[2] <= spans[1][1]
+-        popfirst!(line_starts)
+-        first_line += 1
+-    end
++    # Keep only the newlines in SBT's range: the start of the line of the first
++    # span, and every line start after it up to the last byte of the spans.
++    # This runs for every lowered statement, so search the file's (sorted) line
++    # starts instead of copying all of them.
++    line_starts = sf.line_starts
++    offset = sf.byte_offset
++    min_byte = spans[1][1]
+     max_byte = maximum(maximum, spans)
+-    while !isempty(line_starts) && max_byte < line_starts[end]
+-        pop!(line_starts)
+-    end
+-    SourceByteTable(Symbol(sf.filename), first_line, spans, line_starts)
++    lo = max(searchsortedlast(line_starts, min_byte - offset), firstindex(line_starts))
++    hi = searchsortedlast(line_starts, max_byte - offset)
++    SourceByteTable(Symbol(sf.filename), sf.first_line + lo - 1, spans,
++                    Int32[line_starts[i] + offset for i in lo:hi])
+ end
+ 
+ function _take32(io::IOBuffer, n::Integer)
+diff --git a/JuliaLowering/test/provenance.jl b/JuliaLowering/test/provenance.jl
+index 3453799e..3c571f5c 100644
+--- a/JuliaLowering/test/provenance.jl
++++ b/JuliaLowering/test/provenance.jl
+@@ -33,6 +33,43 @@ end
+     test_byte_precise(csbt, numchildren(st[2]))
+ end
+ 
++@testset "SourceByteTable keeps the line starts that its spans touch" begin
++    # ten lines of four bytes ("abc\n"): line `l` starts at byte `4l-3`
++    text = "abc\n"^10
++    for (first_index, first_line) in ((1, 1), (1001, 77))
++        src = Base.SourceCode(JuliaSyntax.SourceFile(text; filename="some_file.jl",
++                                                     first_index, first_line))
++        # line numbers and bytes relative to the start of `text`
++        function line_table(spans...)
++            sbt = SourceByteTable(src, Tuple{Int32,Int32}[s .+ (first_index - 1) for s in spans])
++            @test sbt.file === :var"some_file.jl"
++            (sbt.line_offset - (first_line - 1), sbt.line_starts .- (first_index - 1))
++        end
++        @test line_table((1, 3)) == (1, [1])              # in the first line
++        @test line_table((38, 39)) == (10, [37])          # in the last line
++        @test line_table((40, 40)) == (10, [37])          # the last newline
++        @test line_table((17, 20)) == (5, [17])           # a whole line
++        @test line_table((18, 18)) == (5, [17])
++        @test line_table((20, 21)) == (5, [17, 21])       # over the end of a line
++        @test line_table((6, 7), (14, 30)) == (2, [5, 9, 13, 17, 21, 25, 29])
++        @test line_table((2, 39), (10, 11)) == (1, collect(1:4:37))
++    end
++
++    # The location of a statement does not depend on the source around it
++    nlines = 300
++    JuliaLowering.include_string(test_mod, join(("f_on_line_$i() = $i" for i in 1:nlines), "\n"),
++                                 "many_lines.jl")
++    for i in (1, 2, nlines ÷ 2, nlines - 1, nlines)
++        m = only(methods(getglobal(test_mod, Symbol(:f_on_line_, i))))
++        sbt = uncompress_sbt(m.debuginfo)
++        @test sbt.line_offset == i
++        @test length(sbt.line_starts) == 1
++        sl = Base.Compiler.source_location(m.debuginfo, 1)
++        @test (sl.line, sl.line_end) == (i, i)
++        @test sl.col == 1
++    end
++end
++
+ @testset "Attaching DebugInfo to methods" begin
+     local f = JuliaLowering.include_string(test_mod, """
+     function f_with_debuginfo(x)
+diff --git a/NEWS.md b/NEWS.md
+index 36a83dca..45ca501d 100644
+--- a/NEWS.md
++++ b/NEWS.md
+@@ -51,6 +51,10 @@ Command-line option changes
+   optimizes their code as if coverage were off, so that instrumenting a test suite does not change
+   how its own functions are compiled.
+ * `--code-coverage=@<paths>` and `--track-allocation=@<paths>` accept a list of paths ([#54698]).
++* `--trace-compile` now also reports the compilation of code that a `precompile` statement cannot
++  request, as comment lines (with the time, under `--trace-compile-timing`): methods that are compiled
++  without type inference, such as macros (`# uninferred: <signature>`), and top-level code
++  (`# top-level scope: <module> at <file>:<line>`).
+ * The experimental `--trim` option has been removed. Existing trim support is still available
+   via the new `Compiler.collect_and_infer_code` and `Compiler.write_image!` APIs and via JuliaC.jl
+ 
+diff --git a/base/stacktraces.jl b/base/stacktraces.jl
+index e56a6d96..b21de0fb 100644
+--- a/base/stacktraces.jl
++++ b/base/stacktraces.jl
+@@ -152,8 +152,12 @@ Given a pointer to an execution context (usually generated by a call to `backtra
+ up stack frame context information. Returns an array of frame information for all functions
+ inlined at that point, innermost function first.
+ """
+-Base.@constprop :none function lookup(pointer::Ptr{Cvoid})
+-    frames = @ccall jl_lookup_code_address(pointer::Ptr{Cvoid}, false::Cint)::Core.SimpleVector
++lookup(pointer::Ptr{Cvoid}) = lookup(pointer, false)
++
++# With `skip_c`, a frame of C code comes back without its name and location, and the
++# debug info of its library is not loaded.
++Base.@constprop :none function lookup(pointer::Ptr{Cvoid}, skip_c::Bool)
++    frames = @ccall jl_lookup_code_address(pointer::Ptr{Cvoid}, skip_c::Cint)::Core.SimpleVector
+     pointer = convert(UInt64, pointer)
+ 
+     # this is equal to UNKNOWN
+@@ -198,6 +202,8 @@ const top_level_scope_sym = Symbol("top-level scope")
+ 
+ # Interpreted => unoptimized => no inlined frames, so >1 frames are returned
+ # only with code from macro expansions.
++lookup(ip::Base.InterpreterIP, skip_c::Bool) = lookup(ip)
++
+ function lookup(ip::Base.InterpreterIP)
+     code = ip.code
+     pc::Int = max(ip.stmt + 1, 0) # n.b. ip.stmt is 0-indexed
+@@ -242,7 +248,7 @@ Base.@constprop :none function stacktrace(trace::Vector{<:Union{Base.Interpreter
+     lookups = Dict{eltype(trace),StackTrace}()
+     for ip in trace
+         frames = get(lookups, ip, nothing)
+-        frames === nothing && (frames = lookups[ip] = lookup(ip))
++        frames === nothing && (frames = lookups[ip] = lookup(ip, !c_funcs))
+         for frame in frames
+             # Skip frames that come from C calls.
+             if c_funcs || !frame.from_c
+diff --git a/doc/man/julia.1 b/doc/man/julia.1
+index 746812e1..1be1a5a6 100644
+--- a/doc/man/julia.1
++++ b/doc/man/julia.1
+@@ -298,7 +298,8 @@ Generate an incremental output file (rather than complete)
+ .TP
+ --trace-compile={stderr|name}
+ Print precompile statements for methods compiled during execution or save to stderr or a path.
+-Methods that were recompiled are printed in yellow or with a trailing comment if color is not supported
++Methods that were recompiled are printed in yellow or with a trailing comment if color is not supported.
++Code that is compiled without type inference (such as macros) and top-level code are printed as comments
+ 
+ .TP
+ --trace-compile-timing=
+diff --git a/doc/src/manual/command-line-interface.md b/doc/src/manual/command-line-interface.md
+index bd191873..7b98c76a 100644
+--- a/doc/src/manual/command-line-interface.md
++++ b/doc/src/manual/command-line-interface.md
+@@ -226,7 +226,7 @@ The following is a complete list of command-line switches available when launchi
+ |`--output-bc <name>`                   |Generate LLVM bitcode (.bc)|
+ |`--output-asm <name>`                  |Generate an assembly file (.s)|
+ |`--output-incremental={yes\|no*}`      |Generate an incremental output file (rather than complete)|
+-|`--trace-compile={stderr\|name}`       |Print precompile statements for methods compiled during execution or save to stderr or a path. Methods that were recompiled are printed in yellow or with a trailing comment if color is not supported|
++|`--trace-compile={stderr\|name}`       |Print precompile statements for methods compiled during execution or save to stderr or a path. Methods that were recompiled are printed in yellow or with a trailing comment if color is not supported. Code that is compiled without type inference (such as macros) and top-level code are printed as comments|
+ |`--trace-compile-timing`               |If `--trace-compile` is enabled show how long each took to compile in ms|
+ |`--trace-dispatch={stderr\|name}`      |Print precompile statements for methods dispatched during execution or save to stderr or a path.|
+ |`--trace-eval[={no*\|loc\|full}]`      |Show top-level expressions being evaluated. `loc` shows location info only, `full` shows full expressions (omitting setting is equivalent to `loc`). Only shows the outermost expression being evaluated, not internal function calls. See also [`Base.TRACE_EVAL`](@ref).|
+diff --git a/src/debuginfo.cpp b/src/debuginfo.cpp
+index e1892931..491e46c3 100644
+--- a/src/debuginfo.cpp
++++ b/src/debuginfo.cpp
+@@ -517,17 +517,37 @@ done:
+     return std::make_pair(strdup(name), false);
+ }
+ 
++namespace {
++// A lookup of the function's name in the symbol table of its object file, to be done
++// only if the debug info has no name for the address: the first lookup in an object reads
++// its whole symbol table.
++struct deferred_symbol_name_t {
++    object::SectionRef Section;
++    std::map<uintptr_t, StringRef, std::greater<size_t>> *symbolmap;
++    uint64_t slide;
++    bool inimage;
++    bool untrusted_dladdr;
++};
++}  // anonymous namespace
++
++static void get_function_name_and_base(llvm::object::SectionRef Section, std::map<uintptr_t, StringRef, std::greater<size_t>> *symbolmap,
++                                       size_t pointer, uint64_t slide, bool inimage,
++                                       void **saddr, char **name, bool untrusted_dladdr) JL_NOTSAFEPOINT;
++
+ // *frames is a one element array containing whatever we could come up
+ // with for the current frame. here we'll try to expand it using debug info
+ // func_name and file_name are either NULL or malloc'd pointers
+ static int lookup_pointer(
+         object::SectionRef Section, DIContext *context,
+         jl_frame_t **frames, size_t pointer, uint64_t slide,
+-        bool demangle, bool noInline) JL_NOTSAFEPOINT
++        bool demangle, bool noInline, const deferred_symbol_name_t *symname=nullptr) JL_NOTSAFEPOINT
+ {
+     // This function is not allowed to reference any TLS variables
+     // since it can be called from an unmanaged thread on OSX.
+     if (!context || !Section.getObject()) {
++        if (symname)
++            get_function_name_and_base(symname->Section, symname->symbolmap, pointer, symname->slide, symname->inimage,
++                                       nullptr, &(*frames)[0].func_name, symname->untrusted_dladdr);
+         if (demangle) {
+             char *oldname = (*frames)[0].func_name;
+             if (oldname != NULL) {
+@@ -552,7 +572,7 @@ static int lookup_pointer(
+     // DWARFContext/DWARFUnit update some internal tables during these queries, so
+     // a lock is needed.
+     if (!jl_lock_profile_wr())
+-        return lookup_pointer(object::SectionRef(), NULL, frames, pointer, slide, demangle, noInline);
++        return lookup_pointer(object::SectionRef(), NULL, frames, pointer, slide, demangle, noInline, symname);
+     auto inlineInfo = context->getInliningInfoForAddress(makeAddress(Section, pointer + slide), infoSpec);
+     jl_unlock_profile_wr();
+ 
+@@ -560,7 +580,7 @@ static int lookup_pointer(
+     int n_frames = inlineInfo.getNumberOfFrames();
+     if (n_frames == 0) {
+         // no line number info available in the context, return without the context
+-        return lookup_pointer(object::SectionRef(), NULL, frames, pointer, slide, demangle, noInline);
++        return lookup_pointer(object::SectionRef(), NULL, frames, pointer, slide, demangle, noInline, symname);
+     }
+     if (noInline)
+         n_frames = 1;
+@@ -1110,8 +1130,11 @@ static object::SectionRef getModuleSectionForAddress(const object::ObjectFile *o
+ }
+ 
+ 
+-bool jl_dylib_DI_for_fptr(size_t pointer, object::SectionRef *Section, uint64_t *slide, llvm::DIContext **context,
+-    bool onlyImage, bool *isImage, uint64_t *_fbase, void **saddr, char **name, char **filename) JL_NOTSAFEPOINT
++// If `symname` is given, the name is not looked up in the symbol table here: `*symname` is
++// set to what `lookup_pointer` needs to do that later.
++static bool dylib_DI_for_fptr(size_t pointer, object::SectionRef *Section, uint64_t *slide, llvm::DIContext **context,
++    bool onlyImage, bool *isImage, uint64_t *_fbase, void **saddr, char **name, char **filename,
++    deferred_symbol_name_t *symname) JL_NOTSAFEPOINT
+ {
+     *Section = object::SectionRef();
+     *context = NULL;
+@@ -1228,10 +1251,20 @@ bool jl_dylib_DI_for_fptr(size_t pointer, object::SectionRef *Section, uint64_t
+     // Assume we only need base address for sysimg for now
+     if (!inimage || 0 == image_info.fptrs.nptrs)
+         saddr = nullptr;
++    if (symname) {
++        *symname = {*Section, entry.symbolmap, entry.slide, inimage, untrusted_dladdr};
++        name = nullptr;
++    }
+     get_function_name_and_base(*Section, entry.symbolmap, pointer, entry.slide, inimage, saddr, name, untrusted_dladdr);
+     return true;
+ }
+ 
++bool jl_dylib_DI_for_fptr(size_t pointer, object::SectionRef *Section, uint64_t *slide, llvm::DIContext **context,
++    bool onlyImage, bool *isImage, uint64_t *_fbase, void **saddr, char **name, char **filename) JL_NOTSAFEPOINT
++{
++    return dylib_DI_for_fptr(pointer, Section, slide, context, onlyImage, isImage, _fbase, saddr, name, filename, nullptr);
++}
++
+ // *name and *filename should be either NULL or malloc'd pointer
+ static int jl_getDylibFunctionInfo(jl_frame_t **frames, size_t pointer, int skipC, int noInline) JL_NOTSAFEPOINT
+ {
+@@ -1262,14 +1295,22 @@ static int jl_getDylibFunctionInfo(jl_frame_t **frames, size_t pointer, int skip
+     bool isImage;
+     void *saddr;
+     uint64_t fbase;
+-    if (!jl_dylib_DI_for_fptr(pointer, &Section, &slide, &context, skipC, &isImage, &fbase, &saddr, &frame0->func_name, &frame0->file_name)) {
++    deferred_symbol_name_t symname{};
++    if (!dylib_DI_for_fptr(pointer, &Section, &slide, &context, skipC, &isImage, &fbase, &saddr, &frame0->func_name, &frame0->file_name, &symname)) {
+         frame0->fromC = 1;
+         return 1;
+     }
+     frame0->fromC = !isImage;
+-    if (isImage && saddr)
++    if (isImage && saddr) {
+         frame0->ci = getJITDebugRegistry().lookup_image_cinst(fbase, saddr);
+-    return lookup_pointer(Section, context, frames, pointer, slide, isImage, noInline);
++        // A jlcall wrapper has no debug info, so its name would come from the symbol table.
++        // It counts as a C frame: a caller that skips those does not need the name.
++        if (skipC && frame0->ci && saddr == (void*)jl_atomic_load_relaxed(&frame0->ci->invoke)) {
++            frame0->fromC = 1;
++            return 1;
++        }
++    }
++    return lookup_pointer(Section, context, frames, pointer, slide, isImage, noInline, &symname);
+ }
+ 
+ int jl_DI_for_fptr(uint64_t fptr, uint64_t *symsize, uint64_t *slide,
+diff --git a/src/gf.c b/src/gf.c
+index 2b31edc2..d1446f00 100644
+--- a/src/gf.c
++++ b/src/gf.c
+@@ -4161,10 +4161,18 @@ static void write_statement(JL_STREAM *s, ios_t *buf) JL_CANSAFEPOINT
+     ios_close(buf);
+ }
+ 
+-static void record_precompile_statement(jl_method_instance_t *mi, double compilation_time, int is_recompile) JL_CANSAFEPOINT
++// the caller must hold precomp_statement_out_lock
++static JL_STREAM *precompile_statement_stream(int force_stderr) JL_CANSAFEPOINT
+ {
+     static ios_t f_precompile;
+     static JL_STREAM* s_precompile = NULL;
++    if (s_precompile == NULL)
++        s_precompile = open_statement_stream(&f_precompile, jl_options.trace_compile, force_stderr, "precompile");
++    return s_precompile;
++}
++
++static void record_precompile_statement(jl_method_instance_t *mi, double compilation_time, int is_recompile) JL_CANSAFEPOINT
++{
+     jl_method_t *def = mi->def.method;
+     uint8_t force_trace_compile = jl_atomic_load_relaxed(&jl_force_trace_compile_timing_enabled);
+     if (force_trace_compile == 0 && jl_options.trace_compile == NULL)
+@@ -4175,8 +4183,7 @@ static void record_precompile_statement(jl_method_instance_t *mi, double compila
+         return; // OpaqueClosure methods cannot be looked up by their types, so are incompatible with `precompile(...)`
+ 
+     JL_LOCK(&precomp_statement_out_lock);
+-    if (s_precompile == NULL)
+-        s_precompile = open_statement_stream(&f_precompile, jl_options.trace_compile, force_trace_compile, "precompile");
++    JL_STREAM *s_precompile = precompile_statement_stream(force_trace_compile);
+     if (!jl_has_free_typevars(mi->specTypes)) {
+         ios_t buf;
+         ios_mem(&buf, 0);
+@@ -4199,6 +4206,40 @@ static void record_precompile_statement(jl_method_instance_t *mi, double compila
+     JL_UNLOCK(&precomp_statement_out_lock);
+ }
+ 
++// Compilation that no `precompile` statement can ask for is traced as a comment, so that
++// the trace remains a list of statements that can be run: a method that is compiled from
++// its uninferred source (`mi` is its unspecialized instance), as every macro is, and
++// top-level code (`mi` is the instance of a thunk).
++static void record_compile_comment(jl_method_instance_t *mi, double compilation_time) JL_CANSAFEPOINT
++{
++    uint8_t force_trace_compile = jl_atomic_load_relaxed(&jl_force_trace_compile_timing_enabled);
++    if (force_trace_compile == 0 && jl_options.trace_compile == NULL)
++        return;
++
++    JL_LOCK(&precomp_statement_out_lock);
++    JL_STREAM *s_precompile = precompile_statement_stream(force_trace_compile);
++    ios_t buf;
++    ios_mem(&buf, 0);
++    if (force_trace_compile || jl_options.trace_compile_timing)
++        jl_printf((JL_STREAM*)&buf, "#= %6.1f ms =# ", compilation_time / 1e6);
++    if (jl_is_method(mi->def.method)) {
++        jl_printf((JL_STREAM*)&buf, "# uninferred: ");
++        jl_static_show((JL_STREAM*)&buf, mi->specTypes);
++    }
++    else {
++        jl_printf((JL_STREAM*)&buf, "# top-level scope: ");
++        jl_static_show((JL_STREAM*)&buf, (jl_value_t*)mi->def.module);
++        jl_printf((JL_STREAM*)&buf, " at ");
++        // the location that jl_eval_thunk has set for this thunk
++        for (const char *c = jl_atomic_load_relaxed(&jl_filename); *c; c++)
++            ios_putc(*c == '\n' || *c == '\r' ? ' ' : *c, &buf); // the comment must stay on one line
++        jl_printf((JL_STREAM*)&buf, ":%d", jl_atomic_load_relaxed(&jl_lineno));
++    }
++    jl_printf((JL_STREAM*)&buf, "\n");
++    write_statement(s_precompile, &buf);
++    JL_UNLOCK(&precomp_statement_out_lock);
++}
++
+ jl_mutex_t dispatch_statement_out_lock;
+ 
+ _Atomic(uint8_t) jl_force_trace_dispatch_enabled = 0;
+@@ -4607,6 +4648,9 @@ static jl_code_instance_t *jl_compile_method_very_internal(jl_method_instance_t
+                             jl_throw(jl_new_struct(jl_missingcodeerror_type, (jl_value_t*)mi));
+                         }
+                         jl_generate_fptr_for_unspecialized(codeinst);
++                        // (jl_invoke_oneshot records the compilation of top-level code)
++                        if (jl_is_method(def))
++                            record_compile_comment(unspec, jl_hrtime() - compilation_start);
+                     }
+                 }
+                 if (need_copy_to_mi_cache(mi->sparam_vals, unspec, cause)) {
+@@ -5062,7 +5106,8 @@ jl_value_t *jl_invoke_fromdispatch(jl_value_t *F, jl_value_t **args, uint32_t na
+ // Used by jl_eval_thunk to invoke top-level thunks.  They will be
+ // garbage-collectable as soon as they are invoked, so their ORC symbols must be
+ // unregistered before we enter invoke, which may never return.
+-jl_value_t *jl_invoke_oneshot(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_method_instance_t *mfunc)
++// `compilation_start` is when the caller began to compile the thunk (it may have inferred it).
++jl_value_t *jl_invoke_oneshot(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_method_instance_t *mfunc, uint64_t compilation_start)
+ {
+     size_t world = jl_current_task->world_age;
+ 
+@@ -5078,6 +5123,7 @@ jl_value_t *jl_invoke_oneshot(jl_value_t *F, jl_value_t **args, uint32_t nargs,
+     jl_callptr_t invoke;
+     void *specptr;
+     jl_read_codeinst_invoke(codeinst, &specsigflags, &invoke, &specptr, 1);
++    record_compile_comment(mfunc, jl_hrtime() - compilation_start);
+     jl_jit_unregister_ci(codeinst);
+ #ifdef _OS_WINDOWS_
+     SetLastError(last_error);
+diff --git a/src/jloptions.c b/src/jloptions.c
+index fb560394..46e52f44 100644
+--- a/src/jloptions.c
++++ b/src/jloptions.c
+@@ -364,7 +364,9 @@ static const char opts_hidden[] =
+     " --trace-compile={stderr|name}                 Print precompile statements for methods compiled\n"
+     "                                               during execution or save to stderr or a path. Methods\n"
+     "                                               that were recompiled are printed in yellow or with\n"
+-    "                                               a trailing comment if color is not supported\n"
++    "                                               a trailing comment if color is not supported. Code\n"
++    "                                               that is compiled without type inference (such as\n"
++    "                                               macros) and top-level code are printed as comments\n"
+     " --trace-compile-timing                        If --trace-compile is enabled show how long each took\n"
+     "                                               to compile in ms\n"
+     " --task-metrics={yes|no*}                      Enable collection of per-task timing data.\n"
+diff --git a/src/julia_internal.h b/src/julia_internal.h
+index bdd2a3a3..742b6717 100644
+--- a/src/julia_internal.h
++++ b/src/julia_internal.h
+@@ -839,7 +839,7 @@ JL_DLLEXPORT int jl_mi_cache_has_ci(jl_method_instance_t *mi, jl_code_instance_t
+ JL_DLLEXPORT void jl_read_codeinst_invoke(jl_code_instance_t *ci, uint8_t *specsigflags, jl_callptr_t *invoke, void **specptr, int waitcompile) JL_CANSAFEPOINT;
+ JL_DLLEXPORT void jl_add_codeinsts_to_jit(jl_array_t *codeinsts, jl_array_t *srcs) JL_CANSAFEPOINT;
+ 
+-jl_value_t *jl_invoke_oneshot(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_method_instance_t *meth) JL_CANSAFEPOINT;
++jl_value_t *jl_invoke_oneshot(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_method_instance_t *meth, uint64_t compilation_start) JL_CANSAFEPOINT;
+ jl_value_t *jl_invoke_fromdispatch(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_method_instance_t *mfunc) JL_CANSAFEPOINT;
+ 
+ JL_DLLEXPORT jl_code_instance_t *jl_new_codeinst_uninit(jl_method_instance_t *mi, jl_value_t *owner) JL_CANSAFEPOINT;
+diff --git a/src/toplevel.c b/src/toplevel.c
+index e7281c4d..4df4735b 100644
+--- a/src/toplevel.c
++++ b/src/toplevel.c
+@@ -767,12 +767,13 @@ JL_DLLEXPORT jl_value_t *jl_eval_thunk(jl_module_t *JL_NONNULL m, jl_code_info_t
+         // Update world again as resolving definition effects (eg ccall return type) may have side effects
+         size_t world = jl_atomic_load_acquire(&jl_world_counter);
+         ct->world_age = world;
++        uint64_t compilation_start = jl_hrtime();
+         // Don't infer blocks containing e.g. method definitions, since it's probably
+         // not worthwhile.
+         if (!has_defs && jl_get_module_infer(m) != 0) {
+             (void)jl_type_infer(mfunc, world, SOURCE_MODE_ABI);
+         }
+-        result = jl_invoke_oneshot(/*func*/ NULL, /*args*/ NULL, /*nargs*/ 0, mfunc);
++        result = jl_invoke_oneshot(/*func*/ NULL, /*args*/ NULL, /*nargs*/ 0, mfunc, compilation_start);
+     }
+     else {
+         // use interpreter
+diff --git a/stdlib/Test/src/Test.jl b/stdlib/Test/src/Test.jl
+index 6570c5f4..b69c0d0c 100644
+--- a/stdlib/Test/src/Test.jl
++++ b/stdlib/Test/src/Test.jl
+@@ -45,34 +45,46 @@ end
+ # Backtrace utility functions
+ const BacktraceVector = AbstractVector{<:Union{Ptr{Nothing},Base.InterpreterIP}}
+ 
+-function ip_has_file_and_func(ip, file, funcs)
+-    return any(fr -> (in_file(fr, file) && fr.func in funcs), StackTraces.lookup(ip))
++# The frames of the elements of one backtrace, for the searches below. A lookup is expensive
++# and the searches return to elements that they have visited, so each element is looked up
++# once. Only its Julia frames are needed: a frame of C code comes back without the file and
++# function names (which none of the searches matches), so that the debug info of its
++# library is not loaded.
++const FrameCache = Dict{Union{Ptr{Nothing},Base.InterpreterIP},Vector{StackTraces.StackFrame}}
++
++function lookup_frames(cache::FrameCache, ip)
++    frames = get(cache, ip, nothing)
++    frames === nothing && (frames = cache[ip] = StackTraces.lookup(ip, true))
++    return frames
++end
++
++function ip_has_file_and_func(ip, file, funcs, cache::FrameCache=FrameCache())
++    return any(fr -> (in_file(fr, file) && fr.func in funcs), lookup_frames(cache, ip))
+ end
++ip_in_file(ip, file, cache::FrameCache) = any(fr -> in_file(fr, file), lookup_frames(cache, ip))
+ in_file(frame, file) = string(frame.file) == file
+ 
+-function test_location(bt::BacktraceVector, file_ts, file_t)
++function test_location(bt::BacktraceVector, file_ts, file_t, cache::FrameCache=FrameCache())
+     if (isnothing(file_ts) || isnothing(file_t))
+-        return macrocall_location(bt, something(file_ts, @__FILE__))
++        return macrocall_location(bt, something(file_ts, @__FILE__), cache)
+     else
+-        return test_callsite(bt, file_ts, file_t)
++        return test_callsite(bt, file_ts, file_t, cache)
+     end
+ end
+ 
+-function test_callsite(bt::BacktraceVector, file_ts, file_t)
+-    # We avoid duplicate calls to `StackTraces.lookup`, as it is an expensive call.
+-    # For that, we retrieve locations from lower to higher stack elements
+-    # and only traverse parts of the backtrace which we haven't traversed before.
++function test_callsite(bt::BacktraceVector, file_ts, file_t, cache::FrameCache=FrameCache())
++    # We retrieve locations from lower to higher stack elements.
+     # The order will always be <internal functions> -> `@test` -> `@testset`.
+-    internal = @something(macrocall_location(bt, @__FILE__), return nothing)
+-    test = @something(findnext(ip -> any(frame -> in_file(frame, file_t), StackTraces.lookup(ip)), bt, internal), return nothing)
+-    testset = test - 1 + @something(testset_location(@view(bt[test:end]), file_ts), return nothing)
++    internal = @something(macrocall_location(bt, @__FILE__, cache), return nothing)
++    test = @something(findnext(ip -> ip_in_file(ip, file_t, cache), bt, internal), return nothing)
++    testset = test - 1 + @something(testset_location(@view(bt[test:end]), file_ts, cache), return nothing)
+ 
+     # If stacktrace locations differ, include frames until the `@testset` appears.
+     test != testset && return testset
+     # `@test` and `@testset` occurred at the same stacktrace location.
+     # This may happen if `@test` occurred directly in scope of the testset,
+     # or if `@test` occurred in a function that has been inlined in the testset.
+-    frames = StackTraces.lookup(bt[testset])
++    frames = lookup_frames(cache, bt[testset])
+     outer_frame = findfirst(frame -> in_file(frame, file_ts) && frame.func == Symbol("macro expansion"), frames)
+     # The `@test` call occurred directly in scope of a `@testset`.
+     # The __source__ from `@test` will be printed in the test message upon failure.
+@@ -83,21 +95,23 @@ function test_callsite(bt::BacktraceVector, file_ts, file_t)
+     return testset
+ end
+ 
+-macrocall_location(bt::BacktraceVector, file) = findfirst(ip -> ip_has_file_and_func(ip, file, (Symbol("macro expansion"),)), bt)
++macrocall_location(bt::BacktraceVector, file, cache::FrameCache=FrameCache()) =
++    findfirst(ip -> ip_has_file_and_func(ip, file, (Symbol("macro expansion"),), cache), bt)
+ 
+-testset_location(bt::BacktraceVector, file_ts) =
+-    @something(macrocall_location(bt, file_ts),
+-               findfirst(ip -> any(frame -> in_file(frame, file_ts), StackTraces.lookup(ip)), bt),
++testset_location(bt::BacktraceVector, file_ts, cache::FrameCache=FrameCache()) =
++    @something(macrocall_location(bt, file_ts, cache),
++               findfirst(ip -> ip_in_file(ip, file_ts, cache), bt),
+                return nothing)
+ 
+ function scrub_backtrace(bt::BacktraceVector, file_ts, file_t)
+-    do_test_ind = findfirst(ip -> ip_has_file_and_func(ip, @__FILE__, (:do_test, :do_test_throws)), bt)
++    cache = FrameCache()
++    do_test_ind = findfirst(ip -> ip_has_file_and_func(ip, @__FILE__, (:do_test, :do_test_throws), cache), bt)
+     if do_test_ind !== nothing && length(bt) > do_test_ind
+         bt = bt[do_test_ind + 1:end]
+     end
+-    stop_at = test_location(bt, file_ts, file_t)
++    stop_at = test_location(bt, file_ts, file_t, cache)
+     if isnothing(stop_at)
+-        driver = findlast(ip -> any(Base.is_driver_entry, StackTraces.lookup(ip)), bt)
++        driver = findlast(ip -> any(Base.is_driver_entry, lookup_frames(cache, ip)), bt)
+         isnothing(driver) || (stop_at = driver - 1)
+     end
+     !isnothing(stop_at) && !isempty(bt) && return bt[1:stop_at]
+diff --git a/test/cmdlineargs.jl b/test/cmdlineargs.jl
+index 06e9a2e1..3dd5e479 100644
+--- a/test/cmdlineargs.jl
++++ b/test/cmdlineargs.jl
+@@ -1553,6 +1553,26 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
+         @test occursin(" ms =# precompile(Tuple{typeof(Main.foo), Int", _stderr)
+     end
+ 
++    # --trace-compile shows compilation that `precompile` cannot ask for, as comments
++    for timing in (``, `--trace-compile-timing`)
++        io = IOBuffer()
++        v = writereadpipeline(
++            """
++            macro traced_macro(x); esc(x); end
++            @traced_macro 1
++            let s = 0; for i in 1:3; s += i; end; s; end
++            """,
++            `$exename --trace-compile=stderr $timing -i`,
++            stderr=io)
++        lines = split(String(take!(io)), '\n')
++        prefix = isempty(timing.exec) ? r"^" : r"^#= +[0-9.]+ ms =# "
++        @test count(startswith(prefix * r"# uninferred: Tuple\{typeof\(Main\.var\"@traced_macro\"\), LineNumberNode, Module, Any\}$"), lines) == 1
++        @test count(startswith(prefix * r"# top-level scope: Main at .+:\d+$"), lines) == 1
++        # a trace can still be run as a list of precompile statements
++        @test !any(l -> occursin("precompile(", l) && (occursin("# uninferred", l) || occursin("# top-level", l)), lines)
++        @test all(l -> Meta.parse(l) === nothing, filter(l -> occursin("# uninferred", l) || occursin("# top-level", l), lines))
++    end
++
+     # Base.@trace_compile (local version of the 2 above args)
+     let
+         io = IOBuffer()
+diff --git a/test/stacktraces.jl b/test/stacktraces.jl
+index 6e11f42f..455b2b65 100644
+--- a/test/stacktraces.jl
++++ b/test/stacktraces.jl
+@@ -48,6 +48,11 @@ let (default, with_c, without_c) = (stacktrace(), stacktrace(true), stacktrace(f
+     @test isempty(filter(frame -> frame.from_c, without_c))
+ end
+ 
++# Leaving the C functions out gives the frames that remain after filtering them out of a full trace
++let bt = backtrace()
++    @test stacktrace(bt) == filter(frame -> !frame.from_c, stacktrace(bt, true))
++end
++
+ @test StackTraces.lookup(C_NULL) == [StackTraces.UNKNOWN] == StackTraces.lookup(C_NULL + 1) == StackTraces.lookup(C_NULL - 1)
+ 
+ let ct = current_task()
+@@ -120,6 +125,12 @@ let ctestptr = cglobal((:ctest, "libccalltest")),
+     @test ctest[1].linfo === nothing
+     @test ctest[1].from_c
+     @test ctest[1].pointer === UInt64(ctestptr)
++
++    # a lookup that skips C frames marks the frame and does not read the library's debug info
++    skipped = StackTraces.lookup(ctestptr, true)
++    @test length(skipped) == 1
++    @test skipped[1].from_c
++    @test skipped[1].pointer === UInt64(ctestptr)
+ end
+ 
+ # issue #19655

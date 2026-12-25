@@ -1,0 +1,2 @@
+{"base": {"julia": "/opt/jl/build/usr/bin/julia", "pc": "/opt/jl/pc/base"},
+ "optnone": {"julia": "/opt/jl/wt/optnone/usr/bin/julia", "pc": "/opt/jl/pc/base"}}

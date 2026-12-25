@@ -1,0 +1,17 @@
+#!/usr/bin/env python3
+"""agentpeek WORKFLOW_DIR: last action of every agent of a workflow run"""
+import json,os,glob,time,sys
+D=sys.argv[1]; now=time.time()
+for m in sorted(glob.glob(D+"/agent-*.meta.json")):
+    d=json.load(open(m)); f=m.replace(".meta.json",".jsonl"); last=""
+    try:
+        lines=open(f).read().splitlines()
+        for l in reversed(lines[-60:]):
+            r=json.loads(l); msg=r.get("message",{})
+            if msg.get("role")=="assistant":
+                for c in msg.get("content",[]):
+                    if c.get("type")=="tool_use": last="TOOL "+json.dumps(c.get("input"))[:int(sys.argv[2]) if len(sys.argv)>2 else 200]; break
+                    if c.get("type")=="text" and c.get("text","").strip(): last="TEXT "+c["text"].strip()[:int(sys.argv[2]) if len(sys.argv)>2 else 200]; break
+                if last: break
+    except Exception as e: last="ERR "+str(e)
+    print(f"{d.get('description'):20s} {os.path.getsize(f)//1024:5d}KB idle {now-os.path.getmtime(f):4.0f}s | {last}")

@@ -1,0 +1,16 @@
+CRlibm	0.2
+CRlibm_jll	0.4
+Calculus	0.4
+CoreMath	0.2
+CoreMath_jll	0.4
+IntervalArithmetic	1.5
+IntervalArithmetic>IntervalArithmeticLinearAlgebraExt	0.3
+JLLWrappers	0.2
+MacroTools	2.2
+Measurements	0.3
+Measurements>MeasurementsUnitfulExt	0.2
+OpenBLASConsistentFPCSR_jll	0.3
+Preferences	0.5
+RoundingEmulator	0.4
+Unitful	14.6
+Unitful>PrintfExt	0.2

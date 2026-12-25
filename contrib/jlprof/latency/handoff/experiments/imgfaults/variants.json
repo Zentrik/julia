@@ -1,0 +1,3 @@
+{"base": {"julia": "/opt/jl/build/usr/bin/julia", "pc": "/opt/jl/pc/base"},
+ "mb": {"julia": "/opt/jl/wt/mb/usr/bin/julia", "pc": "/opt/jl/pc/base"},
+ "imgfaults": {"julia": "/opt/jl/wt/imgfaults/usr/bin/julia", "pc": "/opt/jl/pc/base"}}

@@ -1,0 +1,1 @@
+{"t": {"julia": "/opt/jl/build/usr/bin/julia", "pc": "/opt/jl/pc/base", "env": {"JULIA_OBJCACHE": "0"}, "flags": ["--trace-compile=/tmp/claude-0/s/846713419066/scratchpad/proto/printbuf/tr0/repl.matrix.trace", "--trace-compile-timing"]}}

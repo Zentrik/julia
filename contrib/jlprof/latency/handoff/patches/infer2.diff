@@ -1,0 +1,340 @@
+diff --git a/Compiler/src/abstractinterpretation.jl b/Compiler/src/abstractinterpretation.jl
+index 3bd2dfbd..6d59f2d8 100644
+--- a/Compiler/src/abstractinterpretation.jl
++++ b/Compiler/src/abstractinterpretation.jl
+@@ -1136,8 +1136,11 @@ function _concrete_eval_call(
+         f = invoke
+     end
+     world = get_inference_world(interp)
++    pushfirst!(args, f)
+     value = try
+-        Core._call_in_world_total(world, f, args...)
++        # `Core._call_in_world_total(world, f, args...)`, and the runtime knows that this
++        # call is foldable: it may run a callee without compiled code in the interpreter
++        ccall(:jl_call_in_world_concrete, Any, (UInt, Ptr{Any}, UInt32), world, args, length(args))
+     catch
+         # The evaluation threw. By :consistent-cy, we're guaranteed this would have happened at runtime.
+         # However, at present, :consistency does not mandate the type of the exception
+diff --git a/Compiler/src/ssair/irinterp.jl b/Compiler/src/ssair/irinterp.jl
+index 3cd8919b..0fe35b0f 100644
+--- a/Compiler/src/ssair/irinterp.jl
++++ b/Compiler/src/ssair/irinterp.jl
+@@ -31,8 +31,11 @@ function concrete_eval_invoke(interp::AbstractInterpreter, ci::CodeInstance, arg
+         # Code of another owner must never run; with the interpreter's consent,
+         # the native code of the same method stands in for it.
+         target = ci.owner === nothing ? ci : method
++        pushfirst!(args, invoke, callee, target)
+         value = try
+-            Core._call_in_world_total(world, invoke, callee, target, args...)
++            # `Core._call_in_world_total(world, invoke, callee, target, args...)`
++            # (see `_concrete_eval_call`)
++            ccall(:jl_call_in_world_concrete, Any, (UInt, Ptr{Any}, UInt32), world, args, length(args))
+         catch
+             return Pair{Any,Tuple{Bool,Bool}}(Bottom, (false, is_noub(effects)))
+         end
+diff --git a/Compiler/src/types.jl b/Compiler/src/types.jl
+index 9032cfa2..bdfb8390 100644
+--- a/Compiler/src/types.jl
++++ b/Compiler/src/types.jl
+@@ -662,7 +662,8 @@ This flag controls whether we should always infer the compilation signature in a
+ to the call site signature.
+ """
+ infer_compilation_signature(::AbstractInterpreter) = false
+-infer_compilation_signature(::NativeInterpreter) = true
++# experiment switch: JULIA_INFER_COMPSIG=0 turns this pass off (read once, in C, at run time)
++infer_compilation_signature(::NativeInterpreter) = ccall(:jl_infer2_compsig, Cint, ()) != 0
+ 
+ typeinf_lattice(::AbstractInterpreter) = InferenceLattice(BaseInferenceLattice.instance)
+ ipo_lattice(::AbstractInterpreter) = InferenceLattice(IPOResultLattice.instance)
+diff --git a/src/interpreter.c b/src/interpreter.c
+index 0fe74373..5aeb04d0 100644
+--- a/src/interpreter.c
++++ b/src/interpreter.c
+@@ -28,6 +28,8 @@ typedef struct JL_GC_TRACKED_TYPE {
+     size_t nslots, nssa; // the slots and SSA values of src (see frame_set_src)
+     size_t world; // the world the frame runs in, which a method body cannot change, or 0
+                   // for a top-level thunk, which moves to the latest world as it goes
++    jl_concrete_extent_t *ext; // the concrete evaluation whose budget the frame's
++                               // statements count against (see jl_concrete_interpret), or NULL
+ } interpreter_state;
+ 
+ STATIC_INLINE size_t frame_world(interpreter_state *s) JL_NOTSAFEPOINT
+@@ -185,7 +187,7 @@ static jl_value_t *do_call(jl_value_t **args, size_t nargs, interpreter_state *s
+     // the call expression's arguments identify the call site
+     uint32_t callsite = jl_int32hash_fast((uint32_t)((uintptr_t)args >> 3));
+     jl_value_t *result;
+-    if (s->sites == NULL || s->ip + 1 >= s->sites->length)
++    if (s->sites == NULL || s->ip + 2 >= s->sites->length)
+         result = jl_apply_generic_site(argv[0], &argv[1], nargs - 1, callsite);
+     else if (argv[0] == BUILTIN(apply_type) && nargs > 1)
+         result = apply_type_cached(argv, nargs, s->sites, s->ip);
+@@ -714,6 +716,8 @@ static jl_value_t *eval_body(jl_array_t *stmts, interpreter_state *s, size_t ip,
+ 
+     while (1) {
+         s->ip = ip;
++        if (__unlikely(s->ext != NULL))
++            jl_concrete_tick(s->ext);
+         if (track_coverage && ip < ns &&
+                 coverage_visit_stmt(s->src, s->module, s->mi, ip + 1,
+                                     prev_coverage, cur_coverage)) {
+@@ -1022,7 +1026,8 @@ jl_code_info_t *jl_code_for_interpreter(jl_method_instance_t *mi, size_t world)
+ }
+ 
+ // Each method body's cache of the dispatch at each of its statements (see
+-// jl_apply_generic_cached), a Memory{Any} by statement index followed by the code itself,
++// jl_apply_generic_cached), a Memory{Any} by statement index followed by what the body
++// needs of whatever runs it (see body_attributes, filled on demand) and the code itself,
+ // found by that code. The method remembers the caches it last used, which a frame running
+ // the same code finds without the lock. Top-level thunks, which mostly run once, have none.
+ jl_genericmemory_t *jl_interp_call_sites JL_GLOBALLY_ROOTED = NULL;
+@@ -1039,8 +1044,8 @@ static jl_genericmemory_t *call_sites(jl_method_t *m, jl_code_info_t *src, size_
+     jl_genericmemory_t *sites = (jl_genericmemory_t*)jl_eqtable_get(jl_interp_call_sites, (jl_value_t*)src, NULL);
+     if (sites == NULL) {
+         JL_GC_PUSH1(&sites);
+-        sites = jl_alloc_memory_any(nstmts + 1);
+-        jl_genericmemory_ptr_set(sites, nstmts, (jl_value_t*)src);
++        sites = jl_alloc_memory_any(nstmts + 2);
++        jl_genericmemory_ptr_set(sites, nstmts + 1, (jl_value_t*)src);
+         jl_interp_call_sites = jl_eqtable_put(jl_interp_call_sites, (jl_value_t*)src, (jl_value_t*)sites, NULL);
+         JL_GC_POP();
+     }
+@@ -1052,24 +1057,15 @@ static jl_genericmemory_t *call_sites(jl_method_t *m, jl_code_info_t *src, size_
+ 
+ // interpreter entry points
+ 
+-jl_value_t *NOINLINE jl_fptr_interpret_call(jl_value_t *f, jl_value_t **args, uint32_t nargs, jl_code_instance_t *codeinst)
++// Run the body `src` of `mi`. Until `src` is stored into the GC frame, it may be
++// reachable only through the argument (a concurrent thread can republish m->source);
++// that stretch must stay free of safepoints, here and in the caller.
++static jl_value_t *NOINLINE interpret_call(jl_value_t *f, jl_value_t **args, uint32_t nargs, jl_method_instance_t *mi,
++                                           jl_code_instance_t *ci, jl_code_info_t *src, jl_concrete_extent_t *ext) JL_CANSAFEPOINT
+ {
+     interpreter_state *s;
+-    jl_method_instance_t *mi = jl_get_ci_mi(codeinst);
+     jl_task_t *ct = jl_current_task;
+     size_t world = ct->world_age;
+-    jl_code_info_t *src = NULL;
+-    // NOTE: from here until `code`/`src` are stored into the GC frame below,
+-    // they may be reachable only through these locals (a concurrent thread
+-    // can republish m->source); this stretch must stay free of safepoints.
+-    jl_value_t *code = jl_code_or_ci_for_interpreter(mi, world);
+-    jl_code_instance_t *ci = NULL;
+-    if (jl_is_code_instance(code)) {
+-        ci = (jl_code_instance_t*)code;
+-        src = (jl_code_info_t*)jl_atomic_load_relaxed(&ci->inferred);
+-    } else {
+-        src = (jl_code_info_t*)code;
+-    }
+     jl_array_t *stmts = src->code;
+     assert(jl_typetagis(stmts, jl_array_any_type));
+     unsigned nroots = jl_source_nslots(src) + jl_source_nssavalues(src) + 3;
+@@ -1102,6 +1098,7 @@ jl_value_t *NOINLINE jl_fptr_interpret_call(jl_value_t *f, jl_value_t **args, ui
+     s->mi = mi;
+     s->ci = ci;
+     s->world = world;
++    s->ext = ext;
+     s->sites = call_sites(jl_is_method(mi->def.value) ? mi->def.method : NULL, src, jl_array_nrows(stmts));
+     locals[2] = (jl_value_t*)s->sites;
+     JL_GC_ENABLEFRAME(s);
+@@ -1110,6 +1107,69 @@ jl_value_t *NOINLINE jl_fptr_interpret_call(jl_value_t *f, jl_value_t **args, ui
+     return r;
+ }
+ 
++jl_value_t *NOINLINE jl_fptr_interpret_call(jl_value_t *f, jl_value_t **args, uint32_t nargs, jl_code_instance_t *codeinst)
++{
++    jl_method_instance_t *mi = jl_get_ci_mi(codeinst);
++    jl_code_info_t *src = NULL;
++    jl_value_t *code = jl_code_or_ci_for_interpreter(mi, jl_current_task->world_age);
++    jl_code_instance_t *ci = NULL;
++    if (jl_is_code_instance(code)) {
++        ci = (jl_code_instance_t*)code;
++        src = (jl_code_info_t*)jl_atomic_load_relaxed(&ci->inferred);
++    } else {
++        src = (jl_code_info_t*)code;
++    }
++    return interpret_call(f, args, nargs, mi, ci, src, NULL);
++}
++
++// A call that inference evaluates concretely (`ext`) reached the method of `mi`, which has
++// no compiled code. Run it here if the interpreter can; else return NULL and say why.
++// Nothing is cached for the method but its decoded source, which stays out of
++// `m->source` (where an image would store it) and is found again through the method's
++// dispatch caches.
++jl_value_t *jl_interpret_concrete_call(jl_value_t *f, jl_value_t **args, uint32_t nargs, jl_method_instance_t *mi,
++                                       jl_concrete_extent_t *ext, int *why)
++{
++    jl_method_t *m = mi->def.method;
++    jl_value_t *code = jl_atomic_load_acquire((_Atomic(jl_value_t*)*)&m->source);
++    jl_genericmemory_t *sites = NULL;
++    JL_GC_PUSH2(&code, &sites);
++    if (!jl_is_code_info(code)) {
++        if (jl_ir_flag_has_fcall(code)) {
++            JL_GC_POP();
++            *why = JL_CONCRETE_CCALL;
++            return NULL;
++        }
++        sites = jl_atomic_load_acquire(&m->interp_sites);
++        if (sites != NULL)
++            code = jl_genericmemory_ptr_ref(sites, sites->length - 1);
++        else
++            code = (jl_value_t*)jl_uncompress_ir(m, NULL, code);
++    }
++    jl_code_info_t *src = (jl_code_info_t*)code;
++    size_t nstmts = jl_array_nrows(src->code);
++    sites = call_sites(m, src, nstmts);
++    jl_value_t *attrs = jl_genericmemory_ptr_ref(sites, nstmts);
++    if (attrs == NULL) {
++        attrs = jl_box_long(jl_code_interp_attributes(src)); // small: not allocated
++        jl_genericmemory_ptr_set(sites, nstmts, attrs);
++    }
++    long a = jl_unbox_long(attrs);
++    jl_value_t *r = NULL;
++    if (a & 1)
++        *why = JL_CONCRETE_CCALL;
++    else if ((a & 2) && ext->mode == 2)
++        *why = JL_CONCRETE_LOOP;
++    else {
++        if (ext->root == NULL)
++            ext->root = mi;
++        ext->ninterp++;
++        r = interpret_call(f, args, nargs, mi, NULL, src, ext);
++    }
++    JL_GC_POP();
++    return r;
++}
++
+ JL_DLLEXPORT const jl_callptr_t jl_fptr_interpret_call_addr = &jl_fptr_interpret_call;
+ 
+ jl_value_t *jl_interpret_opaque_closure(jl_opaque_closure_t *oc, jl_value_t **args, size_t nargs)
+@@ -1156,6 +1216,7 @@ jl_value_t *jl_interpret_opaque_closure(jl_opaque_closure_t *oc, jl_value_t **ar
+     s->ci = NULL;
+     s->sites = NULL;
+     s->world = 0;
++    s->ext = NULL;
+     size_t defargs = source->nargs;
+     int isva = source->isva;
+     assert(isva ? nargs + 2 >= defargs : nargs + 1 == defargs);
+@@ -1190,6 +1251,7 @@ jl_value_t *NOINLINE jl_interpret_toplevel_thunk(jl_module_t *m, jl_code_info_t
+     s->ci = NULL;
+     s->sites = NULL;
+     s->world = 0;
++    s->ext = NULL;
+     JL_GC_ENABLEFRAME(s);
+     jl_value_t *r = eval_body(stmts, s, 0, 1);
+     JL_GC_POP();
+@@ -1215,6 +1277,7 @@ jl_value_t *NOINLINE jl_interpret_toplevel_expr_in(jl_module_t *m, jl_value_t *e
+     s->ci = NULL;
+     s->sites = NULL;
+     s->world = 0;
++    s->ext = NULL;
+     JL_GC_ENABLEFRAME(s);
+     jl_value_t *v = eval_value(e, s);
+     assert(v);
+diff --git a/src/julia_internal.h b/src/julia_internal.h
+index bdd2a3a3..f6e4cc54 100644
+--- a/src/julia_internal.h
++++ b/src/julia_internal.h
+@@ -895,6 +895,61 @@ JL_DLLEXPORT int jl_compile_hint(jl_tupletype_t *types) JL_CANSAFEPOINT;
+ jl_code_info_t *jl_code_for_interpreter(jl_method_instance_t *lam JL_PROPAGATES_ROOT, size_t world) JL_CANSAFEPOINT;
+ jl_value_t *jl_code_or_ci_for_interpreter(jl_method_instance_t *lam JL_PROPAGATES_ROOT, size_t world) JL_CANSAFEPOINT;
+ int jl_code_requires_compiler(jl_code_info_t *src, int include_force_compile) JL_CANSAFEPOINT;
++
++// Concrete evaluation in the interpreter. Inference runs a call that it proved foldable
++// on constant arguments (jl_call_in_world_concrete). A callee without compiled code is
++// often needed only for that one result, so within a budget of statements the interpreter
++// runs it, and nothing is compiled or cached for it. This is the state of one such
++// evaluation; the thread points at it (ptls->concrete_extent) while in_pure_callback is 2.
++typedef struct _jl_concrete_extent_t {
++    struct _jl_concrete_extent_t *prev; // the evaluation around this one on the same thread
++    size_t budget; // statements the interpreter may still run
++    size_t budget0;
++    jl_method_instance_t *root; // the first callee the interpreter ran
++    char *stack; // where the stack was when the evaluation began
++    uint32_t ninterp; // callees the interpreter ran
++    uint8_t mode; // 0: observe only, 1: any body, give up at the budget, 2: bodies without loops
++    uint8_t aborted; // the budget ran out: the result is not used and the call runs again, compiled
++    uint8_t slow; // some callee had no compiled code
++    uint8_t compiling; // a callee is being compiled
++} jl_concrete_extent_t;
++// why a callee of a concrete evaluation was compiled and not run by the interpreter
++enum jl_concrete_why {
++    JL_CONCRETE_INTERP, // (it was run by the interpreter)
++    JL_CONCRETE_OBSERVE, // the interpreter is not in use
++    JL_CONCRETE_KIND, // not a method with source code
++    JL_CONCRETE_GENERATED, // a generated function
++    JL_CONCRETE_OPTION, // the compile option is not the default
++    JL_CONCRETE_ABORTED, // the evaluation already gave up
++    JL_CONCRETE_BUDGET, // the budget is used up
++    JL_CONCRETE_STACK, // the evaluation is too deep
++    JL_CONCRETE_HOT, // the interpreter already ran this callee for too long, in all
++    JL_CONCRETE_CCALL, // the body has a C call or something else that needs the compiler
++    JL_CONCRETE_LOOP, // the body has a loop (mode 2)
++    JL_CONCRETE_NWHY
++};
++jl_value_t *jl_call_in_world_total(size_t world, jl_value_t **args, uint32_t nargs, int concrete) JL_CANSAFEPOINT;
++jl_value_t *jl_concrete_interpret(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_method_instance_t *mi) JL_CANSAFEPOINT;
++uint64_t jl_concrete_compile_begin(void) JL_NOTSAFEPOINT;
++void jl_concrete_compile_end(jl_method_instance_t *mi, uint64_t t0) JL_CANSAFEPOINT;
++void jl_concrete_budget_exceeded(jl_concrete_extent_t *ext) JL_CANSAFEPOINT;
++int jl_code_interp_attributes(jl_code_info_t *src) JL_CANSAFEPOINT;
++jl_value_t *jl_interpret_concrete_call(jl_value_t *f, jl_value_t **args, uint32_t nargs, jl_method_instance_t *mi,
++                                       jl_concrete_extent_t *ext, int *why) JL_CANSAFEPOINT;
++// a call that has no compiled code is made while inference evaluates a call concretely
++STATIC_INLINE int jl_in_concrete_eval(jl_ptls_t ptls) JL_NOTSAFEPOINT
++{
++    return ptls->in_pure_callback == 2 && !ptls->in_finalizer;
++}
++// one statement of a frame that the interpreter runs for a concrete evaluation
++STATIC_INLINE void jl_concrete_tick(jl_concrete_extent_t *ext) JL_CANSAFEPOINT
++{
++    if (ext->budget == 0)
++        jl_concrete_budget_exceeded(ext);
++    else
++        ext->budget--;
++}
++
+ jl_code_info_t *jl_new_code_info_from_ir(jl_expr_t *ast) JL_CANSAFEPOINT;
+ JL_DLLEXPORT jl_code_info_t *jl_new_code_info_uninit(void) JL_CANSAFEPOINT;
+ JL_DLLEXPORT void jl_resolve_definition_effects_in_ir(jl_array_t *stmts, jl_module_t *m, jl_svec_t *sparam_vals, jl_value_t *binding_edge,
+diff --git a/src/julia_threads.h b/src/julia_threads.h
+index f158c414..e6f46953 100644
+--- a/src/julia_threads.h
++++ b/src/julia_threads.h
+@@ -201,6 +201,7 @@ typedef struct _jl_tls_states_t {
+     // statements is prohibited from certain
+     // callbacks (such as generated functions)
+     // as it may make compilation undecidable
++    // (2: in a call that inference evaluates concretely, see jl_call_in_world_total)
+     int16_t in_pure_callback;
+     int16_t in_finalizer;
+     int16_t disable_gc;
+@@ -296,6 +297,8 @@ typedef struct _jl_tls_states_t {
+     // currently-held locks, to be released when an exception is thrown
+     small_arraylist_t locks;
+     size_t engine_nqueued;
++    // the concrete evaluation that this thread runs (while in_pure_callback is 2)
++    struct _jl_concrete_extent_t *concrete_extent;
+ 
+     JULIA_DEBUG_SLEEPWAKE(
+         uint64_t uv_run_enter;
+diff --git a/src/toplevel.c b/src/toplevel.c
+index e7281c4d..d2c8ba7d 100644
+--- a/src/toplevel.c
++++ b/src/toplevel.c
+@@ -485,6 +485,16 @@ static void body_attributes(jl_array_t *body, int *has_ccall, int *has_defs, int
+     *forced_compile = jl_has_meta(body, jl_force_compile_sym);
+ }
+ 
++// What a method body needs of whatever runs it: 1 if the interpreter cannot run it (C calls,
++// or what it could run only after more preparation, or the body asks for the compiler),
++// 2 if it has a loop.
++int jl_code_interp_attributes(jl_code_info_t *src)
++{
++    int has_ccall = 0, has_defs = 0, has_loops = 0, needs_resolve = 0, forced_compile = 0;
++    body_attributes(src->code, &has_ccall, &has_defs, &has_loops, &needs_resolve, &forced_compile);
++    return ((has_ccall || needs_resolve || forced_compile) ? 1 : 0) | (has_loops ? 2 : 0);
++}
++
+ int jl_is_toplevel_only_expr(jl_value_t *e) JL_NOTSAFEPOINT
+ {
+     return jl_is_expr(e) &&

@@ -1,0 +1,391 @@
+diff --git a/src/staticdata.c b/src/staticdata.c
+index e0e87189..d3fe56a3 100644
+--- a/src/staticdata.c
++++ b/src/staticdata.c
+@@ -3892,6 +3892,172 @@ static uintptr_t jl_image_heap_offset(const jl_ji_header_t *h) JL_NOTSAFEPOINT
+     return h->payload_start & (jl_getallocationgranularity() - 1);
+ }
+ 
++// ---- PROTOTYPE (imgfaults): switches and counters for the experiment, not for upstream ----
++// JULIA_IMGFAULTS_PKG: how the pointer-containing part of a heap that must slide is obtained
++//   0 private file mapping, faulted page by page (as before)
++//   1 private file mapping + madvise(MADV_POPULATE_WRITE)
++//   2 anonymous memory + read()
++//   3 anonymous memory + MADV_HUGEPAGE + read()
++//   4 anonymous memory + MADV_POPULATE_WRITE + read()
++//   5 private file mapping made with MAP_POPULATE (works on old kernels)
++//   6 anonymous memory + MADV_NOHUGEPAGE + read()   (4 KiB faults, as on a kernel without mTHP)
++//   7 anonymous memory + MADV_NOHUGEPAGE + MADV_POPULATE_WRITE + read()
++//   8 anonymous + MADV_HUGEPAGE + MADV_POPULATE_WRITE + read(),
++//   9 anonymous + MADV_HUGEPAGE, read() in chunks and slide each chunk while it is in the CPU cache,
++//   10 file mapping, MADV_POPULATE_WRITE in chunks from the slide loop (each chunk slid while it is in the cache),
++//   11 as 9 with MADV_NOHUGEPAGE
++// JULIA_IMGFAULTS_CHUNK: chunk size in KiB for modes 9-11 (default 256)
++// JULIA_IMGFAULTS_SYS: the front of a heap at its preferred base, which startup writes
++//   0 as before, 1 MADV_POPULATE_WRITE, 2 anonymous + read(), 3 anonymous + MADV_HUGEPAGE + read(),
++//   4 anonymous + MADV_NOHUGEPAGE + read(), 5 anonymous + MADV_NOHUGEPAGE + MADV_POPULATE_WRITE + read()
++// JULIA_IMGFAULTS_SLIDES: 1 = do not read the slides section when the heap is at its preferred base
++// JULIA_IMGFAULTS_STATS: 1 = print counters at exit as "@@ name value" lines
++#ifdef _OS_LINUX_
++#ifndef MADV_POPULATE_WRITE
++#define MADV_POPULATE_WRITE 23 // Linux 5.14
++#endif
++#ifndef MADV_HUGEPAGE
++#define MADV_HUGEPAGE 14
++#endif
++#ifndef MADV_NOHUGEPAGE
++#define MADV_NOHUGEPAGE 15
++#endif
++enum { IMGF_MAP, IMGF_RELOC, IMGF_RESTORE, IMGF_SLIDE, IMGF_BIND, IMGF_NTIMERS };
++static uint64_t imgf_ns[IMGF_NTIMERS], imgf_flt[IMGF_NTIMERS];
++static uint64_t imgf_images, imgf_ptr_bytes, imgf_front_bytes, imgf_fail;
++static int imgf_cfg[5] = {-1, -1, -1, -1, -1};
++static const char *imgf_slid_heap; // a heap that was slid while it was read
++static long imgf_thread_minflt(void) JL_NOTSAFEPOINT
++{
++    struct rusage ru;
++    return getrusage(RUSAGE_THREAD, &ru) == 0 ? ru.ru_minflt : 0;
++}
++static void imgf_report(void)
++{
++    static const char *const names[IMGF_NTIMERS] = {"map", "reloc", "restore", "slide", "bind"};
++    struct rusage ru;
++    getrusage(RUSAGE_SELF, &ru);
++    for (int i = 0; i < IMGF_NTIMERS; i++) {
++        printf("@@ %s_ms %.3f\n", names[i], imgf_ns[i] / 1e6);
++        printf("@@ %s_minflt %llu\n", names[i], (unsigned long long)imgf_flt[i]);
++    }
++    printf("@@ images %llu\n@@ ptr_mb %.2f\n@@ front_mb %.2f\n@@ imgf_fail %llu\n", (unsigned long long)imgf_images,
++           imgf_ptr_bytes / 1048576.0, imgf_front_bytes / 1048576.0, (unsigned long long)imgf_fail);
++    printf("@@ minflt %ld\n@@ majflt %ld\n@@ utime_ms %.2f\n@@ stime_ms %.2f\n@@ maxrss_mb %.1f\n", ru.ru_minflt, ru.ru_majflt,
++           ru.ru_utime.tv_sec * 1e3 + ru.ru_utime.tv_usec / 1e3, ru.ru_stime.tv_sec * 1e3 + ru.ru_stime.tv_usec / 1e3,
++           ru.ru_maxrss / 1024.0);
++    FILE *f = fopen("/proc/self/smaps_rollup", "r");
++    if (f) {
++        char line[256];
++        while (fgets(line, sizeof line, f)) {
++            long kb;
++            char key[64];
++            if (sscanf(line, "%63[^:]: %ld kB", key, &kb) == 2 &&
++                (!strcmp(key, "AnonHugePages") || !strcmp(key, "Private_Dirty") || !strcmp(key, "Private_Clean") ||
++                 !strcmp(key, "Shared_Clean") || !strcmp(key, "Rss") || !strcmp(key, "Pss") || !strcmp(key, "Anonymous")))
++                printf("@@ %s_kb %ld\n", key, kb);
++        }
++        fclose(f);
++    }
++    fflush(stdout);
++}
++static int imgf_get(int which) JL_NOTSAFEPOINT
++{
++    static const char *const vars[5] = {"JULIA_IMGFAULTS_PKG", "JULIA_IMGFAULTS_SYS", "JULIA_IMGFAULTS_SLIDES", "JULIA_IMGFAULTS_STATS",
++                                        "JULIA_IMGFAULTS_CHUNK"};
++    static const int dflt[5] = {2, 1, 1, 0, 256};
++    if (imgf_cfg[which] < 0) {
++        const char *env = getenv(vars[which]);
++        imgf_cfg[which] = env && env[0] ? atoi(env) : dflt[which];
++        if (which == 3 && imgf_cfg[which])
++            atexit(imgf_report);
++    }
++    return imgf_cfg[which];
++}
++#define IMGF_BEGIN() uint64_t imgf_t0 = jl_hrtime(); long imgf_f0 = imgf_get(3) ? imgf_thread_minflt() : 0
++#define IMGF_END(which) do { \
++        imgf_ns[which] += jl_hrtime() - imgf_t0; \
++        if (imgf_get(3)) imgf_flt[which] += imgf_thread_minflt() - imgf_f0; \
++    } while (0)
++
++// Replace the first `n` bytes of the file mapping at `p` with anonymous memory, to be filled
++// by read().  Returns 0 (with the file mapping in place) if that is not possible.
++static int imgf_anon_front(char *p, size_t n, int fd, int64_t file_off, int hugepage, int populate) JL_NOTSAFEPOINT
++{
++    char *q = (char *)mmap(p, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
++    if (q != p) {
++        imgf_fail++;
++        // put the file mapping back
++        q = (char *)mmap(p, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, fd, file_off);
++        if (q != p)
++            jl_image_fatal("Failed to map the heap of an image file.");
++        return 0;
++    }
++    if (hugepage > 0 && madvise(p, n, MADV_HUGEPAGE) != 0)
++        imgf_fail++;
++    if (hugepage < 0 && madvise(p, n, MADV_NOHUGEPAGE) != 0)
++        imgf_fail++;
++    if (populate && madvise(p, n, MADV_POPULATE_WRITE) != 0)
++        imgf_fail++;
++    return 1;
++}
++
++// The size of the front of the heap that holds the CodeInstances with native code.  The
++// loader stores a code pointer into each, so every page of it is written during startup.
++static size_t imgf_native_front(const jl_ji_header_t *h, const char *loader) JL_NOTSAFEPOINT
++{
++    const uintptr_t *offsets = (const uintptr_t*)(loader + (h->fptrs.offset - h->heap_size));
++    size_t n = h->fptrs.size / sizeof(uintptr_t), last = 0, nci = 0;
++    for (size_t i = 0; i < n; i++) {
++        size_t o = offsets[i] & ~(uintptr_t)1; // FPTR_INVOKE
++        if (o > last)
++            last = o;
++        nci += offsets[i] != 0;
++    }
++    if (last == 0 || last >= h->pointer_free_offset)
++        return 0;
++    size_t front = last + sizeof(jl_code_instance_t);
++    // the writer puts these objects first; do not populate a range they only sparsely fill
++    if (nci / 2 * sizeof(jl_code_instance_t) * 8 < front)
++        return 0;
++    return front;
++}
++
++// Slide the heap words that the u64s [g0, g1) of a slides bitmap cover.
++static void imgf_slide_groups(uintptr_t *words, uintptr_t slide, const char *sec, size_t g0, size_t g1) JL_NOTSAFEPOINT
++{
++    for (size_t g = g0; g < g1; g++) {
++        for (uint64_t bits = jl_load_unaligned_i64(sec + g * sizeof(uint64_t)); bits; bits &= bits - 1)
++            words[g * 64 + jl_lowest_bit(bits)] += slide;
++    }
++}
++
++// Slide a heap in a file mapping chunk by chunk: get the private pages of a chunk in one
++// call, then slide the chunk while it is still in the CPU cache.
++static void imgf_populate_slide(char *heap, size_t pointer_free_offset, uintptr_t slide, const char *sec, size_t nwords) JL_NOTSAFEPOINT
++{
++    const size_t group = 64 * sizeof(void*);
++    size_t step = ((size_t)imgf_get(4) << 10) / group, page = jl_getpagesize();
++    char *lim = (char*)LLT_ALIGN((uintptr_t)heap + pointer_free_offset, page);
++    int populate = 1;
++    if (step == 0)
++        step = 1;
++    for (size_t g = 0; g < nwords; g += step) {
++        size_t g1 = g + step < nwords ? g + step : nwords;
++        char *a = (char*)((uintptr_t)(heap + g * group) & ~(uintptr_t)(page - 1));
++        char *b = (char*)LLT_ALIGN((uintptr_t)(heap + g1 * group), page);
++        if (b > lim)
++            b = lim;
++        if (populate && b > a && madvise(a, b - a, MADV_POPULATE_WRITE) != 0) {
++            imgf_fail++;
++            populate = 0; // an old kernel: the pages are faulted one by one as before
++        }
++        imgf_slide_groups((uintptr_t*)heap, slide, sec, g, g1);
++    }
++}
++#endif
++// ---- end of prototype switches ----
++
+ #ifndef _OS_WINDOWS_
+ // Returns NULL if we failed to mmap at `addr`. If we are trying to mmap on top
+ // of an existing reservation, set `reserved=1`.
+@@ -3930,12 +4096,19 @@ static int jl_image_read_ji(ios_t *s, jl_image_buf_t *image, int map) JL_NOTSAFE
+     image->heap_size = h.heap_size;
+     int64_t loader_off = h.payload_start + h.heap_size,
+             payload_end = h.payload_start + h.payload_size;
++    // the mapping of the heap, and how much of its start is anonymous memory still to be read
++    char *p = NULL;
++    int64_t file_off = 0;
++    size_t heap_read = 0;
++    int at_base = 0, chunk_slide = 0;
++#ifdef _OS_LINUX_
++    IMGF_BEGIN();
++#endif
+     if (map) {
+         size_t heap_offset = jl_image_heap_offset(&h);
+         uintptr_t addr = h.preferred_base - heap_offset;
+-        int64_t file_off = h.payload_start - heap_offset;
++        file_off = h.payload_start - heap_offset;
+         size_t size = loader_off - file_off;
+-        char *p = NULL;
+ #ifdef _OS_WINDOWS_
+         HANDLE fmap = CreateFileMapping((HANDLE)_get_osfhandle(s->fd), NULL, PAGE_WRITECOPY, 0, 0, NULL);
+         if (fmap) {
+@@ -3946,8 +4119,10 @@ static int jl_image_read_ji(ios_t *s, jl_image_buf_t *image, int map) JL_NOTSAFE
+             CloseHandle(fmap);
+         }
+ #else
+-        if (jl_image_should_map(&h))
++        if (jl_image_should_map(&h)) {
+             p = jl_image_mmap_at(addr, size, s->fd, file_off, 0);
++            at_base = p != NULL;
++        }
+         if (!p && (h.flags & JI_FLAG_INCREMENTAL)) {
+             char *range_addr = pkgimage_range_alloc(size);
+             if (range_addr)
+@@ -3962,6 +4137,36 @@ static int jl_image_read_ji(ios_t *s, jl_image_buf_t *image, int map) JL_NOTSAFE
+         if (!p)
+             jl_image_fatal("Failed to map the heap of an image file.");
+         image->heap = p + heap_offset;
++#ifdef _OS_LINUX_
++        // PROTOTYPE: a heap that is not at its preferred base is slid, which writes every
++        // page of its pointer-containing part
++        size_t ptr_size = LLT_ALIGN(heap_offset + h.pointer_free_offset, jl_getpagesize());
++        if (ptr_size > size)
++            ptr_size = size;
++        int mode = imgf_get(0);
++        if (!at_base && ptr_size != 0 && mode != 0) {
++            imgf_ptr_bytes += ptr_size;
++            if (mode == 1) {
++                if (madvise(p, ptr_size, MADV_POPULATE_WRITE) != 0)
++                    imgf_fail++;
++            }
++            else if (mode == 5) {
++                char *q = (char *)mmap(p, ptr_size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED | MAP_POPULATE, s->fd, file_off);
++                if (q != p)
++                    jl_image_fatal("Failed to map the heap of an image file.");
++            }
++            else if (mode == 10) {
++                // the slide loop populates
++            }
++            else if (imgf_anon_front(p, ptr_size, s->fd, file_off,
++                                     (mode == 3 || mode == 8 || mode == 9) ? 1 : (mode == 6 || mode == 7 || mode == 11) ? -1 : 0,
++                                     mode == 4 || mode == 7 || mode == 8)) {
++                heap_read = ptr_size;
++                chunk_slide = mode == 9 || mode == 11;
++            }
++        }
++        imgf_images++;
++#endif
+     }
+     // read the file, leaving out the heap if it is mapped
+     size_t size = payload_end - (map ? image->heap_size : 0);
+@@ -3969,14 +4174,86 @@ static int jl_image_read_ji(ios_t *s, jl_image_buf_t *image, int map) JL_NOTSAFE
+     ios_seek(s, 0);
+     ios_bufmode(s, bm_none);
+     int ok = ios_readall(s, buf, h.payload_start) == (size_t)h.payload_start;
++    // the loader does not use the slides of a heap at its preferred base
++    int64_t skip_off = 0, skip_size = 0;
++#ifdef _OS_LINUX_
++    if (at_base && imgf_get(2)) {
++        skip_off = h.slides.offset - h.heap_size;
++        skip_size = h.slides.size;
++    }
++#endif
++    char *loader = buf + h.payload_start;
++    size_t loader_size = size - h.payload_start;
+     ios_seek(s, map ? loader_off : h.payload_start);
+-    ok = ok && ios_readall(s, buf + h.payload_start, size - h.payload_start) == size - h.payload_start;
++    if (skip_size == 0) {
++        ok = ok && ios_readall(s, loader, loader_size) == loader_size;
++    }
++    else {
++        ok = ok && ios_readall(s, loader, skip_off) == (size_t)skip_off;
++        ios_seek(s, loader_off + skip_off + skip_size);
++        size_t rest = loader_size - skip_off - skip_size;
++        ok = ok && ios_readall(s, loader + skip_off + skip_size, rest) == rest;
++    }
++#ifdef _OS_LINUX_
++    if (ok && at_base && imgf_get(1) != 0) {
++        // PROTOTYPE: startup writes every page of the front of the heap; get them in one go
++        size_t heap_offset = jl_image_heap_offset(&h);
++        size_t front = imgf_native_front(&h, loader);
++        if (front != 0) {
++            front = LLT_ALIGN(heap_offset + front, jl_getpagesize());
++            imgf_front_bytes += front;
++            int mode = imgf_get(1);
++            if (mode == 1) {
++                if (madvise(p, front, MADV_POPULATE_WRITE) != 0)
++                    imgf_fail++;
++            }
++            else if (imgf_anon_front(p, front, s->fd, file_off, mode == 3 ? 1 : mode >= 4 ? -1 : 0, mode == 5)) {
++                heap_read = front;
++            }
++        }
++    }
++#endif
++    if (heap_read != 0) {
++        ios_seek(s, file_off);
++#ifdef _OS_LINUX_
++        size_t nwords = bitmap_nwords(h.pointer_free_offset);
++        uintptr_t slide = (uintptr_t)image->heap - h.preferred_base;
++        if (ok && chunk_slide && slide != 0 && relocs_is_bitmap(h.slides.size, nwords)) {
++            // PROTOTYPE: read the heap in chunks and slide each chunk while it is in the CPU cache
++            const size_t group = 64 * sizeof(void*);
++            const char *sec = loader + (h.slides.offset - h.heap_size);
++            uintptr_t *words = (uintptr_t*)image->heap;
++            size_t heap_offset = jl_image_heap_offset(&h), chunk = (size_t)imgf_get(4) << 10, done = 0, g = 0;
++            if (chunk == 0)
++                chunk = heap_read;
++            while (ok && done < heap_read) {
++                size_t n = heap_read - done < chunk ? heap_read - done : chunk;
++                ok = ios_readall(s, p + done, n) == n;
++                done += n;
++                size_t g1 = done > heap_offset ? (done - heap_offset) / group : 0;
++                if (g1 > nwords)
++                    g1 = nwords;
++                if (ok)
++                    imgf_slide_groups(words, slide, sec, g, g1);
++                g = g1;
++            }
++            if (ok)
++                imgf_slide_groups(words, slide, sec, g, nwords);
++            imgf_slid_heap = image->heap;
++        }
++        else
++#endif
++        ok = ok && ios_readall(s, p, heap_read) == heap_read;
++    }
+     if (!ok)
+         jl_image_fatal("Failed to read an image file: it is truncated or unreadable.");
+     image->data = buf;
+     image->header = (const jl_ji_header_t*)buf;
+     if (map)
+         image->loader = buf + h.payload_start;
++#ifdef _OS_LINUX_
++    IMGF_END(IMGF_MAP);
++#endif
+     return 1;
+ }
+ 
+@@ -4329,6 +4606,9 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
+     jl_task_t *ct = jl_current_task;
+     int en = jl_gc_enable(0);
+     jl_loader_state s = {0};
++#ifdef _OS_LINUX_
++    IMGF_BEGIN();
++#endif
+ 
+     if (jl_options.use_sysimage_native_code != JL_OPTIONS_USE_SYSIMAGE_NATIVE_CODE_YES || IMAGE_NATIVE_CODE_TAINTED) {
+         memset(&image->fptrs, 0, sizeof(image->fptrs));
+@@ -4403,8 +4683,34 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
+         }
+     }
+ 
++#ifdef _OS_LINUX_
++    {
++        uint64_t t0 = jl_hrtime();
++        long f0 = imgf_get(3) ? imgf_thread_minflt() : 0;
++        if (imgf_slid_heap == image_base)
++            imgf_slid_heap = NULL; // slid while it was read
++        else if (imgf_get(0) == 10 && s.slide != 0 && relocs_is_bitmap(h->slides.size, nwords))
++            imgf_populate_slide(image_base, h->pointer_free_offset, s.slide, image_section(buf, h->slides), nwords);
++        else
++            jl_apply_slides((uintptr_t*)image_base, s.slide, image_section(buf, h->slides), h->slides.size, nwords);
++        uint64_t t1 = jl_hrtime();
++        long f1 = imgf_get(3) ? imgf_thread_minflt() : 0;
++        jl_apply_binds(&s, (uintptr_t*)image_base, image_section(buf, h->binds), h->binds.size, nwords);
++        uint64_t t2 = jl_hrtime();
++        imgf_ns[IMGF_SLIDE] += t1 - t0;
++        imgf_ns[IMGF_BIND] += t2 - t1;
++        imgf_ns[IMGF_RELOC] += t2 - t0;
++        if (imgf_get(3)) {
++            long f2 = imgf_thread_minflt();
++            imgf_flt[IMGF_SLIDE] += f1 - f0;
++            imgf_flt[IMGF_BIND] += f2 - f1;
++            imgf_flt[IMGF_RELOC] += f2 - f0;
++        }
++    }
++#else
+     jl_apply_slides((uintptr_t*)image_base, s.slide, image_section(buf, h->slides), h->slides.size, nwords);
+     jl_apply_binds(&s, (uintptr_t*)image_base, image_section(buf, h->binds), h->binds.size, nwords);
++#endif
+ 
+     // step 3: get references to special values
+     jl_apply_relocs(&s, (reloc_t*)(image_section(buf, h->specials)), h->specials.size / sizeof(reloc_t));
+@@ -4635,6 +4941,9 @@ static void jl_restore_system_image_from_stream_(const jl_image_buf_t *buf, jl_i
+     jl_timing_counter_inc(JL_TIMING_COUNTER_ImageSize, sizeof_sysimg);
+ 
+     jl_gc_enable(en);
++#ifdef _OS_LINUX_
++    IMGF_END(IMGF_RESTORE);
++#endif
+ }
+ 
+ static void jl_validate_cache_file(const jl_image_buf_t *buf, jl_array_t *depmods, const char *pkgname) JL_CANSAFEPOINT

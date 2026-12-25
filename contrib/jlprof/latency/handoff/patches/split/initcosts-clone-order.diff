@@ -1,0 +1,41 @@
+diff --git a/src/processor.cpp b/src/processor.cpp
+index 3c1a79a..da49f83 100644
+--- a/src/processor.cpp
++++ b/src/processor.cpp
+@@ -197,15 +197,29 @@ static inline jl_image_t load_sysimg_target(jl_image_buf_t image, F &&callback,
+ 
+     if (!clones.empty()) {
+         assert(!fvars.empty());
+-        std::sort(clones.begin(), clones.end(),
+-            [](const std::pair<uint32_t, const void*> &a, const std::pair<uint32_t, const void*> &b) {
+-                return (a.first & jl_sysimg_val_mask) < (b.first & jl_sysimg_val_mask);
+-        });
++        // The clones have to be in the order of their function index. A function
++        // has at most one clone, so the place of each is the number of cloned
++        // functions before it: count them in a bitmap, which costs far less at
++        // every startup than sorting the clones of a system image.
++        size_t nwords = (fvars.size() + 63) / 64;
++        std::vector<uint64_t> cloned(nwords);
++        for (auto &clone : clones) {
++            uint32_t idx = clone.first & jl_sysimg_val_mask;
++            assert(idx < fvars.size());
++            assert(!(cloned[idx / 64] & ((uint64_t)1 << (idx % 64))) && "Function cloned twice!");
++            cloned[idx / 64] |= (uint64_t)1 << (idx % 64);
++        }
++        std::vector<uint32_t> nbefore(nwords);
++        for (size_t i = 1; i < nwords; i++)
++            nbefore[i] = nbefore[i - 1] + __builtin_popcountll(cloned[i - 1]);
+         auto clone_ptrs = (void**) malloc(sizeof(void*) * clones.size());
+         auto clone_idxs = (uint32_t *) malloc(sizeof(uint32_t) * clones.size());
+-        for (size_t i = 0; i < clones.size(); i++) {
+-            clone_idxs[i] = clones[i].first;
+-            clone_ptrs[i] = clones[i].second;
++        for (auto &clone : clones) {
++            uint32_t idx = clone.first & jl_sysimg_val_mask;
++            uint64_t below = cloned[idx / 64] & (((uint64_t)1 << (idx % 64)) - 1);
++            size_t i = nbefore[idx / 64] + __builtin_popcountll(below);
++            clone_idxs[i] = clone.first;
++            clone_ptrs[i] = clone.second;
+         }
+         res.fptrs.clone_idxs = clone_idxs;
+         res.fptrs.clone_ptrs = clone_ptrs;

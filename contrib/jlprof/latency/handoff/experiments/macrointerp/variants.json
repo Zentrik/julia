@@ -1,0 +1,38 @@
+{
+ "base": {
+  "julia": "/opt/jl/build/usr/bin/julia",
+  "pc": "/opt/jl/pc/macrointerp/a"
+ },
+ "macrointerp": {
+  "julia": "/opt/jl/wt/macrointerp/usr/bin/julia",
+  "pc": "/opt/jl/pc/macrointerp/b"
+ },
+ "mi_off": {
+  "julia": "/opt/jl/wt/macrointerp/usr/bin/julia",
+  "pc": "/opt/jl/pc/macrointerp/c",
+  "env": {
+   "JULIA_MACRO_INTERP": "0"
+  }
+ },
+ "mi_all": {
+  "julia": "/opt/jl/wt/macrointerp/usr/bin/julia",
+  "pc": "/opt/jl/pc/macrointerp/d",
+  "env": {
+   "JULIA_MACRO_INTERP": "1"
+  }
+ },
+ "mi_noloop": {
+  "julia": "/opt/jl/wt/macrointerp/usr/bin/julia",
+  "pc": "/opt/jl/pc/macrointerp/e",
+  "env": {
+   "JULIA_MACRO_INTERP": "2"
+  }
+ },
+ "mi_stats": {
+  "julia": "/opt/jl/wt/macrointerp/usr/bin/julia",
+  "pc": "/opt/jl/pc/macrointerp/f",
+  "env": {
+   "JULIA_MACRO_INTERP_STATS": "/tmp/claude-0/s/846713419066/scratchpad/proto/macrointerp/out/stats_precompile.txt"
+  }
+ }
+}

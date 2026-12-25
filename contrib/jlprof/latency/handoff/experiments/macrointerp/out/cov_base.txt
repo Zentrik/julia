@@ -1,0 +1,13 @@
+        1 macro cm(x, flag=false)
+        1     y = x
+        1     if flag
+        1         y = :(1 + $x)
+        -     end
+        1     for i in 1:2
+        1         y = :($y + $i)
+        -     end
+        1     return esc(y)
+        - end
+        1 f(a) = @cm a
+        1 g(a) = @cm a true
+        1 println(f(1), " ", g(1))

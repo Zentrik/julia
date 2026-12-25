@@ -1,0 +1,271 @@
+rounds recorded: 9; total time 70s; first label is the reference
+-- wall
+  mb         median       0.7344  min       0.7009  max       0.7910  n=9
+  p0         median       0.7682  min       0.7249  max       0.7887  n=9   paired diff median    +0.0252 [-0.0069, +0.0415]  =   +3.4% [-0.9, +5.7]
+  p1         median       0.7360  min       0.7202  max       0.8526  n=9   paired diff median    +0.0032 [-0.0263, +0.0411]  =   +0.4% [-3.6, +5.6]
+  p2         median       0.7494  min       0.7055  max       0.8208  n=9   paired diff median    +0.0277 [-0.0217, +0.0798]  =   +3.8% [-3.0, +10.9]
+  p3         median       0.7477  min       0.6926  max       0.8436  n=9   paired diff median    -0.0054 [-0.0387, +0.0227]  =   -0.7% [-5.3, +3.1]
+  p4         median       0.7350  min       0.6675  max       0.8004  n=9   paired diff median    +0.0015 [-0.0416, +0.0172]  =   +0.2% [-5.7, +2.3]
+  p5         median       0.7472  min       0.6915  max       0.8349  n=9   paired diff median    +0.0181 [-0.0275, +0.0385]  =   +2.5% [-3.7, +5.2]
+  p6         median       0.7394  min       0.7211  max       0.7880  n=9   paired diff median    +0.0030 [-0.0121, +0.0226]  =   +0.4% [-1.6, +3.1]
+  p7         median       0.7484  min       0.7218  max       0.7794  n=9   paired diff median    +0.0128 [+0.0029, +0.0424]  =   +1.7% [+0.4, +5.8]
+-- user
+  mb         median       0.5659  min       0.5191  max       0.5830  n=9
+  p0         median       0.5821  min       0.5015  max       0.6073  n=9   paired diff median    +0.0122 [-0.0314, +0.0611]  =   +2.2% [-5.5, +10.8]
+  p1         median       0.5822  min       0.5067  max       0.6922  n=9   paired diff median    +0.0175 [-0.0289, +0.0352]  =   +3.1% [-5.1, +6.2]
+  p2         median       0.5838  min       0.5287  max       0.6363  n=9   paired diff median    +0.0179 [-0.0173, +0.0829]  =   +3.2% [-3.1, +14.7]
+  p3         median       0.5516  min       0.5200  max       0.6738  n=9   paired diff median    -0.0155 [-0.0413, +0.0187]  =   -2.7% [-7.3, +3.3]
+  p4         median       0.5459  min       0.5208  max       0.5829  n=9   paired diff median    -0.0142 [-0.0311, +0.0136]  =   -2.5% [-5.5, +2.4]
+  p5         median       0.5564  min       0.4940  max       0.6312  n=9   paired diff median    +0.0042 [-0.0342, +0.0482]  =   +0.7% [-6.0, +8.5]
+  p6         median       0.5601  min       0.5016  max       0.5855  n=9   paired diff median    -0.0076 [-0.0348, +0.0234]  =   -1.4% [-6.1, +4.1]
+  p7         median       0.5665  min       0.5118  max       0.5761  n=9   paired diff median    +0.0033 [-0.0189, +0.0045]  =   +0.6% [-3.3, +0.8]
+-- sys
+  mb         median       0.1525  min       0.1158  max       0.1762  n=9
+  p0         median       0.1395  min       0.1138  max       0.1934  n=9   paired diff median    -0.0237 [-0.0318, +0.0327]  =  -15.6% [-20.9, +21.5]
+  p1         median       0.1345  min       0.1116  max       0.1682  n=9   paired diff median    -0.0253 [-0.0286, +0.0124]  =  -16.6% [-18.8, +8.1]
+  p2         median       0.1426  min       0.1122  max       0.1917  n=9   paired diff median    -0.0095 [-0.0352, +0.0270]  =   -6.2% [-23.1, +17.7]
+  p3         median       0.1395  min       0.1243  max       0.1611  n=9   paired diff median    -0.0054 [-0.0303, +0.0119]  =   -3.5% [-19.9, +7.8]
+  p4         median       0.1496  min       0.1080  max       0.1953  n=9   paired diff median    +0.0045 [-0.0078, +0.0152]  =   +2.9% [-5.1, +10.0]
+  p5         median       0.1555  min       0.1218  max       0.1673  n=9   paired diff median    -0.0061 [-0.0144, +0.0131]  =   -4.0% [-9.4, +8.6]
+  p6         median       0.1609  min       0.1032  max       0.1881  n=9   paired diff median    +0.0122 [+0.0004, +0.0406]  =   +8.0% [+0.2, +26.6]
+  p7         median       0.1603  min       0.1451  max       0.1740  n=9   paired diff median    +0.0058 [-0.0114, +0.0323]  =   +3.8% [-7.5, +21.2]
+-- cpu
+  mb         median       0.7083  min       0.6806  max       0.7471  n=9
+  p0         median       0.7208  min       0.6851  max       0.7471  n=9   paired diff median    +0.0077 [-0.0077, +0.0230]  =   +1.1% [-1.1, +3.2]
+  p1         median       0.7005  min       0.6749  max       0.8294  n=9   paired diff median    +0.0001 [-0.0201, +0.0086]  =   +0.0% [-2.8, +1.2]
+  p2         median       0.7142  min       0.6715  max       0.8029  n=9   paired diff median    -0.0005 [-0.0273, +0.0672]  =   -0.1% [-3.9, +9.5]
+  p3         median       0.7014  min       0.6548  max       0.8050  n=9   paired diff median    -0.0214 [-0.0380, +0.0068]  =   -3.0% [-5.4, +1.0]
+  p4         median       0.6980  min       0.6539  max       0.7722  n=9   paired diff median    -0.0166 [-0.0388, +0.0246]  =   -2.3% [-5.5, +3.5]
+  p5         median       0.6994  min       0.6613  max       0.7934  n=9   paired diff median    -0.0030 [-0.0314, +0.0389]  =   -0.4% [-4.4, +5.5]
+  p6         median       0.7087  min       0.6741  max       0.7516  n=9   paired diff median    +0.0037 [-0.0259, +0.0172]  =   +0.5% [-3.7, +2.4]
+  p7         median       0.7183  min       0.6858  max       0.7399  n=9   paired diff median    +0.0082 [-0.0070, +0.0181]  =   +1.2% [-1.0, +2.6]
+-- minflt
+  mb         median   48018.0000  min   47650.0000  max   48042.0000  n=9
+  p0         median   46959.0000  min   46899.0000  max   47013.0000  n=9   paired diff median -1012.0000 [-1091.0000, -732.0000]  =   -2.1% [-2.3, -1.5]
+  p1         median   46884.0000  min   46762.0000  max   46935.0000  n=9   paired diff median -1090.0000 [-1140.0000, -830.0000]  =   -2.3% [-2.4, -1.7]
+  p2         median   33744.0000  min   33670.0000  max   33825.0000  n=9   paired diff median -14236.0000 [-14347.0000, -13897.0000]  =  -29.6% [-29.9, -28.9]
+  p3         median   31310.0000  min   31041.0000  max   31338.0000  n=9   paired diff median -16687.0000 [-16803.0000, -16389.0000]  =  -34.8% [-35.0, -34.1]
+  p4         median   33757.0000  min   33609.0000  max   33800.0000  n=9   paired diff median -14218.0000 [-14332.0000, -13958.0000]  =  -29.6% [-29.8, -29.1]
+  p5         median   46939.0000  min   46889.0000  max   46983.0000  n=9   paired diff median -1079.0000 [-1104.0000, -737.0000]  =   -2.2% [-2.3, -1.5]
+  p6         median   46925.0000  min   46843.0000  max   46972.0000  n=9   paired diff median -1059.0000 [-1117.0000, -854.0000]  =   -2.2% [-2.3, -1.8]
+  p7         median   46929.0000  min   46888.0000  max   46960.0000  n=9   paired diff median -1074.0000 [-1113.0000, -818.0000]  =   -2.2% [-2.3, -1.7]
+-- majflt
+  mb         median       0.0000  min       0.0000  max       0.0000  n=9
+  p0         median       0.0000  min       0.0000  max       0.0000  n=9
+  p1         median       0.0000  min       0.0000  max       0.0000  n=9
+  p2         median       0.0000  min       0.0000  max       0.0000  n=9
+  p3         median       0.0000  min       0.0000  max       0.0000  n=9
+  p4         median       0.0000  min       0.0000  max       0.0000  n=9
+  p5         median       0.0000  min       0.0000  max       0.0000  n=9
+  p6         median       0.0000  min       0.0000  max       0.0000  n=9
+  p7         median       0.0000  min       0.0000  max       0.0000  n=9
+-- maxrss_mb
+  mb         median     411.5391  min     409.7773  max     411.8711  n=9
+  p0         median     407.4000  min     407.3000  max     409.3000  n=9   paired diff median    -4.0914 [-4.5555, -2.2773]  =   -1.0% [-1.1, -0.6]
+  p1         median     407.4000  min     407.2000  max     408.4000  n=9   paired diff median    -3.9492 [-4.3711, -2.7930]  =   -1.0% [-1.1, -0.7]
+  p2         median     407.2000  min     407.1000  max     407.3000  n=9   paired diff median    -4.4391 [-4.5602, -2.6516]  =   -1.1% [-1.1, -0.6]
+  p3         median     407.3000  min     407.0000  max     409.1000  n=9   paired diff median    -4.1391 [-4.4711, -2.5516]  =   -1.0% [-1.1, -0.6]
+  p4         median     407.2000  min     406.9000  max     409.1000  n=9   paired diff median    -4.2492 [-4.6555, -2.4773]  =   -1.0% [-1.1, -0.6]
+  p5         median     407.4000  min     407.1000  max     407.5000  n=9   paired diff median    -4.2602 [-4.4391, -2.3773]  =   -1.0% [-1.1, -0.6]
+  p6         median     407.2000  min     406.9000  max     407.8000  n=9   paired diff median    -4.3391 [-4.3602, -2.9516]  =   -1.1% [-1.1, -0.7]
+  p7         median     407.3000  min     407.2000  max     407.6000  n=9   paired diff median    -4.1391 [-4.5555, -2.4773]  =   -1.0% [-1.1, -0.6]
+-- inblock
+  mb         median       0.0000  min       0.0000  max       0.0000  n=9
+  p0         median       0.0000  min       0.0000  max       0.0000  n=9
+  p1         median       0.0000  min       0.0000  max       0.0000  n=9
+  p2         median       0.0000  min       0.0000  max       0.0000  n=9
+  p3         median       0.0000  min       0.0000  max       0.0000  n=9
+  p4         median       0.0000  min       0.0000  max       0.0000  n=9
+  p5         median       0.0000  min       0.0000  max       0.0000  n=9
+  p6         median       0.0000  min       0.0000  max       0.0000  n=9
+  p7         median       0.0000  min       0.0000  max       0.0000  n=9
+-- map_ms
+  mb         (no data)
+  p0         median       5.1000  min       4.7800  max       5.5090  n=9
+  p1         median      31.9960  min      29.9410  max      34.1150  n=9
+  p2         median      31.9290  min      29.9230  max      36.9550  n=9
+  p3         median      30.7140  min      28.4880  max      34.4410  n=9
+  p4         median      32.8390  min      31.7640  max      41.2180  n=9
+  p5         median      32.3420  min      30.3440  max      37.9650  n=9
+  p6         median      40.9390  min      39.7200  max      43.9280  n=9
+  p7         median      37.3380  min      36.9660  max      40.5680  n=9
+-- map_minflt
+  mb         (no data)
+  p0         median     431.0000  min     424.0000  max     448.0000  n=9
+  p1         median   18837.0000  min   18824.0000  max   18847.0000  n=9
+  p2         median    5682.0000  min    5670.0000  max    5693.0000  n=9
+  p3         median    3211.0000  min    3196.0000  max    3218.0000  n=9
+  p4         median    5682.0000  min    5671.0000  max    5688.0000  n=9
+  p5         median   18835.0000  min   18822.0000  max   18856.0000  n=9
+  p6         median   18839.0000  min   18827.0000  max   18851.0000  n=9
+  p7         median   18842.0000  min   18823.0000  max   18853.0000  n=9
+-- reloc_ms
+  mb         (no data)
+  p0         median      52.1090  min      49.8010  max      53.6000  n=9
+  p1         median      21.4650  min      20.9430  max      25.9520  n=9
+  p2         median      20.7200  min      19.6830  max      23.4480  n=9
+  p3         median      20.3890  min      18.6610  max      22.4050  n=9
+  p4         median      16.4660  min      15.8890  max      18.1950  n=9
+  p5         median      21.7570  min      20.1620  max      23.8170  n=9
+  p6         median      21.1390  min      20.0810  max      21.9510  n=9
+  p7         median      17.3240  min      16.3040  max      18.3700  n=9
+-- reloc_minflt
+  mb         (no data)
+  p0         median   19864.0000  min   19859.0000  max   19872.0000  n=9
+  p1         median    1424.0000  min    1415.0000  max    1428.0000  n=9
+  p2         median    1424.0000  min    1416.0000  max    1432.0000  n=9
+  p3         median    1427.0000  min    1418.0000  max    1431.0000  n=9
+  p4         median    1422.0000  min    1416.0000  max    1427.0000  n=9
+  p5         median    1422.0000  min    1418.0000  max    1425.0000  n=9
+  p6         median    1419.0000  min    1412.0000  max    1428.0000  n=9
+  p7         median    1428.0000  min    1419.0000  max    1433.0000  n=9
+-- restore_ms
+  mb         (no data)
+  p0         median     192.5080  min     182.2580  max     195.9540  n=9
+  p1         median     159.9080  min     153.9190  max     190.3360  n=9
+  p2         median     161.7370  min     150.3220  max     175.0780  n=9
+  p3         median     159.7680  min     147.6920  max     180.8610  n=9
+  p4         median     152.1270  min     143.8180  max     168.2020  n=9
+  p5         median     158.9540  min     149.4560  max     186.0420  n=9
+  p6         median     157.6850  min     149.8060  max     166.3070  n=9
+  p7         median     156.5210  min     151.0960  max     163.7450  n=9
+-- restore_minflt
+  mb         (no data)
+  p0         median   27942.0000  min   27913.0000  max   27970.0000  n=9
+  p1         median    9505.0000  min    9395.0000  max    9523.0000  n=9
+  p2         median    9496.0000  min    9484.0000  max    9520.0000  n=9
+  p3         median    9503.0000  min    9411.0000  max    9526.0000  n=9
+  p4         median    9505.0000  min    9418.0000  max    9521.0000  n=9
+  p5         median    9506.0000  min    9496.0000  max    9514.0000  n=9
+  p6         median    9485.0000  min    9420.0000  max    9526.0000  n=9
+  p7         median    9506.0000  min    9485.0000  max    9540.0000  n=9
+-- images
+  mb         (no data)
+  p0         median     151.0000  min     151.0000  max     151.0000  n=9
+  p1         median     151.0000  min     151.0000  max     151.0000  n=9
+  p2         median     151.0000  min     151.0000  max     151.0000  n=9
+  p3         median     151.0000  min     151.0000  max     151.0000  n=9
+  p4         median     151.0000  min     151.0000  max     151.0000  n=9
+  p5         median     151.0000  min     151.0000  max     151.0000  n=9
+  p6         median     151.0000  min     151.0000  max     151.0000  n=9
+  p7         median     151.0000  min     151.0000  max     151.0000  n=9
+-- ptr_mb
+  mb         (no data)
+  p0         median       0.0000  min       0.0000  max       0.0000  n=9
+  p1         median      71.8700  min      71.8700  max      71.8700  n=9
+  p2         median      71.8700  min      71.8700  max      71.8700  n=9
+  p3         median      71.8700  min      71.8700  max      71.8700  n=9
+  p4         median      71.8700  min      71.8700  max      71.8700  n=9
+  p5         median      71.8700  min      71.8700  max      71.8700  n=9
+  p6         median      71.8700  min      71.8700  max      71.8700  n=9
+  p7         median      71.8700  min      71.8700  max      71.8700  n=9
+-- front_mb
+  mb         (no data)
+  p0         median       0.0000  min       0.0000  max       0.0000  n=9
+  p1         median       0.0000  min       0.0000  max       0.0000  n=9
+  p2         median       0.0000  min       0.0000  max       0.0000  n=9
+  p3         median       0.0000  min       0.0000  max       0.0000  n=9
+  p4         median       0.0000  min       0.0000  max       0.0000  n=9
+  p5         median       0.0000  min       0.0000  max       0.0000  n=9
+  p6         median       0.0000  min       0.0000  max       0.0000  n=9
+  p7         median       0.0000  min       0.0000  max       0.0000  n=9
+-- imgf_fail
+  mb         (no data)
+  p0         median       0.0000  min       0.0000  max       0.0000  n=9
+  p1         median       0.0000  min       0.0000  max       0.0000  n=9
+  p2         median       0.0000  min       0.0000  max       0.0000  n=9
+  p3         median       0.0000  min       0.0000  max       0.0000  n=9
+  p4         median       0.0000  min       0.0000  max       0.0000  n=9
+  p5         median       0.0000  min       0.0000  max       0.0000  n=9
+  p6         median       0.0000  min       0.0000  max       0.0000  n=9
+  p7         median       0.0000  min       0.0000  max       0.0000  n=9
+-- utime_ms
+  mb         (no data)
+  p0         median     579.9900  min     497.8700  max     601.0100  n=9
+  p1         median     576.6100  min     499.4700  max     690.2100  n=9
+  p2         median     578.5800  min     528.6600  max     636.2600  n=9
+  p3         median     551.5900  min     517.9300  max     669.6600  n=9
+  p4         median     543.4600  min     514.2700  max     582.9000  n=9
+  p5         median     554.6100  min     491.9800  max     627.9100  n=9
+  p6         median     554.6500  min     496.9500  max     580.4700  n=9
+  p7         median     561.1400  min     509.6800  max     571.6700  n=9
+-- stime_ms
+  mb         (no data)
+  p0         median     121.2300  min      92.6900  max     172.6600  n=9
+  p1         median     108.7300  min      88.5500  max     151.8400  n=9
+  p2         median     119.9700  min      88.6700  max     159.9200  n=9
+  p3         median     116.8700  min      96.2000  max     137.3000  n=9
+  p4         median     125.3500  min      87.9300  max     175.3000  n=9
+  p5         median     128.8700  min     104.5600  max     144.0000  n=9
+  p6         median     136.7500  min      84.6400  max     165.6600  n=9
+  p7         median     136.5400  min     124.1300  max     153.7000  n=9
+-- Rss_kb
+  mb         (no data)
+  p0         median  417508.0000  min  417344.0000  max  419376.0000  n=9
+  p1         median  417464.0000  min  417296.0000  max  418556.0000  n=9
+  p2         median  417256.0000  min  417156.0000  max  417516.0000  n=9
+  p3         median  417360.0000  min  417236.0000  max  419304.0000  n=9
+  p4         median  417276.0000  min  417140.0000  max  419276.0000  n=9
+  p5         median  417448.0000  min  417276.0000  max  417540.0000  n=9
+  p6         median  417284.0000  min  417132.0000  max  418072.0000  n=9
+  p7         median  417288.0000  min  417188.0000  max  417768.0000  n=9
+-- Pss_kb
+  mb         (no data)
+  p0         median  414685.0000  min  414512.0000  max  416544.0000  n=9
+  p1         median  414638.0000  min  414463.0000  max  415732.0000  n=9
+  p2         median  414428.0000  min  414321.0000  max  414724.0000  n=9
+  p3         median  414530.0000  min  414431.0000  max  416466.0000  n=9
+  p4         median  414473.0000  min  414306.0000  max  416485.0000  n=9
+  p5         median  414642.0000  min  414444.0000  max  414707.0000  n=9
+  p6         median  414497.0000  min  414301.0000  max  415230.0000  n=9
+  p7         median  414462.0000  min  414343.0000  max  414934.0000  n=9
+-- Shared_Clean_kb
+  mb         (no data)
+  p0         median    3380.0000  min    3324.0000  max    3388.0000  n=9
+  p1         median    3392.0000  min    3368.0000  max    3392.0000  n=9
+  p2         median    3380.0000  min    3340.0000  max    3392.0000  n=9
+  p3         median    3392.0000  min    3340.0000  max    3392.0000  n=9
+  p4         median    3368.0000  min    3332.0000  max    3392.0000  n=9
+  p5         median    3384.0000  min    3340.0000  max    3392.0000  n=9
+  p6         median    3392.0000  min    3332.0000  max    3392.0000  n=9
+  p7         median    3384.0000  min    3336.0000  max    3392.0000  n=9
+-- Private_Clean_kb
+  mb         (no data)
+  p0         median  205236.0000  min  205020.0000  max  205460.0000  n=9
+  p1         median  205160.0000  min  204936.0000  max  205320.0000  n=9
+  p2         median  205092.0000  min  204916.0000  max  205160.0000  n=9
+  p3         median  205108.0000  min  204876.0000  max  205284.0000  n=9
+  p4         median  205008.0000  min  204900.0000  max  205252.0000  n=9
+  p5         median  205196.0000  min  205108.0000  max  205336.0000  n=9
+  p6         median  205020.0000  min  204856.0000  max  205164.0000  n=9
+  p7         median  205036.0000  min  204884.0000  max  205228.0000  n=9
+-- Private_Dirty_kb
+  mb         (no data)
+  p0         median  208860.0000  min  208704.0000  max  210956.0000  n=9
+  p1         median  208860.0000  min  208744.0000  max  210000.0000  n=9
+  p2         median  208764.0000  min  208712.0000  max  209000.0000  n=9
+  p3         median  208884.0000  min  208768.0000  max  210780.0000  n=9
+  p4         median  208800.0000  min  208720.0000  max  210912.0000  n=9
+  p5         median  208856.0000  min  208748.0000  max  208924.0000  n=9
+  p6         median  208868.0000  min  208772.0000  max  209636.0000  n=9
+  p7         median  208928.0000  min  208756.0000  max  209132.0000  n=9
+-- Anonymous_kb
+  mb         (no data)
+  p0         median  208808.0000  min  208692.0000  max  210780.0000  n=9
+  p1         median  208796.0000  min  208684.0000  max  209988.0000  n=9
+  p2         median  208752.0000  min  208700.0000  max  208824.0000  n=9
+  p3         median  208792.0000  min  208692.0000  max  210768.0000  n=9
+  p4         median  208788.0000  min  208708.0000  max  210736.0000  n=9
+  p5         median  208748.0000  min  208712.0000  max  208844.0000  n=9
+  p6         median  208800.0000  min  208692.0000  max  209624.0000  n=9
+  p7         median  208796.0000  min  208744.0000  max  209120.0000  n=9
+-- AnonHugePages_kb
+  mb         (no data)
+  p0         median       0.0000  min       0.0000  max   14336.0000  n=9
+  p1         median       0.0000  min       0.0000  max   10240.0000  n=9
+  p2         median       0.0000  min       0.0000  max       0.0000  n=9
+  p3         median   38912.0000  min   38912.0000  max   53248.0000  n=9
+  p4         median       0.0000  min       0.0000  max   14336.0000  n=9
+  p5         median       0.0000  min       0.0000  max       0.0000  n=9
+  p6         median       0.0000  min       0.0000  max    6144.0000  n=9
+  p7         median       0.0000  min       0.0000  max    2048.0000  n=9

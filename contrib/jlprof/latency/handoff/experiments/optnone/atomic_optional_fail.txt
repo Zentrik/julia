@@ -1,0 +1,78 @@
+JIT session error: Symbols not found: [ julia.atomicmodify.i64.p11 ]
+Internal error: Lookup failed: Failed to materialize symbols: { (JuliaOJIT, { julia_f_0#0, jfptr_f_0#0 }) }
+
+[14645] signal 6 (-6): Aborted
+in expression starting at /tmp/claude-0/s/846713419066/scratchpad/proto/optnone/t_atomic2.jl:4
+pthread_kill at /lib/x86_64-linux-gnu/libc.so.6 (unknown line)
+gsignal at /lib/x86_64-linux-gnu/libc.so.6 (unknown line)
+abort at /lib/x86_64-linux-gnu/libc.so.6 (unknown line)
+operator() at /opt/jl/wt/optnone/src/jitlayers.cpp:2440:18 [inlined]
+operator() at /opt/jl/wt/optnone/usr/include/llvm/ADT/FunctionExtras.h:161:18 [inlined]
+_FUN at /opt/jl/wt/optnone/usr/include/llvm/ADT/FunctionExtras.h:156:15
+_ZN4llvm3orc23AsynchronousSymbolQuery12handleFailedENS_5ErrorE at /opt/jl/wt/optnone/usr/bin/../lib/libLLVM.so.23.1jl (unknown line)
+_ZN4llvm3orc16ExecutionSession15OL_notifyFailedERNS0_29MaterializationResponsibilityE.part.0 at /opt/jl/wt/optnone/usr/bin/../lib/libLLVM.so.23.1jl (unknown line)
+_ZZN4llvm6detail18UniqueFunctionBaseIvJNS_5ErrorEEEC4IZNS_7jitlink13JITLinkerBase22abandonAllocAndBailOutESt10unique_ptrIS6_St14default_deleteIS6_EES2_EUlS2_E_SB_EET_NS3_8CalledAsIT0_EEENUlPKS3_RS2_E_4_FUNESH_SI_ at /opt/jl/wt/optnone/usr/bin/../lib/libLLVM.so.23.1jl (unknown line)
+operator() at /opt/jl/wt/optnone/usr/include/llvm/ADT/FunctionExtras.h:258:44 [inlined]
+abandon at /opt/jl/wt/optnone/src/cgmemmgr.cpp:931:20
+_ZN4llvm7jitlink13JITLinkerBase22abandonAllocAndBailOutESt10unique_ptrIS1_St14default_deleteIS1_EENS_5ErrorE at /opt/jl/wt/optnone/usr/bin/../lib/libLLVM.so.23.1jl (unknown line)
+_ZN4llvm7jitlink13JITLinkerBase10linkPhase3ESt10unique_ptrIS1_St14default_deleteIS1_EENS_8ExpectedINS_8DenseMapINS_3orc15SymbolStringPtrENS8_17ExecutorSymbolDefENS_12DenseMapInfoIS9_vEENS_6detail12DenseMapPairIS9_SA_EEEEEE at /opt/jl/wt/optnone/usr/bin/../lib/libLLVM.so.23.1jl (unknown line)
+_ZZN4llvm7jitlink24createLookupContinuationIZNS0_13JITLinkerBase10linkPhase2ESt10unique_ptrIS2_St14default_deleteIS2_EENS_8ExpectedIS3_INS0_20JITLinkMemoryManager13InFlightAllocES4_IS9_EEEEEUlNS7_INS_8DenseMapINS_3orc15SymbolStringPtrENSE_17ExecutorSymbolDefENS_12DenseMapInfoISF_vEENS_6detail12DenseMapPairISF_SG_EEEEEEE_EES3_INS0_30JITLinkAsyncLookupContinuationES4_ISP_EET_EN4Impl3runESN_ at /opt/jl/wt/optnone/usr/bin/../lib/libLLVM.so.23.1jl (unknown line)
+_ZZN4llvm6detail18UniqueFunctionBaseIvJNS_8ExpectedINS_8DenseMapINS_3orc15SymbolStringPtrENS4_17ExecutorSymbolDefENS_12DenseMapInfoIS5_vEENS0_12DenseMapPairIS5_S6_EEEEEEEEC4IZNS4_21LinkGraphLinkingLayer10JITLinkCtx6lookupERKNS3_IS5_NS_7jitlink17SymbolLookupFlagsES8_NS9_IS5_SI_EEEESt10unique_ptrINSH_30JITLinkAsyncLookupContinuationESt14default_deleteISO_EEEUlSC_E0_SS_EET_NSD_8CalledAsIT0_EEENUlPKSD_RSC_E_4_FUNESY_SZ_ at /opt/jl/wt/optnone/usr/bin/../lib/libLLVM.so.23.1jl (unknown line)
+_ZN4llvm3orc23AsynchronousSymbolQuery12handleFailedENS_5ErrorE at /opt/jl/wt/optnone/usr/bin/../lib/libLLVM.so.23.1jl (unknown line)
+_ZN4llvm3orc25InProgressFullLookupState4failENS_5ErrorE at /opt/jl/wt/optnone/usr/bin/../lib/libLLVM.so.23.1jl (unknown line)
+_ZN4llvm3orc16ExecutionSession19OL_applyQueryPhase1ESt10unique_ptrINS0_21InProgressLookupStateESt14default_deleteIS3_EENS_5ErrorE at /opt/jl/wt/optnone/usr/bin/../lib/libLLVM.so.23.1jl (unknown line)
+_ZN4llvm3orc16ExecutionSession6lookupENS0_10LookupKindERKSt6vectorISt4pairIPNS0_8JITDylibENS0_19JITDylibLookupFlagsEESaIS8_EENS0_15SymbolLookupSetENS0_11SymbolStateENS_15unique_functionIFvNS_8ExpectedINS_8DenseMapINS0_15SymbolStringPtrENS0_17ExecutorSymbolDefENS_12DenseMapInfoISI_vEENS_6detail12DenseMapPairISI_SJ_EEEEEEEEESt8functionIFvRKNSH_IS6_NS_8DenseSetISI_SL_EENSK_IS6_vEENSN_IS6_SV_EEEEEE at /opt/jl/wt/optnone/usr/bin/../lib/libLLVM.so.23.1jl (unknown line)
+_ZN4llvm3orc21LinkGraphLinkingLayer10JITLinkCtx6lookupERKNS_8DenseMapINS0_15SymbolStringPtrENS_7jitlink17SymbolLookupFlagsENS_12DenseMapInfoIS4_vEENS_6detail12DenseMapPairIS4_S6_EEEESt10unique_ptrINS5_30JITLinkAsyncLookupContinuationESt14default_deleteISG_EE at /opt/jl/wt/optnone/usr/bin/../lib/libLLVM.so.23.1jl (unknown line)
+_ZN4llvm7jitlink13JITLinkerBase10linkPhase2ESt10unique_ptrIS1_St14default_deleteIS1_EENS_8ExpectedIS2_INS0_20JITLinkMemoryManager13InFlightAllocES3_IS8_EEEE at /opt/jl/wt/optnone/usr/bin/../lib/libLLVM.so.23.1jl (unknown line)
+_ZZN4llvm6detail18UniqueFunctionBaseIvJNS_8ExpectedISt10unique_ptrINS_7jitlink20JITLinkMemoryManager13InFlightAllocESt14default_deleteIS6_EEEEEEC4IZNS4_13JITLinkerBase10linkPhase1ES3_ISD_S7_ISD_EEEUlSA_E0_SG_EET_NSB_8CalledAsIT0_EEENUlPKSB_RSA_E_4_FUNESM_SN_ at /opt/jl/wt/optnone/usr/bin/../lib/libLLVM.so.23.1jl (unknown line)
+operator() at /opt/jl/wt/optnone/usr/include/llvm/ADT/FunctionExtras.h:258:44 [inlined]
+allocate at /opt/jl/wt/optnone/src/cgmemmgr.cpp:1032:16
+_ZN4llvm7jitlink13JITLinkerBase10linkPhase1ESt10unique_ptrIS1_St14default_deleteIS1_EE at /opt/jl/wt/optnone/usr/bin/../lib/libLLVM.so.23.1jl (unknown line)
+_ZN4llvm7jitlink15link_ELF_x86_64ESt10unique_ptrINS0_9LinkGraphESt14default_deleteIS2_EES1_INS0_14JITLinkContextES3_IS6_EE at /opt/jl/wt/optnone/usr/bin/../lib/libLLVM.so.23.1jl (unknown line)
+_ZN4llvm7jitlink8link_ELFESt10unique_ptrINS0_9LinkGraphESt14default_deleteIS2_EES1_INS0_14JITLinkContextES3_IS6_EE at /opt/jl/wt/optnone/usr/bin/../lib/libLLVM.so.23.1jl (unknown line)
+_ZN4llvm7jitlink4linkESt10unique_ptrINS0_9LinkGraphESt14default_deleteIS2_EES1_INS0_14JITLinkContextES3_IS6_EE at /opt/jl/wt/optnone/usr/bin/../lib/libLLVM.so.23.1jl (unknown line)
+_ZN4llvm3orc21LinkGraphLinkingLayer4emitESt10unique_ptrINS0_29MaterializationResponsibilityESt14default_deleteIS3_EES2_INS_7jitlink9LinkGraphES4_IS8_EES2_INS_12MemoryBufferES4_ISB_EE at /opt/jl/wt/optnone/usr/bin/../lib/libLLVM.so.23.1jl (unknown line)
+materialize at /opt/jl/wt/optnone/src/jitlayers.cpp:1194:16
+_ZN4llvm3orc19MaterializationTask3runEv at /opt/jl/wt/optnone/usr/bin/../lib/libLLVM.so.23.1jl (unknown line)
+dispatch at /opt/jl/wt/optnone/src/julia-task-dispatcher.h:382:13 [inlined]
+dispatch at /opt/jl/wt/optnone/src/julia-task-dispatcher.h:368:6
+_ZN4llvm3orc16ExecutionSession22dispatchOutstandingMUsEv at /opt/jl/wt/optnone/usr/bin/../lib/libLLVM.so.23.1jl (unknown line)
+_ZN4llvm3orc16ExecutionSession17OL_completeLookupESt10unique_ptrINS0_21InProgressLookupStateESt14default_deleteIS3_EESt10shared_ptrINS0_23AsynchronousSymbolQueryEESt8functionIFvRKNS_8DenseMapIPNS0_8JITDylibENS_8DenseSetINS0_15SymbolStringPtrENS_12DenseMapInfoISF_vEEEENSG_ISD_vEENS_6detail12DenseMapPairISD_SI_EEEEEE at /opt/jl/wt/optnone/usr/bin/../lib/libLLVM.so.23.1jl (unknown line)
+_ZN4llvm3orc25InProgressFullLookupState8completeESt10unique_ptrINS0_21InProgressLookupStateESt14default_deleteIS3_EE at /opt/jl/wt/optnone/usr/bin/../lib/libLLVM.so.23.1jl (unknown line)
+_ZN4llvm3orc16ExecutionSession19OL_applyQueryPhase1ESt10unique_ptrINS0_21InProgressLookupStateESt14default_deleteIS3_EENS_5ErrorE at /opt/jl/wt/optnone/usr/bin/../lib/libLLVM.so.23.1jl (unknown line)
+_ZN4llvm3orc16ExecutionSession6lookupENS0_10LookupKindERKSt6vectorISt4pairIPNS0_8JITDylibENS0_19JITDylibLookupFlagsEESaIS8_EENS0_15SymbolLookupSetENS0_11SymbolStateENS_15unique_functionIFvNS_8ExpectedINS_8DenseMapINS0_15SymbolStringPtrENS0_17ExecutorSymbolDefENS_12DenseMapInfoISI_vEENS_6detail12DenseMapPairISI_SJ_EEEEEEEEESt8functionIFvRKNSH_IS6_NS_8DenseSetISI_SL_EENSK_IS6_vEENSN_IS6_SV_EEEEEE at /opt/jl/wt/optnone/usr/bin/../lib/libLLVM.so.23.1jl (unknown line)
+publishCIs at /opt/jl/wt/optnone/src/jitlayers.cpp:2456:14
+jl_compile_codeinst_impl at /opt/jl/wt/optnone/src/jitlayers.cpp:587:39
+jl_compile_method_very_internal at /opt/jl/wt/optnone/src/gf.c:4558:27
+_jl_invoke_compile at /opt/jl/wt/optnone/src/gf.c:4980:36
+_jl_invoke at /opt/jl/wt/optnone/src/gf.c:5003:12 [inlined]
+_jl_invoke at /opt/jl/wt/optnone/src/gf.c:4994:27 [inlined]
+jl_apply_generic_site at /opt/jl/wt/optnone/src/gf.c:5318:12
+do_call at /opt/jl/wt/optnone/src/interpreter.c:189:18
+eval_value_full at /opt/jl/wt/optnone/src/interpreter.c:339:16
+eval_value at /opt/jl/wt/optnone/src/interpreter.c:106:12 [inlined]
+eval_stmt_value at /opt/jl/wt/optnone/src/interpreter.c:263:23 [inlined]
+eval_body at /opt/jl/wt/optnone/src/interpreter.c:935:21
+jl_interpret_toplevel_thunk at /opt/jl/wt/optnone/src/interpreter.c:1194:21
+ijl_eval_thunk at /opt/jl/wt/optnone/src/toplevel.c:860:18
+__script_entry_eval_thunk at ../usr/share/julia/JuliaLowering/src/eval.jl:842:0 (pc: 5) [inlined]
+_eval at ../usr/share/julia/JuliaLowering/src/eval.jl:876:0 (pc: 121)
+__script_exit_eval at ../usr/share/julia/JuliaLowering/src/hooks.jl:47:0 (pc: 30)
+jfptr___script_exit_eval_0.1 at /opt/jl/wt/optnone/usr/lib/julia/sys.so (unknown line)
+jl_apply at /opt/jl/wt/optnone/src/julia.h:2611:12 [inlined]
+ijl_toplevel_eval_in at /opt/jl/wt/optnone/src/toplevel.c:940:17
+eval at boot.jl:666:0 (pc: 3)
+include_string at loading.jl:3741:0 (pc: 84)
+_include at loading.jl:3802:0 (pc: 37)
+__script_entry_include at client.jl:175:0 (pc: 3) [inlined]
+exec_options at client.jl:441:0 (pc: 539)
+_start at client.jl:890:0 (pc: 47)
+jfptr__start_0.1 at /opt/jl/wt/optnone/usr/lib/julia/sys.so (unknown line)
+jl_apply at /opt/jl/wt/optnone/src/julia.h:2611:12 [inlined]
+true_main at /opt/jl/wt/optnone/src/jlapi.c:1020:29
+jl_repl_entrypoint at /opt/jl/wt/optnone/src/jlapi.c:1222:15
+main at /opt/jl/build/cli/loader_exe.c:122:15
+unknown function (ip: 0x7f1b6da2a1c9) at /lib/x86_64-linux-gnu/libc.so.6
+__libc_start_main at /lib/x86_64-linux-gnu/libc.so.6 (unknown line)
+_start at /opt/jl/wt/optnone/usr/bin/julia (unknown line)
+Allocations: 1 (Pool: 1; Big: 0); GC: 0

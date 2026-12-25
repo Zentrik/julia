@@ -1,0 +1,4 @@
+{"mb": {"julia": "/opt/jl/wt/mb/usr/bin/julia", "pc": "/opt/jl/pc/base"},
+ "initcosts": {"julia": "/opt/jl/wt/initcosts/usr/bin/julia", "pc": "/opt/jl/pc/base"},
+ "lazy": {"julia": "/opt/jl/wt/lazycodegen/usr/bin/julia", "pc": "/opt/jl/pc/base"},
+ "optnone": {"julia": "/opt/jl/wt/optnone/usr/bin/julia", "pc": "/opt/jl/pc/base"}}

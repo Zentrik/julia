@@ -1,0 +1,79 @@
+Tuple{typeof(show), IOC, TP, Matrix{Float64}}
+Tuple{typeof(show), IOB, TP, Matrix{Float64}}
+Tuple{typeof(show), IOContext{Base.TTY}, TP, Matrix{Float64}}
+Tuple{typeof(show), IOC, TP, Vector{Float64}}
+Tuple{typeof(show), IOB, TP, Vector{Float64}}
+Tuple{typeof(show), IOC, TP, Vector{Int}}
+Tuple{typeof(show), IOC, TP, Matrix{Int}}
+Tuple{typeof(show), IOC, TP, Vector{String}}
+Tuple{typeof(show), IOC, TP, Vector{Any}}
+Tuple{typeof(show), IOC, Vector{Float64}}
+Tuple{typeof(show), IOB, Vector{Float64}}
+Tuple{typeof(show), IOC, Vector{Int}}
+Tuple{typeof(show), IOB, Vector{Int}}
+Tuple{typeof(show), IOB, Vector{String}}
+Tuple{typeof(show), IOC, Vector{String}}
+Tuple{typeof(show), IOC, Vector{Any}}
+Tuple{typeof(Base.show_vector), IOC, Vector{Float64}}
+Tuple{typeof(Base.show_vector), IOB, Vector{Float64}}
+Tuple{typeof(Base.show_vector), IOC, Vector{Float64}, Char, Char}
+Tuple{typeof(Base.show_vector), IOB, Vector{Float64}, Char, Char}
+Tuple{typeof(Base._print_matrix), IOC, AbstractVecOrMat, String, String, String, String, String, String, Int, Int, UnitRange{Int}, UnitRange{Int}}
+Tuple{typeof(Base._print_matrix), IOB, AbstractVecOrMat, String, String, String, String, String, String, Int, Int, UnitRange{Int}, UnitRange{Int}}
+Tuple{typeof(Base._print_matrix), IOContext{Base.TTY}, AbstractVecOrMat, String, String, String, String, String, String, Int, Int, UnitRange{Int}, UnitRange{Int}}
+Tuple{typeof(Base.print_matrix_row), IOC, AbstractVecOrMat, Vector{Tuple{Int,Int}}, Int, Vector{Int}, String, Int}
+Tuple{typeof(Base.alignment), IOC, AbstractVecOrMat, Vector{Int}, Vector{Int}, Int, Int, Int, Int}
+Tuple{typeof(Base.alignment), IOC, Float64}
+Tuple{typeof(Base.alignment), IOC, Int}
+Tuple{typeof(show), IOC, Float64}
+Tuple{typeof(show), IOB, Float64}
+Tuple{typeof(show), IOC, Int}
+Tuple{typeof(show), IOC, String}
+Tuple{typeof(show), IOC, Symbol}
+Tuple{typeof(show), IOC, TP, Float64}
+Tuple{typeof(show), IOC, TP, Int}
+Tuple{typeof(show), IOC, TP, String}
+Tuple{typeof(Base._show_type), IOC, Type}
+Tuple{typeof(Base._show_type), IOB, Type}
+Tuple{typeof(Base.make_typealias), Type, IOC}
+Tuple{typeof(Base.make_typealias), Type, IOB}
+Tuple{typeof(Base.show_datatype), IOC, DataType, Vector{TypeVar}}
+Tuple{typeof(Base.show_datatype), IOB, DataType, Vector{TypeVar}}
+Tuple{typeof(Base.show_typeparams), IOC, Core.SimpleVector, Core.SimpleVector, Vector{TypeVar}}
+Tuple{typeof(Base.show_type_name), IOC, Core.TypeName}
+Tuple{typeof(Base.show_typealias), IOC, Type}
+Tuple{typeof(show), IOC, TP, Dict{Symbol,Any}}
+Tuple{typeof(show), IOC, TP, Dict{String,Int}}
+Tuple{typeof(show), IOC, TP, Dict{Symbol,Int}}
+Tuple{typeof(show), IOC, Dict{Symbol,Any}}
+Tuple{typeof(show), IOC, TP, Set{Int}}
+Tuple{typeof(show), IOC, Tuple{Int,Int}}
+Tuple{typeof(show), IOB, Tuple{Int,Int}}
+Tuple{typeof(show), IOC, Tuple{Int,Float64,String}}
+Tuple{typeof(Base.show_delim_array), IOC, Tuple{Int,Int}, Char, Char, Char, Bool, Int, Int}
+Tuple{typeof(Base.show_delim_array), IOC, Vector{Float64}, Char, String, Char, Bool, Int, Int}
+Tuple{typeof(Base.show_delim_array), IOC, Vector{Int}, Char, String, Char, Bool, Int, Int}
+Tuple{typeof(show), IOC, TP, UnitRange{Int}}
+Tuple{typeof(show), IOC, UnitRange{Int}}
+Tuple{typeof(show), IOC, TP, Function}
+Tuple{typeof(show), IOC, TP, Type}
+Tuple{typeof(show), IOC, TP, NamedTuple{(:a,:b),Tuple{Int,Int}}}
+Tuple{typeof(print), IOB, Vector{String}}
+Tuple{typeof(print), IOC, Vector{String}}
+Tuple{typeof(print), IOB, Float64}
+Tuple{typeof(print), IOC, Float64}
+Tuple{typeof(print), IOB, Int}
+Tuple{typeof(print), IOC, Int}
+Tuple{typeof(print), IOC, String}
+Tuple{typeof(print), IOC, String, String}
+Tuple{typeof(print), IOC, String, Char}
+Tuple{typeof(print), IOC, Char}
+Tuple{typeof(println), IOC}
+Tuple{typeof(Base.summary), IOC, Matrix{Float64}}
+Tuple{typeof(Base.array_summary), IOC, Matrix{Float64}, Tuple{Base.OneTo{Int},Base.OneTo{Int}}}
+Tuple{typeof(Base.showarg), IOC, Matrix{Float64}, Bool}
+Tuple{typeof(Base.typeinfo_prefix), IOC, Vector{Float64}}
+Tuple{typeof(Base.typeinfo_prefix), IOB, Vector{Float64}}
+Tuple{typeof(Base.Ryu.writeshortest), Vector{UInt8}, Int, Float64, Bool, Bool, Bool, Int, UInt8, Bool, UInt8, Bool, Bool}
+Tuple{typeof(Base.print_within_stacktrace), IOC, String}
+Tuple{typeof(Base.printstyled), IOC, String}

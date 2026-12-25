@@ -1,0 +1,25 @@
+#!/bin/bash
+# mkvariant NAME [--full] PATCH...   Make the variant build /opt/jl/wt/NAME from the base build, apply patches and rebuild.
+# Without --full only the runtime libraries are rebuilt (src, cli): the system image stays that of the base build,
+# so package caches made with the base build stay valid. With --full, `make` rebuilds whatever the patches touch.
+# A new variant is a copy-on-write overlay of /opt/jl/build (files that change are stored in /opt/jl/ovl/NAME/upper),
+# so it costs only what the build rewrites. `mkvariant NAME` with no patch mounts an existing overlay again (after a restart).
+# To delete a variant: umount /opt/jl/wt/NAME; rm -rf /opt/jl/wt/NAME /opt/jl/ovl/NAME
+set -e
+N=$1; shift; FULL=0
+if [ "$1" = "--full" ]; then FULL=1; shift; fi
+D=/opt/jl/wt/$N; O=/opt/jl/ovl/$N
+ovl() { mkdir -p $O/upper $O/work $D; mount -t overlay overlay -o lowerdir=/opt/jl/build,upperdir=$O/upper,workdir=$O/work,redirect_dir=on $D; }
+if [ -d $O/upper ]; then
+  mountpoint -q $D || ovl
+elif [ ! -d $D ]; then
+  ovl
+  # dependency files name headers by absolute path
+  grep -rlZ --include='*.d' '/opt/jl/build/' $D/src $D/cli 2>/dev/null | xargs -0 -r sed -i "s#/opt/jl/build/#$D/#g"
+fi
+cd $D
+for p in "$@"; do patch -p1 --forward --no-backup-if-mismatch < $p; done
+if [ $# = 0 ]; then echo "mounted $D"; exit 0; fi
+if [ $FULL = 1 ]; then make -j4 2>&1 | tail -30
+else make -C src -j4 2>&1 | tail -15; make -C cli -j4 2>&1 | tail -5; fi
+$D/usr/bin/julia --startup-file=no -e 'println(VERSION, " ", Base.GIT_VERSION_INFO.commit_short); println(1+1)'

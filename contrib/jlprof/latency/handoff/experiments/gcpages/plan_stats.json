@@ -1,0 +1,86 @@
+{
+ "cells": [
+  {
+   "id": "S1.base_print",
+   "bench": "ttfx.base_print@off",
+   "variants": [
+    "off",
+    "pf8",
+    "pf32",
+    "pf128",
+    "huge",
+    "both",
+    "adv:off",
+    "adv:pf8",
+    "adv:pf32",
+    "adv:pf128",
+    "adv:huge",
+    "adv:both"
+   ],
+   "rounds": 2,
+   "stats": 2
+  },
+  {
+   "id": "S1.data",
+   "bench": "ttfx.data@off",
+   "variants": [
+    "off",
+    "pf8",
+    "pf32",
+    "pf128",
+    "huge",
+    "both",
+    "adv:off",
+    "adv:pf8",
+    "adv:pf32",
+    "adv:pf128",
+    "adv:huge",
+    "adv:both"
+   ],
+   "rounds": 2,
+   "stats": 2
+  },
+  {
+   "id": "S2.infer_compiler",
+   "bench": "jit.infer_compiler",
+   "variants": [
+    "off",
+    "pf32",
+    "huge",
+    "adv:off",
+    "adv:pf32",
+    "adv:huge"
+   ],
+   "rounds": 1,
+   "stats": 2
+  },
+  {
+   "id": "S2.jit_many_small",
+   "bench": "jit.jit_many_small",
+   "variants": [
+    "off",
+    "pf32",
+    "huge",
+    "adv:off",
+    "adv:pf32",
+    "adv:huge"
+   ],
+   "rounds": 1,
+   "stats": 2
+  },
+  {
+   "id": "S2.PrettyTables",
+   "bench": "worker.PrettyTables",
+   "variants": [
+    "off",
+    "pf32",
+    "huge",
+    "adv:off",
+    "adv:pf32",
+    "adv:huge"
+   ],
+   "rounds": 1,
+   "stats": 2
+  }
+ ]
+}

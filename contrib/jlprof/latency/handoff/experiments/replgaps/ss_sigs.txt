@@ -1,0 +1,6 @@
+precompile(Tuple{Base.BottomRF{Base.MappingRF{StyledStrings.var"#getface##0#getface##1", Base.MappingRF{typeof(StyledStrings._mergedface), typeof(Base.merge)}}}, StyledStrings.Face, NamedTuple{(:label, :value), Tuple{Symbol, Any}}})
+precompile(Tuple{Base.BottomRF{typeof(Base.merge)}, StyledStrings.Face, StyledStrings.Face})
+precompile(Tuple{Core.TypeEgal{Markdown.MD}, Markdown.MD, Markdown.MD})
+precompile(Tuple{typeof(Base.foldl), Function, Array{StyledStrings.Face, 1}})
+precompile(Tuple{typeof(Base.mapfoldl_impl), typeof(Base.identity), typeof(Base.merge), Base._InitialValue, Array{StyledStrings.Face, 1}})
+precompile(Tuple{typeof(StyledStrings._mergedface), StyledStrings.Face})

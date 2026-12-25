@@ -1,0 +1,95 @@
+run base.off: window wall 2910.2 us/fn; main-thread CPU samples 17366 = 2895.8 us/fn; other threads 0.0 us/fn
+   us/fn      %  malloc  kernel  step
+     5.5   0.2%     0.0     0.0  garbage collection
+    30.7   1.1%     0.7     0.2  zstd: create compression context
+    42.2   1.5%     0.8     2.8  zstd: compress debug copy of object
+    10.2   0.4%     0.3     5.8  eh-frame registration (__register_frame, libunwind)
+    15.5   0.5%     0.8     2.0  registerJITObject: symbol table walk, maps, locks
+     2.0   0.1%     1.0     0.0  debuginfo plugin: notifyEmitted other
+     2.5   0.1%     0.3     0.0  debuginfo plugin: object copy + re-parse
+     3.3   0.1%     0.0     1.2  JITLink: memory manager allocate
+     1.0   0.0%     0.0     0.0  JITLink: memory manager finalize
+     6.7   0.2%     2.2     0.0  ORC: notifyEmitted/notifyResolved bookkeeping
+    12.2   0.4%     3.0     0.0  ORC: dependency registration
+     2.0   0.1%     0.5     0.0  JITLink: external symbol lookup
+     2.7   0.1%     0.0     0.0  JITLink: phase 3 (fixups, copy to memory)
+     5.0   0.2%     0.2     0.0  JITLink: phase 2 (after allocation)
+    28.2   1.0%     3.5     0.3  JITLink: phase 1 (prune, eh-frame passes, layout)
+     4.3   0.1%     1.8     0.0  JITLink: destroy linker + graph
+    34.5   1.2%    13.3     1.2  JITLink: build link graph from object
+     5.2   0.2%     0.2     0.0  linkOutput: symbol renaming, define absolute symbols
+    60.0   2.1%    20.2     0.2  MC: inline asm parser for the TLS read
+    72.5   2.5%     8.0     0.3  DWARF: debug info emission (function + module)
+    18.2   0.6%     0.8     0.2  unwind tables (CFI, .eh_frame) emission
+    48.5   1.7%     4.0     0.3  MC: assemble, layout, write ELF object
+    59.5   2.1%     1.2     0.7  MC: emit function bodies (AsmPrinter)
+    12.0   0.4%     0.3     0.0  MC: module finalize, other
+    44.7   1.5%    13.2     0.3  MC: module init (sections, MCContext)
+    38.0   1.3%     0.7     0.3  isel: FastISel (optnone wrapper)
+    69.4   2.4%     0.3     0.2  isel: SelectionDAG build
+   222.8   7.7%     9.3     1.3  isel: SelectionDAG combine/legalize/select/schedule
+     5.8   0.2%     0.2     0.0  isel: other (setup, argument lowering, finish)
+    76.7   2.6%     6.8     0.3  regalloc: greedy allocator
+    95.2   3.3%    11.5     0.3  regalloc: liveness (LiveVariables, LiveIntervals, SlotIndexes)
+   119.4   4.1%    10.8     0.0  regalloc: coalescer, two-address, PHI elim, rewriter, other
+    51.9   1.8%     6.2     0.2  machine: pre-RA scheduler
+    43.2   1.5%     1.0     0.0  machine: prolog/epilog insertion
+    46.5   1.6%    10.0     0.5  machine: LiveDebugValues + ReachingDefs (BreakFalseDeps)
+   191.8   6.6%    15.2     0.8  machine: ~90 other passes
+    16.2   0.6%     0.0     0.0  machine: pass wrapper (MachineFunctionPass::runOnFunction)
+    39.7   1.4%     6.7     0.2  legacy PM: free dead analyses per pass
+   101.6   3.5%     0.7     0.3  legacy PM: analysis lookup/invalidation per pass
+    48.0   1.7%     2.7     0.0  legacy PM: run loop self (FPPassManager, PrettyStackTrace)
+   139.1   4.8%    17.5     1.0  codegen IR passes (CodeGenPrepare, BPI, DomTree, ...)
+     3.8   0.1%     0.3     0.0  emitter: reset stream, copy object buffer
+    71.2   2.5%     9.7     0.3  opt: RemoveJuliaAddrspaces (clones every function)
+    15.8   0.5%     2.2     0.0  opt: LowerPTLS
+    60.5   2.1%     2.5     0.3  opt: InstCombine
+    47.5   1.6%    10.2     0.2  opt: EarlyCSE
+    32.8   1.1%     1.8     0.8  opt: GC lowering (LateLowerGC, FinalLowerGC)
+   219.8   7.6%    16.0     0.8  opt: other function passes
+     7.3   0.3%     1.3     0.0  opt: loop passes
+    40.0   1.4%     6.8     0.0  opt: analysis invalidation
+    29.8   1.0%    13.2     0.2  opt: pass instrumentation callbacks (optnone check)
+    19.2   0.7%     3.7     0.0  opt: function pass manager loop
+    28.5   1.0%     2.5     0.2  opt: other module passes
+     5.7   0.2%     0.7     0.0  opt: module pass manager loop
+    25.3   0.9%    11.8     0.2  opt: build pass pipeline (createMPM)
+     1.3   0.0%     1.2     0.0  opt: destroy pass pipeline
+    27.0   0.9%    10.7     0.3  opt: analysis managers, PassBuilder, instrumentation setup/teardown
+     3.8   0.1%     0.2     0.0  opt: optimizeModule other (decorate_module, ...)
+    48.9   1.7%    13.0     0.2  destroy LLVMContext + Module
+     6.2   0.2%     0.7     0.0  materialize: other (flags, opt level, ObjCache::get glue)
+    41.7   1.4%     5.2     0.5  ORC: lookup, dispatch, query completion
+    17.3   0.6%    10.0     0.0  IR gen: new LLVMContext
+    11.0   0.4%     1.5     0.0  IR gen: new Module (+flags, datalayout)
+    41.4   1.4%     5.7     0.2  IR gen: invoke wrapper (gen_invoke_wrapper)
+    14.8   0.5%     2.5     0.0  IR gen: debug-info type cache init (per function)
+    56.7   2.0%     5.8     0.0  IR gen: function body (emit_function)
+     3.8   0.1%     0.8     0.0  IR gen: addOutput (materialization unit, JD.define)
+     6.2   0.2%     1.2     0.0  IR gen: batch driver (jl_emit_codeinsts_to_jit)
+     5.2   0.2%     0.0     0.0  codegen queue in Julia (add_codeinsts_to_jit!)
+   146.1   5.0%     0.2     0.7  inference + Julia-level optimizer
+    22.2   0.8%     0.0     0.0  runtime: dispatch, method cache, compile driver
+     0.5   0.0%     0.0     0.0  unattributed
+  2895.8 100.0%   317.2    25.8  TOTAL
+
+groups:
+   582.1  20.1%  opt
+   349.5  12.1%  mpass
+   336.0  11.6%  isel
+   291.3  10.1%  regalloc
+   228.6   7.9%  mc
+   189.3   6.5%  legacypm
+   151.2   5.2%  infer
+   151.2   5.2%  irgen
+   139.1   4.8%  irprep
+   107.6   3.7%  link
+   100.6   3.5%  register
+    90.7   3.1%  dwarf
+    53.7   1.9%  optsetup
+    48.9   1.7%  ctx
+    47.9   1.7%  orc
+    22.2   0.8%  runtime
+     5.5   0.2%  gc
+     0.5   0.0%  other
