@@ -1,0 +1,416 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Julia latency ideas</title>
+<meta name="claude:search" content="A ranked list of ideas for making Julia start, load packages, run first calls and precompile faster. Each idea carries scores for size of win, ease of the change and chance of landing upstream, with the measurement behind it. A matrix plots win against ease of landing, and a filterable list opens the details of each idea. Below it are the benchmark suite and baseline timings for Julia nightly.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans+Condensed:wght@600&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+:root {
+  /* layout: one column up to 1100px; a matrix card (win by ease of landing), a filter row, then ranked rows that open in place */
+  --bg: #f6f5f8; --surface: #ffffff; --ink: #1b1a1f; --ink-2: #5d5a66; --line: #e4e2ea; --line-2: #c9c6d2;
+  --accent: #7a3fa0; --accent-wash: #f1e9f7; --on-accent: #ffffff;
+  /* evidence ramp, strongest first: one hue, four steps (checked with the palette validator, ordinal mode) */
+  --p1: #5f3382; --p2: #8650ab; --p3: #a877c9; --p4: #c9a5e0;
+  --on-p1: #ffffff; --on-p2: #ffffff; --on-p3: #0b0b0b; --on-p4: #0b0b0b;
+  --font-display: "IBM Plex Sans Condensed", "Arial Narrow", system-ui, sans-serif;
+  --font-body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #121016; --surface: #17151c; --ink: #ecebf1; --ink-2: #a19db0; --line: #2a2731; --line-2: #403c4a;
+    --accent: #c39be0; --accent-wash: #2a2134; --on-accent: #0b0b0b;
+    --p1: #d7b9ea; --p2: #b68ad6; --p3: #9463bd; --p4: #7347a0;
+    --on-p1: #0b0b0b; --on-p2: #0b0b0b; --on-p3: #ffffff; --on-p4: #ffffff;
+  }
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #121016; --surface: #17151c; --ink: #ecebf1; --ink-2: #a19db0; --line: #2a2731; --line-2: #403c4a;
+  --accent: #c39be0; --accent-wash: #2a2134; --on-accent: #0b0b0b;
+  --p1: #d7b9ea; --p2: #b68ad6; --p3: #9463bd; --p4: #7347a0;
+  --on-p1: #0b0b0b; --on-p2: #0b0b0b; --on-p3: #ffffff; --on-p4: #ffffff;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html { -webkit-text-size-adjust: 100%; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 400 15px/1.5 var(--font-body); }
+main { max-width: 1100px; margin: 0 auto; padding: 28px 20px 64px; display: flex; flex-direction: column; gap: 28px; }
+h1, h2, h3 { font-family: var(--font-display); font-weight: 600; text-wrap: balance; margin: 0; letter-spacing: 0.005em; }
+h1 { font-size: 34px; line-height: 1.1; }
+h2 { font-size: 22px; line-height: 1.2; }
+h3 { font-size: 16px; line-height: 1.3; }
+p { margin: 0; }
+a { color: var(--accent); text-underline-offset: 2px; }
+code { font: 400 0.92em var(--font-mono); background: var(--accent-wash); padding: 0 0.25em; border-radius: 3px; overflow-wrap: anywhere; }
+button, input, select { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.eyebrow { font: 500 12px/1.4 var(--font-mono); color: var(--ink-2); letter-spacing: 0.02em; }
+.top { display: flex; flex-direction: column; gap: 10px; }
+.lede { max-width: 68ch; color: var(--ink); font-size: 16px; }
+.muted { color: var(--ink-2); }
+.card { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 18px 18px 16px; display: flex; flex-direction: column; gap: 14px; }
+.card-head { display: flex; flex-direction: column; gap: 4px; }
+.card-head p { color: var(--ink-2); max-width: 75ch; font-size: 14px; }
+.section { display: flex; flex-direction: column; gap: 14px; }
+
+/* legend */
+.legend { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 13px; color: var(--ink-2); }
+.legend span { display: inline-flex; align-items: center; gap: 7px; }
+.sw { width: 12px; height: 12px; border-radius: 3px; flex: none; }
+.sw.A { background: var(--p1); } .sw.B { background: var(--p2); } .sw.C { background: var(--p3); } .sw.D { background: var(--p4); }
+
+/* matrix */
+.mx-scroll { overflow-x: auto; }
+.mx { display: grid; grid-template-columns: 112px repeat(5, minmax(118px, 1fr)); min-width: 720px; }
+.mx > div { border-top: 1px solid var(--line); border-left: 1px solid var(--line); padding: 8px; min-height: 52px; }
+.mx > .yl, .mx > .corner { border-left: 0; padding-left: 0; }
+.mx > .xl, .mx > .corner { border-top: 0; min-height: 0; padding-top: 0; }
+.mx .yl { display: flex; flex-direction: column; justify-content: center; gap: 1px; font-size: 12px; color: var(--ink-2); line-height: 1.3; }
+.mx .yl b { font: 600 15px var(--font-display); color: var(--ink); }
+.mx .xl { font-size: 12px; color: var(--ink-2); text-align: center; border-left-color: transparent; }
+.mx .xl b { font: 600 14px var(--font-display); color: var(--ink); }
+.mx .cell { display: flex; flex-wrap: wrap; align-content: flex-start; gap: 5px; }
+.axis-note { display: flex; justify-content: space-between; font-size: 12px; color: var(--ink-2); padding-left: 112px; min-width: 720px; }
+.dot { min-width: 30px; height: 24px; padding: 0 6px; border: 0; border-radius: 12px; font: 500 12px/24px var(--font-mono); cursor: pointer; font-variant-numeric: tabular-nums; position: relative; }
+.dot::after { content: ""; position: absolute; inset: -3px; }
+.dot.A { background: var(--p1); color: var(--on-p1); } .dot.B { background: var(--p2); color: var(--on-p2); }
+.dot.C { background: var(--p3); color: var(--on-p3); } .dot.D { background: var(--p4); color: var(--on-p4); }
+.dot:hover, .dot.hot { box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--ink); }
+.dot.dim { opacity: 0.22; }
+
+/* filters */
+.filters { display: flex; flex-wrap: wrap; gap: 10px 22px; align-items: center; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.chips .lab { font-size: 12px; color: var(--ink-2); margin-right: 2px; }
+.chip { border: 1px solid var(--line-2); background: var(--surface); border-radius: 15px; padding: 3px 11px; font-size: 13px; cursor: pointer; line-height: 1.5; }
+.chip .n { color: var(--ink-2); font: 400 12px var(--font-mono); margin-left: 5px; }
+.chip[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.chip[aria-pressed="true"] .n { color: inherit; opacity: 0.8; }
+.field { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; color: var(--ink-2); }
+.field input, .field select { background: var(--surface); border: 1px solid var(--line-2); border-radius: 7px; padding: 5px 9px; font-size: 14px; color: var(--ink); }
+.field input { width: 200px; max-width: 100%; }
+
+/* ranked rows */
+.list { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+.rows { list-style: none; margin: 0; padding: 0; }
+.cols, .row-head { display: grid; grid-template-columns: 38px minmax(0, 2.1fr) 62px 62px 62px minmax(0, 2.3fr); gap: 4px 14px; align-items: start; }
+.cols { padding: 9px 16px; font-size: 12px; color: var(--ink-2); border-bottom: 1px solid var(--line-2); }
+.row { border-top: 1px solid var(--line); }
+.row:first-of-type { border-top: 0; }
+.row-head { width: 100%; text-align: left; background: none; border: 0; padding: 12px 16px; cursor: pointer; }
+.row-head:hover { background: var(--accent-wash); }
+.row.open > .row-head { background: var(--accent-wash); }
+.rank { font: 500 14px/1.5 var(--font-mono); color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.ttl { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.ttl .name { font-weight: 600; font-size: 15px; line-height: 1.35; overflow-wrap: anywhere; }
+.tags { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; }
+.tag { font: 400 11.5px/1.5 var(--font-mono); color: var(--ink-2); border: 1px solid var(--line-2); border-radius: 4px; padding: 0 5px; }
+.pill { font-size: 11.5px; line-height: 1.5; border-radius: 9px; padding: 0 8px; border: 1px solid var(--line-2); color: var(--ink-2); white-space: nowrap; }
+.pill.pr { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.pill.measured, .pill.proto { border-color: var(--accent); color: var(--accent); }
+.meter { display: inline-flex; align-items: center; gap: 2px; padding-top: 6px; }
+.meter i { width: 6px; height: 12px; border-radius: 2px; background: var(--line); }
+.meter i.on { background: var(--accent); }
+.meter b { font: 500 12px var(--font-mono); margin-left: 5px; color: var(--ink); font-variant-numeric: tabular-nums; }
+.mlab { display: none; font-size: 11.5px; color: var(--ink-2); margin-right: 4px; }
+.size { font-size: 13.5px; line-height: 1.45; color: var(--ink); overflow-wrap: anywhere; }
+.size .ev { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--ink-2); margin-bottom: 3px; }
+.row-body { padding: 4px 16px 18px 68px; display: flex; flex-direction: column; gap: 10px; background: var(--accent-wash); }
+.row-body p { max-width: 78ch; }
+.row-body dl { margin: 0; display: grid; grid-template-columns: 84px minmax(0, 1fr); gap: 5px 14px; font-size: 14px; max-width: 86ch; }
+.row-body dt { color: var(--ink-2); font-size: 12.5px; padding-top: 1px; }
+.row-body dd { margin: 0; overflow-wrap: anywhere; }
+.empty { padding: 22px 16px; color: var(--ink-2); }
+
+/* reference tables */
+.tbl-scroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-size: 14px; }
+th, td { text-align: left; padding: 7px 14px 7px 0; border-bottom: 1px solid var(--line); vertical-align: top; }
+th { font-weight: 500; font-size: 12px; color: var(--ink-2); border-bottom-color: var(--line-2); white-space: nowrap; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; font-family: var(--font-mono); font-size: 13px; white-space: nowrap; }
+td.k { white-space: nowrap; font-weight: 500; }
+.two { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 18px 32px; }
+.scale { display: grid; grid-template-columns: 22px minmax(0, 1fr); gap: 3px 10px; font-size: 13.5px; margin-top: 6px; }
+.scale b { font: 500 13px var(--font-mono); color: var(--ink-2); }
+.grp { display: flex; flex-direction: column; gap: 6px; }
+.grp + .grp { margin-top: 14px; }
+
+/* tooltip */
+.tip { position: fixed; z-index: 10; max-width: 320px; background: var(--ink); color: var(--bg); border-radius: 8px; padding: 9px 11px; font-size: 13px; line-height: 1.4; pointer-events: none; display: flex; flex-direction: column; gap: 3px; }
+.tip .t1 { font-weight: 600; }
+.tip .t2 { opacity: 0.82; }
+
+@media (max-width: 760px) {
+  h1 { font-size: 28px; }
+  .cols { display: none; }
+  .row-head { grid-template-columns: 30px minmax(0, 1fr); }
+  .row-head > .m, .row-head > .size { grid-column: 2; }
+  .row-head > .m { display: inline-flex; }
+  .mscores { grid-column: 2; display: flex; flex-wrap: wrap; gap: 4px 16px; }
+  .mlab { display: inline; }
+  .meter { padding-top: 0; }
+  .row-body { padding-left: 16px; }
+  .row-body dl { grid-template-columns: minmax(0, 1fr); gap: 1px; }
+  .row-body dd { margin-bottom: 7px; }
+}
+@media (min-width: 761px) { .mscores { display: contents; } }
+@media (prefers-reduced-motion: no-preference) { html { scroll-behavior: smooth; } }
+</style>
+</head>
+<body>
+<main>
+  <header class="top">
+    <p class="eyebrow" id="meta"></p>
+    <h1>Julia latency ideas</h1>
+    <p class="lede" id="lede"></p>
+  </header>
+
+  <section class="card" aria-labelledby="mx-h">
+    <div class="card-head">
+      <h2 id="mx-h">Size of win against ease of landing</h2>
+      <p>Each mark is one idea, numbered by its rank in the list below. Up is a bigger win, right is easier to write and to get merged. Darker marks rest on stronger evidence. Select a mark to open the idea.</p>
+    </div>
+    <div class="legend" id="legend"></div>
+    <div class="mx-scroll">
+      <div class="mx" id="mx"></div>
+      <div class="axis-note"><span>harder to land</span><span>easier to land</span></div>
+    </div>
+  </section>
+
+  <section class="section" aria-labelledby="list-h">
+    <h2 id="list-h">Ranked list</h2>
+    <div class="filters">
+      <div class="chips" id="f-area" role="group" aria-label="Area"><span class="lab">Area</span></div>
+      <div class="chips" id="f-state" role="group" aria-label="State"><span class="lab">State</span></div>
+      <label class="field" for="sort">Sort by
+        <select id="sort">
+          <option value="score">Rank</option>
+          <option value="win">Size of win</option>
+          <option value="ease">Ease of change</option>
+          <option value="land">Chance of landing</option>
+        </select>
+      </label>
+      <label class="field" for="q">Search <input id="q" type="search" placeholder="objcache, REPL, PR 15" autocomplete="off"></label>
+    </div>
+    <div>
+      <div class="list">
+        <div class="cols" aria-hidden="true"><span>#</span><span>Idea</span><span>Win</span><span>Ease</span><span>Land</span><span>Size of the win, and where the number comes from</span></div>
+        <ol class="rows" id="rows"></ol>
+      </div>
+      <p class="muted" id="count" style="font-size:13px;margin-top:8px"></p>
+    </div>
+  </section>
+
+  <section class="card" aria-labelledby="sc-h">
+    <div class="card-head"><h2 id="sc-h">How the scores work</h2>
+      <p>Rank score = win &times; (ease + land) / 2 &times; a weight for the evidence. An unmeasured estimate counts half as much as a measured patch.</p></div>
+    <div class="two" id="scales"></div>
+  </section>
+
+  <section class="card" aria-labelledby="bl-h" id="baseline-card">
+    <div class="card-head"><h2 id="bl-h">Benchmarks and baseline</h2><p id="bl-note"></p></div>
+    <div id="baseline"></div>
+  </section>
+</main>
+<div id="tip" class="tip" hidden></div>
+<script id="data" type="application/json">__DATA__</script>
+<script>
+"use strict";
+const D = JSON.parse(document.getElementById("data").textContent);
+const $ = id => document.getElementById(id);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+const EV = { A: "Patch measured in this project", B: "Measured upstream or in the earlier session", C: "Upper bound or stand-in measured here", D: "Estimate" };
+const EVS = { A: "patch measured here", B: "measured elsewhere", C: "upper bound measured", D: "estimate" };
+const ST = { pr: "PR open", measured: "Patch measured", proto: "Prototype", idea: "Idea", upstream: "Upstream's work" };
+const WIN = ["under 1%", "1-3%, or 1-5 ms per process", "3-10%, or 5-20 ms per process", "10-30%, or 0.1 s on a first action", "30% or more, or 0.3 s on a common action"];
+
+// text with `code` spans and links for "fork PR n" / "upstream PR n" / "upstream issue n"
+function rich(parent, text) {
+  const parts = String(text).split(/(`[^`]+`)/);
+  for (const p of parts) {
+    if (p.length > 1 && p[0] === "`" && p[p.length - 1] === "`") { parent.appendChild(el("code", null, p.slice(1, -1))); continue; }
+    const re = /(fork PRs? |upstream (?:draft )?(?:PRs?|issues?) )(\d+(?:(?:, | and |, and )\d+)*)/g;
+    let last = 0, m;
+    while ((m = re.exec(p))) {
+      parent.appendChild(document.createTextNode(p.slice(last, m.index) + m[1]));
+      const base = m[1].startsWith("fork") ? "https://github.com/Zentrik/julia/pull/" : "https://github.com/JuliaLang/julia/issues/";
+      const nums = m[2].split(/(\d+)/);
+      for (const n of nums) {
+        if (/^\d+$/.test(n)) { const a = el("a", null, n); a.href = base + n; a.target = "_blank"; a.rel = "noopener"; parent.appendChild(a); }
+        else if (n) parent.appendChild(document.createTextNode(n));
+      }
+      last = m.index + m[0].length;
+    }
+    parent.appendChild(document.createTextNode(p.slice(last)));
+  }
+  return parent;
+}
+
+const ideas = D.ideas.slice().sort((a, b) => b.score - a.score || a.title.localeCompare(b.title));
+ideas.forEach((d, i) => { d.rank = i + 1; d.landing = (d.ease + d.land) / 2; d.hay = [d.title, d.area, d.size, d.status, d.what, d.refs, ST[d.state]].join(" ").toLowerCase(); });
+const byKey = Object.fromEntries(ideas.map(d => [d.key, d]));
+let S = { area: "all", st: "all", sort: "score", q: "", open: [] };
+
+function match(d) {
+  return (S.area === "all" || d.area === S.area) && (S.st === "all" || d.state === S.st) && (!S.q || S.q.toLowerCase().split(/\s+/).every(w => d.hay.includes(w)));
+}
+
+// ---- header ----
+$("meta").textContent = D.meta.line;
+rich($("lede"), D.meta.lede);
+
+// ---- legend and score scales ----
+for (const k of "ABCD") { const s = el("span"); s.appendChild(el("span", "sw " + k)); s.appendChild(document.createTextNode(EV[k])); $("legend").appendChild(s); }
+function scale(title, note, items) {
+  const g = el("div"); g.appendChild(el("h3", null, title)); if (note) g.appendChild(el("p", "muted", note)).style.fontSize = "13px";
+  const s = el("div", "scale"); for (const [k, v] of items) { s.appendChild(el("b", null, k)); s.appendChild(el("span", null, v)); } g.appendChild(s); return g;
+}
+$("scales").append(
+  scale("Win", "How much it buys where it applies.", [["5", "30% or more of a user-visible time, or 0.3 s on a common action"], ["4", "10-30%, or 20 ms on every process, or 0.1 s on a common first action"], ["3", "3-10%, or 5-20 ms per process"], ["2", "1-3%, or 1-5 ms per process"], ["1", "under 1%"]]),
+  scale("Ease", "How easy the change is to write and to get right.", [["5", "a few lines"], ["4", "one file, under 100 lines"], ["3", "several files, needs care"], ["2", "weeks of work"], ["1", "research"]]),
+  scale("Land", "How likely upstream is to take it.", [["5", "fixes a bug or a regression"], ["4", "in line with work that merged recently"], ["3", "plausible, needs data or a design discussion"], ["2", "contested, or a policy question"], ["1", "against upstream's direction, or upstream has its own version"]]),
+  scale("Evidence", "Where the size of the win comes from, with its weight in the rank.", [["A", "a patch was built and measured in this project (1.0)"], ["B", "measured upstream or in the earlier profiling session (0.85)"], ["C", "an upper bound or a stand-in was measured here (0.7)"], ["D", "estimate from profile shares or reading the code (0.5)"]]));
+
+// ---- matrix ----
+const tip = $("tip");
+function showTip(d, target) {
+  tip.textContent = "";
+  tip.appendChild(el("span", "t1", "#" + d.rank + "  " + d.title.replace(/`/g, "")));
+  tip.appendChild(el("span", null, d.size.replace(/`/g, "")));
+  tip.appendChild(el("span", "t2", ST[d.state] + " · " + d.area + " · " + EVS[d.proof]));
+  tip.hidden = false;
+  const r = target.getBoundingClientRect(), w = tip.offsetWidth, h = tip.offsetHeight;
+  let x = Math.min(Math.max(8, r.left + r.width / 2 - w / 2), window.innerWidth - w - 8);
+  let y = r.top - h - 8; if (y < 8) y = r.bottom + 8;
+  tip.style.left = x + "px"; tip.style.top = y + "px";
+}
+const hideTip = () => { tip.hidden = true; };
+const dots = {};
+(function matrix() {
+  const mx = $("mx");
+  mx.appendChild(el("div", "corner"));
+  const XL = ["hard", "", "medium", "", "easy"];
+  for (let c = 1; c <= 5; c++) { const x = el("div", "xl"); x.appendChild(el("b", null, String(c))); if (XL[c - 1]) x.appendChild(document.createTextNode(" " + XL[c - 1])); mx.appendChild(x); }
+  for (let w = 5; w >= 1; w--) {
+    const y = el("div", "yl"); y.appendChild(el("b", null, "Win " + w)); y.appendChild(el("span", null, WIN[w - 1])); mx.appendChild(y);
+    for (let c = 1; c <= 5; c++) {
+      const cell = el("div", "cell");
+      for (const d of ideas) {
+        if (d.win !== w || Math.min(5, Math.floor(d.landing)) !== c) continue;
+        const b = el("button", "dot " + d.proof, String(d.rank)); b.type = "button";
+        b.setAttribute("aria-label", "Rank " + d.rank + ": " + d.title.replace(/`/g, "") + ". " + EVS[d.proof] + ".");
+        b.addEventListener("pointerenter", () => showTip(d, b)); b.addEventListener("pointerleave", hideTip);
+        b.addEventListener("focus", () => showTip(d, b)); b.addEventListener("blur", hideTip);
+        b.addEventListener("click", () => { hideTip(); openIdea(d.key, true); });
+        dots[d.key] = b; cell.appendChild(b);
+      }
+      mx.appendChild(cell);
+    }
+  }
+})();
+
+// ---- filters ----
+function chips(box, key, opts) {
+  for (const [v, label, n] of opts) {
+    const b = el("button", "chip", label); b.type = "button"; b.dataset.v = v; b.appendChild(el("span", "n", String(n)));
+    b.addEventListener("click", () => { S[key] = v; render(); });
+    box.appendChild(b);
+  }
+}
+const count = (f) => ideas.filter(f).length;
+chips($("f-area"), "area", [["all", "All", ideas.length]].concat(D.areas.filter(a => count(d => d.area === a)).map(a => [a, a, count(d => d.area === a)])));
+chips($("f-state"), "st", [["all", "All", ideas.length]].concat(Object.keys(ST).filter(s => count(d => d.state === s)).map(s => [s, ST[s], count(d => d.state === s)])));
+$("sort").addEventListener("change", e => { S.sort = e.target.value; render(); });
+$("q").addEventListener("input", e => { S.q = e.target.value; render(); });
+
+// ---- rows ----
+function meter(label, v) {
+  const m = el("span", "m"); m.appendChild(el("span", "mlab", label));
+  const g = el("span", "meter"); g.setAttribute("role", "img"); g.setAttribute("aria-label", label + " " + v + " of 5");
+  for (let i = 1; i <= 5; i++) g.appendChild(el("i", i <= v ? "on" : ""));
+  g.appendChild(el("b", null, String(v))); m.appendChild(g); return m;
+}
+function row(d) {
+  const li = el("li", "row"); li.id = "i-" + d.key;
+  const h = el("button", "row-head"); h.type = "button"; h.setAttribute("aria-expanded", "false"); h.setAttribute("aria-controls", "d-" + d.key);
+  h.appendChild(el("span", "rank", String(d.rank)));
+  const t = el("span", "ttl"); rich(t.appendChild(el("span", "name")), d.title);
+  const tags = el("span", "tags"); tags.appendChild(el("span", "tag", d.area)); tags.appendChild(el("span", "pill " + d.state, ST[d.state])); t.appendChild(tags); h.appendChild(t);
+  const ms = el("span", "mscores"); ms.append(meter("Win", d.win), meter("Ease", d.ease), meter("Land", d.land)); h.appendChild(ms);
+  const sz = el("span", "size"); const ev = el("span", "ev"); ev.appendChild(el("span", "sw " + d.proof)); ev.appendChild(document.createTextNode(EVS[d.proof])); sz.appendChild(ev); sz.appendChild(el("br")); rich(sz, d.size); h.appendChild(sz);
+  const body = el("div", "row-body"); body.id = "d-" + d.key; body.hidden = true;
+  if (d.what) rich(body.appendChild(el("p")), d.what);
+  const dl = el("dl");
+  const add = (k, v) => { if (!v) return; dl.appendChild(el("dt", null, k)); rich(dl.appendChild(el("dd")), v); };
+  add("Status", d.status); add("Where", d.refs); add("Rank score", d.score + "  (win " + d.win + " × (ease " + d.ease + " + land " + d.land + ") / 2 × " + D.weights[d.proof] + ")");
+  body.appendChild(dl);
+  h.addEventListener("click", () => toggle(d.key));
+  h.addEventListener("pointerenter", () => dots[d.key] && dots[d.key].classList.add("hot"));
+  h.addEventListener("pointerleave", () => dots[d.key] && dots[d.key].classList.remove("hot"));
+  li.append(h, body); return li;
+}
+const rowEls = Object.fromEntries(ideas.map(d => [d.key, row(d)]));
+function setOpen(key, on) {
+  const li = rowEls[key]; if (!li) return;
+  li.classList.toggle("open", on); li.querySelector(".row-head").setAttribute("aria-expanded", String(on)); li.querySelector(".row-body").hidden = !on;
+  S.open = S.open.filter(k => k !== key); if (on) S.open.push(key);
+}
+function toggle(key) { setOpen(key, !rowEls[key].classList.contains("open")); }
+function openIdea(key, scroll) {
+  const d = byKey[key]; if (!d) return;
+  if (!match(d)) { S.area = "all"; S.st = "all"; S.q = ""; render(); }
+  setOpen(key, true);
+  if (scroll) rowEls[key].scrollIntoView({ block: "start" });
+}
+function render() {
+  const list = ideas.filter(match);
+  const k = S.sort;
+  list.sort((a, b) => (k === "score" ? a.rank - b.rank : (b[k] - a[k]) || (a.rank - b.rank)));
+  const ol = $("rows"); ol.textContent = "";
+  for (const d of list) ol.appendChild(rowEls[d.key]);
+  if (!list.length) ol.appendChild(el("li", "empty", "No idea matches these filters. Clear the search or choose All."));
+  for (const d of ideas) dots[d.key].classList.toggle("dim", !match(d));
+  for (const b of document.querySelectorAll("#f-area .chip")) b.setAttribute("aria-pressed", String(b.dataset.v === S.area));
+  for (const b of document.querySelectorAll("#f-state .chip")) b.setAttribute("aria-pressed", String(b.dataset.v === S.st));
+  $("sort").value = S.sort; if ($("q").value !== S.q) $("q").value = S.q;
+  $("count").textContent = list.length === ideas.length ? ideas.length + " ideas" : list.length + " of " + ideas.length + " ideas shown";
+}
+
+// ---- baseline ----
+(function baseline() {
+  const B = D.baseline; if (!B || !B.groups || !B.groups.length) { $("baseline-card").hidden = true; return; }
+  rich($("bl-note"), B.note);
+  const box = $("baseline");
+  for (const g of B.groups) {
+    const w = el("div", "grp"); w.appendChild(el("h3", null, g.title)); if (g.note) rich(w.appendChild(el("p", "muted")), g.note).style.fontSize = "13px";
+    const sc = el("div", "tbl-scroll"), t = el("table"), tr = el("tr");
+    g.cols.forEach((c, i) => tr.appendChild(el("th", i && g.num[i] ? "num" : "", c))); t.appendChild(el("thead")).appendChild(tr);
+    const tb = t.appendChild(el("tbody"));
+    for (const r of g.rows) { const x = el("tr"); r.forEach((c, i) => { const td = el("td", i === 0 ? "k" : (g.num[i] ? "num" : "")); if (g.num[i] || i === 0) td.textContent = c; else rich(td, c); x.appendChild(td); }); tb.appendChild(x); }
+    sc.appendChild(t); w.appendChild(sc); box.appendChild(w);
+  }
+})();
+
+// ---- boot: state survives a reload after a new version is published ----
+function start(saved) {
+  if (saved && typeof saved === "object") for (const k of ["area", "st", "sort", "q"]) if (typeof saved[k] === "string") S[k] = saved[k];
+  if (S.area !== "all" && !D.areas.includes(S.area)) S.area = "all";
+  if (S.st !== "all" && !(S.st in ST)) S.st = "all";
+  render();
+  if (saved && Array.isArray(saved.open)) for (const k of saved.open) if (rowEls[k]) setOpen(k, true);
+  const fromHash = () => { const k = location.hash.slice(1); if (byKey[k]) openIdea(k, true); };
+  window.addEventListener("hashchange", fromHash); fromHash();
+}
+const hot = window.claude && window.claude.hot;
+if (hot && hot.snapshot) hot.snapshot(() => S);
+if (hot && hot.ready) hot.ready(start); else start((hot && hot.data) || {});
+window.addEventListener("scroll", hideTip, { passive: true });
+</script>
+</body>
+</html>
