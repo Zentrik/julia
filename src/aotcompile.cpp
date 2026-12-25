@@ -2320,7 +2320,7 @@ static size_t image_unit_weight() JL_NOTSAFEPOINT
         if (weight)
             return weight;
     }
-    return 2 * jl_image_min_shard_weight;
+    return jl_image_min_shard_weight;
 }
 
 // The name of the julia function that a function of the image was made for
