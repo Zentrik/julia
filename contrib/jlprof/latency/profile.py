@@ -121,27 +121,31 @@ def sections_of(r, t0):
     return [("all", -1e18, 1e18)]
 
 
-def analyze(db, run, r):
-    hz, t0, wall = db.execute("SELECT hz, t0, wall_s FROM runs WHERE run=?", [run]).fetchone()
-    secs = sections_of(r, t0) if r else [("all", -1e18, 1e18)]
-    st = {i: (f, d) for i, f, d in db.execute("SELECT stack_id, funcs, dsos FROM stacks WHERE run=?", [run]).fetchall()}
-    cls = {i: classify(f, d) for i, (f, d) in st.items()}
-    rows = db.execute("SELECT ts, pid, tid, comm, stack_id FROM samples WHERE run=? AND kind='cpu'", [run]).fetchall()
-    def sec(ts):
-        for n, a, b in secs:
-            if a <= ts < b: return n
-        return secs[-1][0]
-    S = [(sec(ts), pid, tid, comm, sid) for ts, pid, tid, comm, sid in rows]
-    return hz, t0, wall, secs, st, cls, S
+def analyze(db, runs, res):
+    """Merge the recordings of one benchmark (`name#rep`). Stack ids are per recording, so keys are (run, stack_id)."""
+    st, cls, S, wall, secs_all = {}, {}, [], 0.0, []
+    for run in runs:
+        r = res.get(run); hz, t0, w_ = db.execute("SELECT hz, t0, wall_s FROM runs WHERE run=?", [run]).fetchone(); wall += w_
+        secs = sections_of(r, t0) if r else [("all", -1e18, 1e18)]
+        for n, _, _ in secs:
+            if n not in secs_all: secs_all.append(n)
+        for i, f, d in db.execute("SELECT stack_id, funcs, dsos FROM stacks WHERE run=?", [run]).fetchall():
+            st[(run, i)] = (f, d); cls[(run, i)] = classify(f, d)
+        for ts, pid, tid, comm, sid in db.execute("SELECT ts, pid, tid, comm, stack_id FROM samples WHERE run=? AND kind='cpu'", [run]).fetchall():
+            name = next((n for n, a, b in secs if a <= ts < b), secs[-1][0])
+            S.append((name, pid, tid, comm, (run, sid)))
+    return hz, wall, [(n, 0, 0) for n in secs_all], st, cls, S
 
 
-def report(db, run, r, out):
-    hz, t0, wall, secs, st, cls, S = analyze(db, run, r)
+def report(db, bench, runs, res, out):
+    hz, wall, secs, st, cls, S = analyze(db, runs, res)
+    run, r = bench, res.get(runs[0]); k_ = len(runs)
+    inlist = "(" + ",".join("'" + x.replace("'", "''") + "'" for x in runs) + ")"
     w = lambda s="": out.write(s + "\n")
-    n = len(S); w(f"=== {run}: wall {wall:.3f}s, on-CPU {n / hz:.3f}s in {len({x[1] for x in S})} process(es), {len({x[2] for x in S})} thread(s)")
+    n = len(S); w(f"=== {run}: {k_} recording(s) merged; all numbers below are sums over them. wall {wall:.3f}s, on-CPU {n / hz:.3f}s in {len({x[1] for x in S})} process(es), {len({x[2] for x in S})} thread(s)")
     if r:
-        if "sections" in r: w("timed sections (s): startup=%.3f " % r["startup"] + " ".join(f"{k}={x['wall']:.3f} (compile {x['compile']:.3f}, gc {x['gc']:.3f})" for k, x in r["sections"].items()) + " exit=%.3f" % r["exit"])
-        if "steps" in r: w("timed steps (s): prompt=%.3f " % r.get("prompt", -1) + " ".join(f"{k}={x:.3f}" for k, x in r["steps"].items()) + " exit=%.3f" % r["exit"])
+        if "sections" in r: w("first recording, timed sections (s): startup=%.3f " % r["startup"] + " ".join(f"{k}={x['wall']:.3f} (compile {x['compile']:.3f}, gc {x['gc']:.3f})" for k, x in r["sections"].items()) + " exit=%.3f" % r["exit"])
+        if "steps" in r: w("first recording, timed steps (s): prompt=%.3f " % r.get("prompt", -1) + " ".join(f"{k}={x:.3f}" for k, x in r["steps"].items()) + " exit=%.3f" % r["exit"])
     by = collections.Counter((s, cls[sid][0]) for s, _, _, _, sid in S); tot = collections.Counter(s for s, *_ in S)
     summary = []
     w("\n-- CPU seconds by section and phase (phase = leaf-most frame that names an activity)")
@@ -188,18 +192,19 @@ def report(db, run, r, out):
     for h in heavy[:2]:
         if tot[h] / max(n, 1) > 0.1 and len(tot) > 1: incl(f" in section [{h}] outside LLVM, libc and the kernel", 45, lambda s, h=h: s == h, notllvm)
     off = db.execute("""SELECT list_filter(list_zip(funcs, dsos), lambda x: x[2] NOT IN ('[kernel]','libc.so.6','ld-linux-x86-64.so.2'))[1][1] waiter, comm, count(*) n, sum(off_ns)/1e9 s, sum(runq_ns)/1e9 runq
-        FROM offcpu JOIN stacks USING(run,stack_id) WHERE run=? AND off_ns>2e5 GROUP BY 1,2 ORDER BY 4 DESC LIMIT 14""", [run]).fetchall()
+        FROM offcpu JOIN stacks USING(run,stack_id) WHERE run IN """ + inlist + """ AND off_ns>2e5 GROUP BY 1,2 ORDER BY 4 DESC LIMIT 14""").fetchall()
     w("\n-- off-CPU waits > 0.2 ms by first frame outside the kernel and libc (thread, count, seconds, of which waiting for a CPU)")
     for wt, comm, k, s, rq in off: w(f"  {s:8.3f}s n={k:<6d} runq={rq or 0:.3f}s  {comm:16s} {str(wt)[:100]}")
-    fl = db.execute("SELECT stack_id, count(*) FROM samples WHERE run=? AND kind='fault' GROUP BY 1", [run]).fetchall()
-    per = db.execute("SELECT fault_period FROM runs WHERE run=?", [run]).fetchone()[0]
+    fl = db.execute("SELECT (run, stack_id), count(*) FROM samples WHERE run IN " + inlist + " AND kind='fault' GROUP BY 1").fetchall()
+    fl = [((a["run"], a["stack_id"]) if isinstance(a, dict) else tuple(a), k) for a, k in fl]
+    per = db.execute("SELECT fault_period FROM runs WHERE run=?", [runs[0]]).fetchone()[0]
     fc = collections.Counter()
     for sid, k in fl:
         if sid in cls: fc[cls[sid][0]] += k
     w("\n-- user page faults by phase (estimated MB touched): " + ", ".join(f"{p} {k * per * 4 / 1024:.0f}" for p, k in fc.most_common(10)))
-    sc = db.execute("SELECT name, sum(count)::BIGINT n, sum(ns)/1e9 s FROM syscalls WHERE run=? AND name NOT IN ('futex','epoll_wait','epoll_pwait','rt_sigtimedwait','wait4','poll','clock_nanosleep','rt_sigsuspend','select','pselect6','read','nanosleep') GROUP BY 1 ORDER BY 3 DESC LIMIT 12", [run]).fetchall()
+    sc = db.execute("SELECT name, sum(count)::BIGINT n, sum(ns)/1e9 s FROM syscalls WHERE run IN " + inlist + " AND name NOT IN ('futex','epoll_wait','epoll_pwait','rt_sigtimedwait','wait4','poll','clock_nanosleep','rt_sigsuspend','select','pselect6','read','nanosleep') GROUP BY 1 ORDER BY 3 DESC LIMIT 12").fetchall()
     w("-- system calls by time (waits left out): " + ", ".join(f"{a} n={b} {c:.3f}s" for a, b, c in sc))
-    rss = db.execute("SELECT max(rss_anon_kb)/1024, max(rss_file_kb)/1024 FROM metrics WHERE run=?", [run]).fetchone()
+    rss = db.execute("SELECT max(rss_anon_kb)/1024, max(rss_file_kb)/1024 FROM metrics WHERE run IN " + inlist).fetchone()
     w(f"-- peak RSS of one process: anonymous {rss[0]:.0f} MB, file-backed {rss[1]:.0f} MB")
     return summary
 
@@ -209,21 +214,23 @@ def main():
     if sys.argv[1] == "ingest": return ingest(sys.argv[2])
     db = duckdb.connect(sys.argv[2], read_only=True); res = {}
     for l in open(sys.argv[3]):
-        r = json.loads(l); res[r["bench"]] = r
-    only_table = sys.argv[1] == "phases"
-    outdir = None if only_table else sys.argv[4]; rx = re.compile((sys.argv[4:] if only_table else sys.argv[5:] or [""])[0] if (sys.argv[4:] if only_table else sys.argv[5:]) else "")
+        r = json.loads(l); res[f"{r['bench']}#{r['rep']}"] = r
+    only_table = sys.argv[1] == "phases"; rest = sys.argv[4:] if only_table else sys.argv[5:]
+    outdir = None if only_table else sys.argv[4]; rx = re.compile(rest[0] if rest else "")
     if outdir: os.makedirs(outdir, exist_ok=True)
-    allsum = []
+    groups = collections.defaultdict(list)
     for (run,) in db.execute("SELECT run FROM runs ORDER BY run").fetchall():
-        if not rx.search(run): continue
+        if rx.search(run): groups[run.rsplit("#", 1)[0]].append(run)
+    allsum = []
+    for bench, runs in sorted(groups.items()):
         if only_table:
-            hz, t0, wall, secs, st, cls, S = analyze(db, run, res.get(run))
-            for (s, p), c in sorted(collections.Counter((s, cls[sid][0]) for s, _, _, _, sid in S).items(), key=lambda x: -x[1]): allsum.append((run, s, p, c / hz))
+            hz, wall, secs, st, cls, S = analyze(db, runs, res)
+            for (s, p), c in sorted(collections.Counter((s, cls[sid][0]) for s, _, _, _, sid in S).items(), key=lambda x: -x[1]): allsum.append((bench, s, p, c / hz / len(runs)))
         else:
-            with open(os.path.join(outdir, run + ".txt"), "w") as f: allsum += report(db, run, res.get(run), f)
+            with open(os.path.join(outdir, bench + ".txt"), "w") as f: allsum += [(a, b, c, d / len(runs)) for a, b, c, d in report(db, bench, runs, res, f)]
     if outdir:
         with open(os.path.join(outdir, "summary.tsv"), "w") as f:
-            f.write("bench\tsection\tphase\tcpu_s\n")
+            f.write("bench\tsection\tphase\tcpu_s_per_run\n")
             for a in allsum: f.write("%s\t%s\t%s\t%.4f\n" % a)
     else:
         for a in allsum: print("%s\t%s\t%s\t%.4f" % a)

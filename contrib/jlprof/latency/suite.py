@@ -74,9 +74,11 @@ def suite():
         add(dict(S, name=f"stdlib.{lib}", args=["-e", f"using {lib}"], reps=10))
     # ---- REPL in a pseudo terminal. Every benchmark is a fresh session; "prompt" is always measured.
     P = r"julia> "
-    add(_repl("prompt", [], reps=20))
-    add(_repl("prompt.cold", [], reps=5, setup="drop_caches"))
-    add(_repl("prompt.banner_no", [], reps=10, args=["--banner=no"]))
+    # The first prompt is drawn early, before the REPL is loaded; "ready" is the prompt that the loaded REPL draws.
+    add(_repl("prompt", [("ready", "", P)], reps=20))
+    add(_repl("prompt.cold", [("ready", "", P)], reps=5, setup="drop_caches"))
+    add(_repl("prompt.banner_no", [("ready", "", P)], reps=10, args=["--banner=no"]))
+    add(_repl("prompt.t4", [("ready", "", P)], reps=10, args=["-t4"]))
     add(_repl("eval", [("eval", "40+2\r", r"(?m)^42\s")]))
     add(_repl("eval.typeahead", [("eval", "40+2\r", r"(?m)^42\s")], typeahead=True))
     add(_repl("eval.idle2s", [("eval", "40+2\r", r"(?m)^42\s")], idle=2.0))

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run the latency suite (suite.py), strictly one process at a time, and append one JSON line per run.
 
-usage: bench.py list [REGEX]
+usage: bench.py list [--filter REGEX]
        bench.py run OUT.jsonl [--variants a,b] [--filter REGEX] [--exclude REGEX] [--reps N | --scale F]
                               [--jlprof DIR] [--trace DIR] [--quiet-load X]
        bench.py prime [--variants a,b] [--filter REGEX]      precompile the environments the selected benchmarks need
@@ -124,7 +124,10 @@ def run_cmd(v, b, log, tmp, jlprof_dir=None, trace=None):
         open(f"{tmp}/.julia/config/startup.jl", "w").write('ENV["LAT_STARTUP"] = "1"\nconst __x = 1 + 1\n')
         e["JULIA_DEPOT_PATH"] = f"{tmp}/.julia:" + e["JULIA_DEPOT_PATH"]
     if trace and not b.get("raw"): cmd += [f"--trace-compile={trace}", "--trace-compile-timing"]
-    r = run_proc(cmd + b["args"], e, b.get("timeout", 3600), log, jlprof_dir)
+    cmd += b["args"]
+    if jlprof_dir and b["cat"] == "startup" and b.get("setup") != "drop_caches":  # too short for one run to give enough samples
+        cmd = ["sh", "-c", 'for i in $(seq 25); do "$@"; done', "loop", *cmd]
+    r = run_proc(cmd, e, b.get("timeout", 3600), log, jlprof_dir)
     if cold: shutil.rmtree(cold, ignore_errors=True)
     return r
 
@@ -269,7 +272,7 @@ def main():
                 if b.get("setup") == "drop_caches" and b["kind"] != "repl": drop_caches()
                 fcntl.flock(lock, fcntl.LOCK_EX)  # other measurements and heavy jobs on this machine take the same lock
                 wait_quiet(A.quiet_load)
-                jd = f"{A.jlprof}/{v.name}/{b['name']}" if A.jlprof else None
+                jd = f"{A.jlprof}/{v.name}/{b['name']}#{rnd}" if A.jlprof else None
                 tr = None
                 if A.trace: os.makedirs(f"{A.trace}/{v.name}", exist_ok=True); tr = f"{A.trace}/{v.name}/{b['name']}.trace"
                 if tr and os.path.exists(tr): os.unlink(tr)
