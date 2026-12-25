@@ -48,6 +48,11 @@ let (default, with_c, without_c) = (stacktrace(), stacktrace(true), stacktrace(f
     @test isempty(filter(frame -> frame.from_c, without_c))
 end
 
+# Leaving the C functions out gives the frames that remain after filtering them out of a full trace
+let bt = backtrace()
+    @test stacktrace(bt) == filter(frame -> !frame.from_c, stacktrace(bt, true))
+end
+
 @test StackTraces.lookup(C_NULL) == [StackTraces.UNKNOWN] == StackTraces.lookup(C_NULL + 1) == StackTraces.lookup(C_NULL - 1)
 
 let ct = current_task()
@@ -120,6 +125,12 @@ let ctestptr = cglobal((:ctest, "libccalltest")),
     @test ctest[1].linfo === nothing
     @test ctest[1].from_c
     @test ctest[1].pointer === UInt64(ctestptr)
+
+    # a lookup that skips C frames marks the frame and does not read the library's debug info
+    skipped = StackTraces.lookup(ctestptr, true)
+    @test length(skipped) == 1
+    @test skipped[1].from_c
+    @test skipped[1].pointer === UInt64(ctestptr)
 end
 
 # issue #19655
