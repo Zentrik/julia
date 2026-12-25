@@ -62,7 +62,7 @@ def md():
 
 def html(out, baseline=None):
     """Fill ideas_page.html with the list (and the baseline tables of baseline.py, if given) as one self-contained page."""
-    data = dict(meta=META, areas=AREAS, weights=PROOF, ideas=IDEAS, baseline=json.load(open(baseline)) if baseline else None)
+    data = dict(meta=META, areas=AREAS, weights=PROOF, ideas=IDEAS, prior=PRIOR, baseline=json.load(open(baseline)) if baseline else None)
     page = open(__file__.replace("ideas.py", "ideas_page.html")).read().replace("__DATA__", json.dumps(data).replace("</", "<\\/"))
     open(out, "w").write(page)
 

@@ -13,7 +13,7 @@ first alternates from round to round, so drift and order effects hit all alike. 
 waited for a CPU during the run (psi_cpu_us) and stolen time (steal): report.py can leave disturbed runs out.
 Shared, read-only: $LAT_DEPOT (packages, artifacts; default /opt/jl/depot) and $LAT_ENVS (default /opt/jl/envs).
 """
-import argparse, json, os, pty, re, select, shutil, signal, struct, subprocess, sys, tempfile, threading, time, fcntl, termios
+import atexit, argparse, json, os, pty, re, select, shutil, signal, struct, subprocess, sys, tempfile, threading, time, fcntl, termios
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -50,6 +50,33 @@ def contention():
             if l.startswith("some"): psi = int(l.rsplit("total=", 1)[1])
     except OSError: pass
     return psi, int(open("/proc/stat").readline().split()[8])
+
+
+VIP_DIR = "/opt/jl/vip"
+
+
+def yield_to_vip():
+    """Wait while a job with priority (JL_VIP=1: it keeps a ticket named by its process id) waits for the machine or has it."""
+    while True:
+        live = False
+        try: names = os.listdir(VIP_DIR)
+        except OSError: return
+        for n in names:
+            try: os.kill(int(n), 0); live = True
+            except PermissionError: live = True
+            except (ValueError, ProcessLookupError):  # its owner is gone
+                try: os.unlink(os.path.join(VIP_DIR, n))
+                except OSError: pass
+        if not live: return
+        time.sleep(2)
+
+
+def lock_politely(lock):
+    """Take the machine lock without blocking on it, so that a job with priority that arrives later still goes first."""
+    while True:
+        yield_to_vip()
+        try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB); return
+        except BlockingIOError: time.sleep(0.25)
 
 
 def wait_quiet(limit, patience=120.0):
@@ -258,7 +285,9 @@ def prime(v, env, log):
     stamp = f"{v.pc}/{env}/.primed"
     if os.path.exists(stamp) or env == "none": return
     with open(os.environ.get("LAT_LOCK", "/opt/jl/machine.lock"), "w") as lk:
-        fcntl.flock(lk, fcntl.LOCK_EX); _prime(v, env, log, stamp)
+        if os.environ.get("JL_VIP"): fcntl.flock(lk, fcntl.LOCK_EX)
+        else: lock_politely(lk)
+        _prime(v, env, log, stamp)
 
 
 def _prime(v, env, log, stamp):
@@ -279,6 +308,7 @@ def main():
     ap.add_argument("--quiet-load", type=float, default=0.35, help="wait until fewer than this many CPUs are busy before each run; 0 = never wait")
     ap.add_argument("--tag", default="")
     ap.add_argument("--slice", type=float, default=30.0, help="seconds to keep the machine lock before letting other jobs in (between benchmarks)")
+    ap.add_argument("--vip-yield", type=float, default=45.0, help="with JL_VIP=1 (priority over jobs that use excl, abrun or this harness): seconds to leave the machine to the others after each slice")
     A = ap.parse_args()
     B = [b for b in suite_mod.suite() if re.search(A.filter, b["name"]) and not (A.exclude and re.search(A.exclude, b["name"]))]
     if A.cmd == "list":
@@ -295,12 +325,21 @@ def main():
     out = open(A.out, "a"); primed = set(); lock = open(os.environ.get("LAT_LOCK", "/opt/jl/machine.lock"), "w")
     held = [None]  # when the machine lock was taken, or None
 
+    ticket = os.path.join(VIP_DIR, str(os.getpid())) if os.environ.get("JL_VIP") else None
+    if ticket: os.makedirs(VIP_DIR, exist_ok=True); atexit.register(lambda: os.path.exists(ticket) and os.unlink(ticket))
+
     def take():  # other measurements and heavy jobs on this machine take the same lock
-        if held[0] is None: fcntl.flock(lock, fcntl.LOCK_EX); held[0] = time.monotonic()
+        if held[0] is None:
+            if ticket:
+                open(ticket, "w").close()  # jobs without priority stop asking for the lock while this exists
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            else: lock_politely(lock)
+            held[0] = time.monotonic()
 
     def give(force=False):  # keep the lock for a time slice: fewer foreign jobs between the runs that are compared
         if held[0] is not None and (force or time.monotonic() - held[0] > A.slice):
             fcntl.flock(lock, fcntl.LOCK_UN); held[0] = None; time.sleep(0.05)  # let a waiting job have its turn
+            if ticket and not force: os.unlink(ticket); time.sleep(A.vip_yield)  # a share of the machine for the others
     for rnd in range(max(reps.values())):
         for bi, b in enumerate(B):
             if rnd >= reps[b["name"]]: continue

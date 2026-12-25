@@ -56,8 +56,8 @@ idea("repl-blink", "REPL", "Do not make the next key wait for the prompt blink",
      "stdlib/REPL/src/LineEdit.jl")
 
 idea("stacktrace-lookup", "REPL", "First stack trace: skip C frames early, read symbol tables only when needed", 4, 4, 4, "A",
-     "Resolving the first 22-frame backtrace: 138 -> 51 ms (median of 9 processes); more with package images on the stack",
-     "patch measured, tests running; fork PR to follow",
+     "Resolving the first 22-frame backtrace: 100 -> 48 ms (median of 9 processes; a run on a busier machine gave 138 -> 51)",
+     "patch measured, static analysis and tests pass, review running; fork PR to follow",
      "`stacktrace` looked up every C frame (loading the debug info of libjulia) and then dropped it, and the first lookup in "
      "an image read its whole symbol table although the name comes from the debug info. What remains is decompressing "
      "the debug sections of the system image (about 29 ms) and the line-table lookups.",
@@ -230,8 +230,20 @@ idea("chain-priority", "precompile", "Give the critical chain of packages the CP
      "base/precompilation.jl, src/aotcompile.cpp")
 
 idea("share-identical", "precompile", "Share identical code between versions of a method", 3, 3, 3, "B",
-     "Other session: LLVM instructions -2 to -11% per package (TiffImages -11%, Unitful -10%, DataFrames -2%)",
-     "fork PR 16 (other session)", "", "src/aotcompile.cpp")
+     "Other session: LLVM instructions -2 to -11% per package (TiffImages -11%, Unitful -10%, DataFrames -2%); 7.65% of the IR "
+     "entering LLVM over 17 packages is an exact duplicate of another version of the same method. Estimate 2-3% of a large build",
+     "fork PR 16 (other session); it shows wrong argument types in one backtrace pattern, and a per-call-site table that "
+     "fixes this (about 0.9% of the system image) was being finished there",
+     "", "src/aotcompile.cpp")
+
+idea("compile-once", "precompile", "Compile once: reuse what the workload compiled for the image", 4, 1, 2, "B",
+     "Other session, first prototype, one package, one round: PrettyTables 16 -> 12 s wall, but CPU +10-20% and the image 30% "
+     "larger. 84% of that package's JIT compile time goes to functions the image compiles again",
+     "prototype in progress in the other session, on top of fork PR 10",
+     "A package's precompile workload is compiled at `-O0`, run once and thrown away; then the image compiles the same "
+     "functions at `-O2`. The prototype keeps the module the JIT emits and compiles it at `-O2` on background threads "
+     "into the image, so IR is emitted once.",
+     "src/jitlayers.cpp, src/aotcompile.cpp")
 
 idea("optlevel-images", "precompile", "Honour `@optlevel` in package images", 2, 3, 3, "D",
      "Estimate 2-3% wall for packages that ask for a lower level (Plots, GR, PrettyTables, Revise, JET, every JLL)",
@@ -295,7 +307,7 @@ idea("lowering-micro", "front end", "Lowering: assertions off in release, Symbol
 STATE = {k: v for v, ks in {
     "pr": "membarrier small-code-model image-early share-identical tpde small-fixes",
     "measured": "stacktrace-lookup source-byte-table",
-    "proto": "lazy-codegen init-costs sysimg-prefault repl-precompile repl-blink pkgimage-cow macro-interp optnone-uninferred "
+    "proto": "compile-once lazy-codegen init-costs sysimg-prefault repl-precompile repl-blink pkgimage-cow macro-interp optnone-uninferred "
              "eval-loops print-one-io jit-fixed-cost optlevel-images",
     "upstream": "upstream-65931 upstream-65571 inference-cache tiering link-cached image-objcache spec-signatures opt-builds",
 }.items() for k in ks.split()}
@@ -305,3 +317,52 @@ META = dict(
     lede="Ideas for making Julia start, load packages, run first calls and precompile faster, ranked by the size of the win "
          "and by how easy each is to write and to land. Sizes are tagged with where the number comes from. Robust patches are "
          "open as pull requests on the fork zentrik/julia, none upstream.")
+
+# What the earlier profiling session measured (precompilation of many packages), for the page. Same table shape as baseline.py.
+PRIOR = dict(
+    note="From the earlier session (2026-12-24): the 299 most-downloaded packages in one environment, 673 package images, "
+         "built with `Pkg.precompile()` on 4 cores with nightly 1.15.0-DEV.1421 and profiled with jlprof. Each profile is one "
+         "run, and on that machine timed differences under about 8% are not evidence. Its open leads (PGO and LTO builds, "
+         "sharing identical code, compiling once, a fast back end for throwaway code) are in the ranked list.",
+    groups=[
+        dict(title="Where a 299-package precompile spends its time",
+             note="Source build with fork PRs 3 to 8: 521 s wall, 1,974 CPU-seconds, the 4 cores 95% busy. The official "
+                  "nightly had nearly the same shares in 660 s.",
+             cols=["Stage", "Core time", "What it is"], num=[False, True, False],
+             rows=[["LLVM compiling the package images", "52.3%", "machine code 530 core-seconds, IR optimization 492, splitting into parts 52; no single pass above 14%"],
+                   ["Type inference and Julia's optimizer", "14.5%", ""],
+                   ["JIT for the packages' own workloads", "11.1%", "compiled at `-O0`, run once, thrown away"],
+                   ["Loading dependencies", "4.7%", "1.7% of the build re-validates methods and backedges"],
+                   ["Lowering and macros", "3.4%", "macro code is compiled again in every build"],
+                   ["Writing the image", "2.6%", ""],
+                   ["Running code", "2.4%", ""],
+                   ["Process start and exit", "2.1%", "about 100 ms per image"],
+                   ["Emitting LLVM IR for the image", "1.8%", ""],
+                   ["Idle cores", "about 5%", ""]]),
+        dict(title="How the cost is spread", wrap=True, cols=["Fact", "Number"], num=[False, False],
+             rows=[["Concentration", "15 of 673 images take half of all CPU; the top 10% take 85%; 564 images cost under 1.5 s each"],
+                   ["One package built alone", "57 to 78% of its wall time runs on one core: its workload (inference and the `-O0` JIT) must finish before image code generation starts"],
+                   ["More cores (replay of the scheduler, simulated)", "530 / 295 / 213 / 150 / 145 s at 4 / 8 / 16 / 32 / 64 cores; from 16 cores one chain of dependent packages sets the time"],
+                   ["Same signature compiled in several package builds", "160 s, 13% of traced compile time"],
+                   ["Duplicate code entering LLVM", "7.65% of IR instructions over 17 packages (0 to 20.9%) duplicate another version of the same method"]]),
+        dict(title="What it led to on the fork", note="All open; none reviewed or merged yet.", wrap=True,
+             cols=["Pull request", "Change", "Measured"], num=[False, False, False],
+             rows=[["fork PR 3", "Skip LLVM's IR verifier when emitting images in release builds", "1.14% of the build's CPU (profile share)"],
+                   ["fork PRs 4, 5, 6 and 7", "Fixed costs of every image build: worker launch, starting flisp, hashing when deduplicating, a preferences lookup that packages invalidate", "four small packages build 7 to 25% faster; about 1% of a 33-package build, inside the noise"],
+                   ["fork PR 8", "Skip the collections before writing an image when they cannot matter", "0.9% (profile share, not an A/B)"],
+                   ["fork PR 11", "Small code model for the x86-64 JIT", "JIT -6.6%, about 0.8% of the build; calls made by session-compiled code 17 to 32% faster at run time"],
+                   ["fork PRs 12, 13 and 14", "No verifier when image parts are read back; a small cache in front of the symbol table; no multiversioning annotation with one CPU target", "about 0.6%, 0.3% and 0.2% of the build"],
+                   ["fork PRs 2 and 9", "TPDE back-end experiments, on top of fork PR 1", "for the throwaway JIT code only: -7% wall; for images too: -25% wall, but code about 2x slower on one test and images 12.9% larger"],
+                   ["fork PR 10", "Experiment: compile the image while the package's workload still runs", "one heavy package -18% wall; the 299-package build on 4 cores: no gain; -28% at 16 cores in the replay (simulated)"],
+                   ["fork PR 16", "Share identical code between versions of a method", "LLVM work -2.2 to -11.1% per package (instruction counts); one backtrace pattern shows wrong argument types, fix in progress"],
+                   ["fork PR 17", "Emit an image's code in the same order in every build", "needed before image code can be reused from the object cache; build time unchanged"]]),
+        dict(title="Tested and ruled out", wrap=True, cols=["Idea", "Result"], num=[False, False],
+             rows=[["A faster malloc (mimalloc, jemalloc)", "no difference over three rounds"],
+                   ["Helper threads for the JIT", "nightly emits each batch as one module, so there is nothing to share out"],
+                   ["Turning off Loop Strength Reduction", "up to 63% of back-end time for one package, but a 3D stencil ran 52% slower; belongs in LLVM"],
+                   ["Backedge arrays when images load", "at most 0.3%"],
+                   ["A larger GC budget in precompile workers", "0 to 3% for 300 MB more memory per worker"],
+                   ["More scheduler slots, priorities for code generation threads", "no gain in the replay"],
+                   ["Skipping passes on `jfptr` wrappers, merging the wrappers, separating the IRCE cleanup, a cheaper dependency check", "no gain"],
+                   ["Removing duplicate versions before LLVM", "under 1 to 2% (estimate): which versions are duplicates is only known after inference"]]),
+    ])

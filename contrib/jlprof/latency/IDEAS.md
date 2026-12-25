@@ -7,7 +7,7 @@ session, C = upper bound or stand-in measured here, D = estimate. Rank = win x (
 | # | Idea | Area | Win | Ease | Land | Proof | Size of the win | Status |
 |---|---|---|---|---|---|---|---|---|
 | 1 | [Register for `membarrier` before the first thread starts](#membarrier) | startup | 4 | 5 | 5 | A | `julia -e 0` 41.0 -> 21.9 ms (-47%) with default threads; about 16-20 ms off every process exit | fork PR 15, all checks green |
-| 2 | [First stack trace: skip C frames early, read symbol tables only when needed](#stacktrace-lookup) | REPL | 4 | 4 | 4 | A | Resolving the first 22-frame backtrace: 138 -> 51 ms (median of 9 processes); more with package images on the stack | patch measured, tests running; fork PR to follow |
+| 2 | [First stack trace: skip C frames early, read symbol tables only when needed](#stacktrace-lookup) | REPL | 4 | 4 | 4 | A | Resolving the first 22-frame backtrace: 100 -> 48 ms (median of 9 processes; a run on a busier machine gave 138 -> 51) | patch measured, static analysis and tests pass, review running; fork PR to follow |
 | 3 | [Do not make the next key wait for the prompt blink](#repl-blink) | REPL | 4 | 5 | 5 | C | A key typed after a beep (backspace on an empty line, failed completion) waits up to 0.25 s: 0.372 s against 0.155 s measured | prototype in progress |
 | 4 | [Close the precompile gaps of the REPL](#repl-precompile) | REPL | 4 | 4 | 5 | C | Compile time that would go away: first help query 75 ms, first Float64 matrix 130 ms, first error 190 ms, 3-18 ms before the first prompt | prototype in progress |
 | 5 | [Object-cache key independent of line numbers and checkout path](#objcache-lines) | first call | 4 | 3 | 4 | B | Upstream issue: DataFrames tests take 8 s with all hits, 13 s after a one-line edit, 20 s from another folder | idea; upstream issue 65790 open, no PR |
@@ -19,7 +19,7 @@ session, C = upper bound or stand-in measured here, D = estimate. Rank = win x (
 | 11 | [Precompile widely shared Base specializations once](#dup-specializations) | precompile | 3 | 3 | 4 | B | Earlier session: 13% of compile time in a 299-package build is a signature that another package compiled too; the share owned by Base is unknown (estimate 3-6% of CPU) | idea; needs the owner breakdown first |
 | 12 | [Native code in an image only for what the workload ran](#only-what-ran) | precompile | 5 | 3 | 2 | C | Toy workload: the code that was only inferred costs as much LLVM time (1.12 s) as the code that ran (about 1.1 s). If that held, 10-25% of precompile CPU | to be measured on real packages |
 | 13 | [Cut the fixed cost of compiling one small function](#jit-fixed-cost) | first call | 4 | 3 | 3 | C | A trivial function costs 2.36 ms at -O2 (1.53 ms at -O0, 0.5-0.65 ms with a warm object cache, 0.019 ms interpreted); the optimizer is only 0.15-0.66 ms of it | profiling and prototype in progress |
-| 14 | [Share identical code between versions of a method](#share-identical) | precompile | 3 | 3 | 3 | B | Other session: LLVM instructions -2 to -11% per package (TiffImages -11%, Unitful -10%, DataFrames -2%) | fork PR 16 (other session) |
+| 14 | [Share identical code between versions of a method](#share-identical) | precompile | 3 | 3 | 3 | B | Other session: LLVM instructions -2 to -11% per package (TiffImages -11%, Unitful -10%, DataFrames -2%); 7.65% of the IR entering LLVM over 17 packages is an exact duplicate of another version of the same method. Estimate 2-3% of a large build | fork PR 16 (other session); it shows wrong argument types in one backtrace pattern, and a per-call-site table that fixes this (about 0.9% of the system image) was being finished there |
 | 15 | [Small wastes found in the build profile](#small-fixes) | precompile | 2 | 5 | 4 | B | 0.2-1.1% of build CPU each: IR verifier at emit and at shard read-back, flisp start, dedup rehash, worker launch compiles, preferences recompile, pre-save collections, symbol cache, single-target multiversioning | fork PRs 3-8 and 12-14; PR 12 duplicates upstream PR 65222 |
 | 16 | [Interpret top-level `for ... @eval ... end` loops again](#eval-loops) | first call | 2 | 5 | 5 | C | 2.1-2.5 ms per loop; 869 such loops in 129 of 461 packages of the depot: about 2 s per depot build, 70-120 ms in the heaviest packages | prototype in progress |
 | 17 | [Compile the image while the workload still runs](#image-early) | precompile | 4 | 2 | 2 | B | Earlier session: -18% for single packages, nothing for a 299-package build on 4 busy cores; per-environment builds have 1-2 idle cores, so estimate 8-15% there | fork PR 10 (experiment); keeps the heap alive during LLVM work, against upstream PR 63531 |
@@ -37,29 +37,30 @@ session, C = upper bound or stand-in measured here, D = estimate. Rank = win x (
 | 29 | [Prefetch dependency images on a cold page cache](#load-prefetch) | load | 3 | 4 | 3 | D | Estimate 20-50% of the I/O wait of the first load after boot; nothing warm | idea |
 | 30 | [Follow upstream's backedges stored in the image](#upstream-65571) | load | 3 | 3 | 1 | B | Upstream: -6 to -12% load time, cache files +9% | upstream draft PR 65571; its author doubts it is worth the complexity |
 | 31 | [Link cached native code without regenerating its IR](#link-cached) | first call | 4 | 2 | 1 | B | Upstream prototype: whole-process time with a warm cache -8% to -43% | upstream PR 66025 closed, on the list of tracking issue 66035 |
-| 32 | [Stop inferring compilation signatures speculatively](#spec-signatures) | precompile | 2 | 4 | 2 | B | Upstream: 1 in 20 of those signatures is ever compiled in a session; -1.3 to -4.3% on their run metrics. In a precompile worker each one is also compiled into the image: estimate 1-4% of precompile CPU | upstream PR 65322 and 65321 open; the precompile side is unmeasured |
-| 33 | [Binary search in `SourceByteTable` instead of a copy per statement](#source-byte-table) | front end | 1 | 5 | 5 | A | Lowering three Base files: -4.0 to -4.6% time, -7.8% allocation (research prototype, 7 paired rounds); far more for long generated files | small patch written by a research agent; to be finished |
-| 34 | [Commit GC pages in batches](#gc-first-touch) | compiler | 2 | 4 | 3 | C | First writes to fresh GC pages are 4.0-4.5% of the samples of one inference entry in a fresh process | idea |
-| 35 | [Skip edge verification for an image whose dependencies are the whole session](#edge-walk) | REPL | 3 | 3 | 3 | D | Estimate 8-12 ms at REPL start (21% of the REPL image load) | idea |
-| 36 | [Stop package loads from writing all over the system image](#sysimg-dirty-pages) | REPL | 3 | 3 | 3 | D | Estimate 5-15 ms at REPL start and about 20 MB less private memory (the REPL stack dirties 33 MB of sys.so.ji) | idea |
-| 37 | [Follow upstream's cross-session cache of inferred code](#inference-cache) | first call | 5 | 1 | 1 | B | Upstream: -73% warm run on their TTFX suite. Here, with a warm object cache, inference is 85-90% of what is left of a first call | upstream draft PR 65829, tracking issue 66035 |
-| 38 | [Trim small fixed costs of process start](#init-costs) | startup | 2 | 4 | 4 | D | Estimate 2-3 ms of about 21 ms: CPU feature detection, a sort of the clone table, serializer tables, repeated file probes in the loader | prototype in progress |
-| 39 | [Fault in the written part of the system image in one call; skip the unused slides bitmap](#sysimg-prefault) | startup | 2 | 4 | 4 | D | Estimate 1.5-2.5 ms per start | prototype in progress (with the package-image page faults) |
-| 40 | [Memoize `entry_point_and_project_file` in the loading cache](#load-memo) | load | 1 | 5 | 4 | B | 0.7 ms per `using Pkg` on Linux (367 of 747 `stat` calls repeat); several times that on Windows and macOS (estimate) | idea |
-| 41 | [Cheaper object-cache key in the JIT](#objcache-key) | precompile | 1 | 4 | 4 | B | The key costs 0.9% of build CPU, nearly all in writing bitcode just to hash it | idea |
-| 42 | [TPDE as a fast back end](#tpde) | precompile | 4 | 1 | 1 | B | Earlier session: a 299-package build 25% faster, but image code about 2x slower and no line tables | fork PRs 1, 2, 9 (experiments) |
-| 43 | [Store function pointers of the system image as offsets](#fewer-relocs) | startup | 2 | 3 | 3 | D | Estimate 1-3 ms per start (117,109 dynamic relocations in sys.so today) | idea |
-| 44 | [Cache-file I/O hygiene](#load-io) | load | 1 | 4 | 3 | B | Warm: under 0.5% of a load. Cold: estimate 25-250 ms for 257 images and 18 MB less to read | idea |
-| 45 | [Map and relocate upcoming images on a helper thread](#load-thread) | load | 3 | 2 | 2 | D | Estimate 40-60 ms of wall time per large load on 2+ cores | idea |
-| 46 | [Lazy library loading in JLL wrappers](#jll-lazy) | load | 2 | 3 | 3 | D | Estimate tens of ms on JLL-heavy stacks | idea; lives in JLLWrappers.jl, not in Julia |
-| 47 | [Honour `@optlevel` in package images](#optlevel-images) | precompile | 2 | 3 | 3 | D | Estimate 2-3% wall for packages that ask for a lower level (Plots, GR, PrettyTables, Revise, JET, every JLL) | upper bound being measured |
-| 48 | [Overlap the serial steps of image output](#serial-overlap) | precompile | 2 | 3 | 3 | D | Estimate 2-4% of the wall time of a chain-bound build | idea |
-| 49 | [Cheaper bookkeeping in inlining and source decoding](#inference-micro) | compiler | 1 | 4 | 4 | C | Inlining is 15-17% of an inference entry, decoding method source 3.6%; estimate 2-5% of inference time, under 1% of a build | idea |
-| 50 | [Show uninferred compiles in `--trace-compile`](#trace-uninferred) | first call | 1 | 5 | 4 | D | No speedup; makes macro expanders and top-level thunks visible in the existing tooling | idea |
-| 51 | [Keep CodeInstance pages clean at startup](#clean-ci-pages) | startup | 2 | 2 | 2 | D | Estimate 3-5 ms per start and about 5 MB less private memory per process | idea; the thunk part was tried and closed upstream (PR 63070) |
-| 52 | [Blocking waits instead of polling in the jobserver](#jobserver-wait) | precompile | 1 | 4 | 4 | D | Estimate 0.5-1.5% wall on builds that keep all cores busy | idea |
-| 53 | [No optimization for specializations that always throw](#throw-optnone) | precompile | 1 | 4 | 3 | D | Estimate 0.5-1% of build CPU (4.5% of the specializations in the system image return `Union{}`) | idea |
-| 54 | [Lowering: assertions off in release, Symbols kept, fewer allocations, native macros for wrappers](#lowering-micro) | front end | 1 | 3 | 3 | D | Each 3-10% of lowering time, which is 3.4% of a package build | ideas |
+| 32 | [Compile once: reuse what the workload compiled for the image](#compile-once) | precompile | 4 | 1 | 2 | B | Other session, first prototype, one package, one round: PrettyTables 16 -> 12 s wall, but CPU +10-20% and the image 30% larger. 84% of that package's JIT compile time goes to functions the image compiles again | prototype in progress in the other session, on top of fork PR 10 |
+| 33 | [Stop inferring compilation signatures speculatively](#spec-signatures) | precompile | 2 | 4 | 2 | B | Upstream: 1 in 20 of those signatures is ever compiled in a session; -1.3 to -4.3% on their run metrics. In a precompile worker each one is also compiled into the image: estimate 1-4% of precompile CPU | upstream PR 65322 and 65321 open; the precompile side is unmeasured |
+| 34 | [Binary search in `SourceByteTable` instead of a copy per statement](#source-byte-table) | front end | 1 | 5 | 5 | A | Lowering three Base files: -4.0 to -4.6% time, -7.8% allocation (research prototype, 7 paired rounds); far more for long generated files | small patch written by a research agent; to be finished |
+| 35 | [Commit GC pages in batches](#gc-first-touch) | compiler | 2 | 4 | 3 | C | First writes to fresh GC pages are 4.0-4.5% of the samples of one inference entry in a fresh process | idea |
+| 36 | [Skip edge verification for an image whose dependencies are the whole session](#edge-walk) | REPL | 3 | 3 | 3 | D | Estimate 8-12 ms at REPL start (21% of the REPL image load) | idea |
+| 37 | [Stop package loads from writing all over the system image](#sysimg-dirty-pages) | REPL | 3 | 3 | 3 | D | Estimate 5-15 ms at REPL start and about 20 MB less private memory (the REPL stack dirties 33 MB of sys.so.ji) | idea |
+| 38 | [Follow upstream's cross-session cache of inferred code](#inference-cache) | first call | 5 | 1 | 1 | B | Upstream: -73% warm run on their TTFX suite. Here, with a warm object cache, inference is 85-90% of what is left of a first call | upstream draft PR 65829, tracking issue 66035 |
+| 39 | [Trim small fixed costs of process start](#init-costs) | startup | 2 | 4 | 4 | D | Estimate 2-3 ms of about 21 ms: CPU feature detection, a sort of the clone table, serializer tables, repeated file probes in the loader | prototype in progress |
+| 40 | [Fault in the written part of the system image in one call; skip the unused slides bitmap](#sysimg-prefault) | startup | 2 | 4 | 4 | D | Estimate 1.5-2.5 ms per start | prototype in progress (with the package-image page faults) |
+| 41 | [Memoize `entry_point_and_project_file` in the loading cache](#load-memo) | load | 1 | 5 | 4 | B | 0.7 ms per `using Pkg` on Linux (367 of 747 `stat` calls repeat); several times that on Windows and macOS (estimate) | idea |
+| 42 | [Cheaper object-cache key in the JIT](#objcache-key) | precompile | 1 | 4 | 4 | B | The key costs 0.9% of build CPU, nearly all in writing bitcode just to hash it | idea |
+| 43 | [TPDE as a fast back end](#tpde) | precompile | 4 | 1 | 1 | B | Earlier session: a 299-package build 25% faster, but image code about 2x slower and no line tables | fork PRs 1, 2, 9 (experiments) |
+| 44 | [Store function pointers of the system image as offsets](#fewer-relocs) | startup | 2 | 3 | 3 | D | Estimate 1-3 ms per start (117,109 dynamic relocations in sys.so today) | idea |
+| 45 | [Cache-file I/O hygiene](#load-io) | load | 1 | 4 | 3 | B | Warm: under 0.5% of a load. Cold: estimate 25-250 ms for 257 images and 18 MB less to read | idea |
+| 46 | [Map and relocate upcoming images on a helper thread](#load-thread) | load | 3 | 2 | 2 | D | Estimate 40-60 ms of wall time per large load on 2+ cores | idea |
+| 47 | [Lazy library loading in JLL wrappers](#jll-lazy) | load | 2 | 3 | 3 | D | Estimate tens of ms on JLL-heavy stacks | idea; lives in JLLWrappers.jl, not in Julia |
+| 48 | [Honour `@optlevel` in package images](#optlevel-images) | precompile | 2 | 3 | 3 | D | Estimate 2-3% wall for packages that ask for a lower level (Plots, GR, PrettyTables, Revise, JET, every JLL) | upper bound being measured |
+| 49 | [Overlap the serial steps of image output](#serial-overlap) | precompile | 2 | 3 | 3 | D | Estimate 2-4% of the wall time of a chain-bound build | idea |
+| 50 | [Cheaper bookkeeping in inlining and source decoding](#inference-micro) | compiler | 1 | 4 | 4 | C | Inlining is 15-17% of an inference entry, decoding method source 3.6%; estimate 2-5% of inference time, under 1% of a build | idea |
+| 51 | [Show uninferred compiles in `--trace-compile`](#trace-uninferred) | first call | 1 | 5 | 4 | D | No speedup; makes macro expanders and top-level thunks visible in the existing tooling | idea |
+| 52 | [Keep CodeInstance pages clean at startup](#clean-ci-pages) | startup | 2 | 2 | 2 | D | Estimate 3-5 ms per start and about 5 MB less private memory per process | idea; the thunk part was tried and closed upstream (PR 63070) |
+| 53 | [Blocking waits instead of polling in the jobserver](#jobserver-wait) | precompile | 1 | 4 | 4 | D | Estimate 0.5-1.5% wall on builds that keep all cores busy | idea |
+| 54 | [No optimization for specializations that always throw](#throw-optnone) | precompile | 1 | 4 | 3 | D | Estimate 0.5-1% of build CPU (4.5% of the specializations in the system image return `Union{}`) | idea |
+| 55 | [Lowering: assertions off in release, Symbols kept, fewer allocations, native macros for wrappers](#lowering-micro) | front end | 1 | 3 | 3 | D | Each 3-10% of lowering time, which is 3.4% of a package build | ideas |
 
 ## Details
 
@@ -126,8 +127,8 @@ Entry-point thunks plus a side table for code pointers, so that loading an image
 
 `stacktrace` looked up every C frame (loading the debug info of libjulia) and then dropped it, and the first lookup in an image read its whole symbol table although the name comes from the debug info. What remains is decompressing the debug sections of the system image (about 29 ms) and the line-table lookups.
 
-- Size: Resolving the first 22-frame backtrace: 138 -> 51 ms (median of 9 processes); more with package images on the stack
-- Status: patch measured, tests running; fork PR to follow
+- Size: Resolving the first 22-frame backtrace: 100 -> 48 ms (median of 9 processes; a run on a busier machine gave 138 -> 51)
+- Status: patch measured, static analysis and tests pass, review running; fork PR to follow
 - See: src/debuginfo.cpp, base/stacktraces.jl
 
 <a id="repl-blink"></a>
@@ -404,8 +405,8 @@ An image gets native code for everything that was inferred. The rest could keep 
 
 
 
-- Size: Other session: LLVM instructions -2 to -11% per package (TiffImages -11%, Unitful -10%, DataFrames -2%)
-- Status: fork PR 16 (other session)
+- Size: Other session: LLVM instructions -2 to -11% per package (TiffImages -11%, Unitful -10%, DataFrames -2%); 7.65% of the IR entering LLVM over 17 packages is an exact duplicate of another version of the same method. Estimate 2-3% of a large build
+- Status: fork PR 16 (other session); it shows wrong argument types in one backtrace pattern, and a per-call-site table that fixes this (about 0.9% of the system image) was being finished there
 - See: src/aotcompile.cpp
 
 <a id="small-fixes"></a>
@@ -442,6 +443,15 @@ Per-environment builds are bound by one chain of 2-9 packages (90-99% of wall ti
 - Size: The same Parsers build takes 11.6 s in a small environment and 31.5 s in a large one. Estimate 3-7% wall on 4 cores
 - Status: idea; pre-test with fewer worker slots is free
 - See: base/precompilation.jl, src/aotcompile.cpp
+
+<a id="compile-once"></a>
+**Compile once: reuse what the workload compiled for the image** (win 4, ease 1, land 2, proof B; rank score 5.1)
+
+A package's precompile workload is compiled at `-O0`, run once and thrown away; then the image compiles the same functions at `-O2`. The prototype keeps the module the JIT emits and compiles it at `-O2` on background threads into the image, so IR is emitted once.
+
+- Size: Other session, first prototype, one package, one round: PrettyTables 16 -> 12 s wall, but CPU +10-20% and the image 30% larger. 84% of that package's JIT compile time goes to functions the image compiles again
+- Status: prototype in progress in the other session, on top of fork PR 10
+- See: src/jitlayers.cpp, src/aotcompile.cpp
 
 <a id="spec-signatures"></a>
 **Stop inferring compilation signatures speculatively** (win 2, ease 4, land 2, proof B; rank score 5.1)

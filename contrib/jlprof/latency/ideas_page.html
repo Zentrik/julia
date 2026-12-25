@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Julia latency ideas</title>
-<meta name="claude:search" content="A ranked list of ideas for making Julia start, load packages, run first calls and precompile faster. Each idea carries scores for size of win, ease of the change and chance of landing upstream, with the measurement behind it. A matrix plots win against ease of landing, and a filterable list opens the details of each idea. Below it are the benchmark suite and baseline timings for Julia nightly.">
+<meta name="claude:search" content="A ranked list of ideas for making Julia start, load packages, run first calls and precompile faster. Each idea carries scores for size of win, ease of the change and chance of landing upstream, with the measurement behind it. A matrix plots win against ease of landing, and a filterable list opens the details of each idea. Below it are the results of the earlier profiling of package precompilation (where the time goes, what each fork pull request measured, what was ruled out), and the benchmark suite with baseline timings for Julia nightly.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans+Condensed:wght@600&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
@@ -135,6 +135,7 @@ th, td { text-align: left; padding: 7px 14px 7px 0; border-bottom: 1px solid var
 th { font-weight: 500; font-size: 12px; color: var(--ink-2); border-bottom-color: var(--line-2); white-space: nowrap; }
 td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; font-family: var(--font-mono); font-size: 13px; white-space: nowrap; }
 td.k { white-space: nowrap; font-weight: 500; }
+td.k.wrap { white-space: normal; min-width: 150px; max-width: 36ch; }
 .two { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 18px 32px; }
 .scale { display: grid; grid-template-columns: 22px minmax(0, 1fr); gap: 3px 10px; font-size: 13.5px; margin-top: 6px; }
 .scale b { font: 500 13px var(--font-mono); color: var(--ink-2); }
@@ -211,6 +212,11 @@ td.k { white-space: nowrap; font-weight: 500; }
     <div class="card-head"><h2 id="sc-h">How the scores work</h2>
       <p>Rank score = win &times; (ease + land) / 2 &times; a weight for the evidence. An unmeasured estimate counts half as much as a measured patch.</p></div>
     <div class="two" id="scales"></div>
+  </section>
+
+  <section class="card" aria-labelledby="pw-h" id="prior-card">
+    <div class="card-head"><h2 id="pw-h">Earlier profiling of precompilation</h2><p id="pw-note"></p></div>
+    <div id="prior"></div>
   </section>
 
   <section class="card" aria-labelledby="bl-h" id="baseline-card">
@@ -383,19 +389,24 @@ function render() {
 }
 
 // ---- baseline ----
-(function baseline() {
-  const B = D.baseline; if (!B || !B.groups || !B.groups.length) { $("baseline-card").hidden = true; return; }
-  rich($("bl-note"), B.note);
-  const box = $("baseline");
-  for (const g of B.groups) {
+function tables(card, note, box, T) {  // groups of plain tables: {title, note, cols, num, rows, wrap}
+  if (!T || !T.groups || !T.groups.length) { $(card).hidden = true; return; }
+  rich($(note), T.note || "");
+  for (const g of T.groups) {
     const w = el("div", "grp"); w.appendChild(el("h3", null, g.title)); if (g.note) rich(w.appendChild(el("p", "muted")), g.note).style.fontSize = "13px";
     const sc = el("div", "tbl-scroll"), t = el("table"), tr = el("tr");
     g.cols.forEach((c, i) => tr.appendChild(el("th", i && g.num[i] ? "num" : "", c))); t.appendChild(el("thead")).appendChild(tr);
     const tb = t.appendChild(el("tbody"));
-    for (const r of g.rows) { const x = el("tr"); r.forEach((c, i) => { const td = el("td", i === 0 ? "k" : (g.num[i] ? "num" : "")); if (g.num[i] || i === 0) td.textContent = c; else rich(td, c); x.appendChild(td); }); tb.appendChild(x); }
-    sc.appendChild(t); w.appendChild(sc); box.appendChild(w);
+    for (const r of g.rows) {
+      const x = el("tr");
+      r.forEach((c, i) => { const td = el("td", i === 0 ? (g.wrap ? "k wrap" : "k") : (g.num[i] ? "num" : "")); if (g.num[i]) td.textContent = c; else rich(td, c); x.appendChild(td); });
+      tb.appendChild(x);
+    }
+    sc.appendChild(t); w.appendChild(sc); $(box).appendChild(w);
   }
-})();
+}
+tables("prior-card", "pw-note", "prior", D.prior);
+tables("baseline-card", "bl-note", "baseline", D.baseline);
 
 // ---- boot: state survives a reload after a new version is published ----
 function start(saved) {
