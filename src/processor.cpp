@@ -60,7 +60,7 @@ static inline jl_image_t load_sysimg_target(jl_image_buf_t image, F &&callback, 
     }
     JL_GC_POP();
 
-    if (pointers->header->version != 1) {
+    if (pointers->header->version != 2) {
         jl_error("Image file is not compatible with this version of Julia");
     }
 
@@ -224,6 +224,8 @@ static inline jl_image_t load_sysimg_target(jl_image_buf_t image, F &&callback, 
     }
 
     res.jl_small_typeof = pointers->jl_small_typeof;
+    res.calls = pointers->calls;
+    res.ncalls = pointers->header->ncalls;
 
     return res;
 }

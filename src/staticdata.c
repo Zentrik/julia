@@ -2203,10 +2203,13 @@ static void jl_write_values(jl_serializer_state *s) JL_CANSAFEPOINT JL_GC_DISABL
                 newci->time_infer_self = 0;
                 jl_atomic_store_relaxed(&newci->time_compile, 0.0);
                 jl_atomic_store_relaxed(&newci->invoke, NULL);
-                // preserve only JL_CI_FLAGS_NATIVE_CACHE_VALID and JL_CI_FLAGS_UNIQUE_BACKEDGES bits
-                jl_atomic_store_relaxed(&newci->flags, jl_atomic_load_relaxed(&newci->flags) & (JL_CI_FLAGS_NATIVE_CACHE_VALID | JL_CI_FLAGS_UNIQUE_BACKEDGES));
-                jl_atomic_store_relaxed(&newci->specptr.fptr, NULL);
                 ci_fptrs_t fptrs = ci_native_code(ci);
+                // preserve only these bits
+                uint8_t flags = JL_CI_FLAGS_NATIVE_CACHE_VALID | JL_CI_FLAGS_UNIQUE_BACKEDGES;
+                if (fptrs.specptr.kind == FUNCTION_NATIVE)
+                    flags |= JL_CI_FLAGS_SHARED_SPECPTR;
+                jl_atomic_store_relaxed(&newci->flags, jl_atomic_load_relaxed(&newci->flags) & flags);
+                jl_atomic_store_relaxed(&newci->specptr.fptr, NULL);
                 write_ci_fptr(s, reloc_offset, offsetof(jl_code_instance_t, invoke), FPTR_INVOKE, fptrs.invoke);
                 write_ci_fptr(s, reloc_offset, offsetof(jl_code_instance_t, specptr.fptr), 0, fptrs.specptr);
             }
@@ -2512,8 +2515,11 @@ static void jl_update_all_fptrs(jl_image_t *image, char *heap, const uintptr_t *
     if (fvars.nptrs == 0) {
         // the native code is not used, so these CodeInstances must be compiled again
         for (i = 0; i < img_fvars_max; i++) {
-            if (offsets[i])
-                jl_atomic_store_relaxed(&((jl_code_instance_t*)(base + (offsets[i] & ~FPTR_INVOKE)))->invoke, NULL);
+            if (offsets[i]) {
+                jl_code_instance_t *codeinst = (jl_code_instance_t*)(base + (offsets[i] & ~FPTR_INVOKE));
+                jl_atomic_store_relaxed(&codeinst->invoke, NULL);
+                jl_atomic_fetch_and_relaxed(&codeinst->flags, ~JL_CI_FLAGS_SHARED_SPECPTR);
+            }
         }
         return;
     }
@@ -2555,7 +2561,7 @@ static void jl_update_all_fptrs(jl_image_t *image, char *heap, const uintptr_t *
         }
     }
     // Tell LLVM about the native code
-    jl_register_fptrs(image->base, &fvars, linfos, img_fvars_max);
+    jl_register_fptrs(image, linfos, img_fvars_max);
 }
 
 static reloc_t reloc_for(jl_serializer_state *s, jl_value_t *v) JL_CANSAFEPOINT JL_GC_DISABLED

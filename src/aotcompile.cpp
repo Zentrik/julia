@@ -20,6 +20,8 @@
 #include <llvm/IR/AttributeMask.h>
 #include <llvm/IR/PassManager.h>
 #include <llvm/IR/Verifier.h>
+#include <llvm/IR/StructuralHash.h>
+#include <llvm/Transforms/Utils/FunctionComparator.h>
 #include <llvm/Transforms/Utils/ModuleUtils.h>
 #include <llvm/Passes/PassBuilder.h>
 #  include <llvm/Plugins/PassPlugin.h>
@@ -172,6 +174,8 @@ typedef struct {
     // coverage counters emitted into the image: (file, line, flags, symbol),
     // serialized as the `jl_image_coverage` table
     SmallVector<std::tuple<std::string, int32_t, uint32_t, std::string>, 0> jl_coverage_entries;
+    // the array of `jl_image_call_t`
+    SmallVector<uint32_t, 0> jl_calls;
 } jl_native_code_desc_t;
 
 extern "C" JL_DLLEXPORT_CODEGEN
@@ -654,6 +658,7 @@ namespace {
 struct jl_aot_params_t {
     int reuse_method_roots;
     jl_array_t *foreign_link_policy; // svec(owner, k, symbol, mode) per foreign call linked natively, or NULL
+    bool merge_functions; // whether CodeInstances can share a function
 };
 } // namespace
 
@@ -671,7 +676,7 @@ void *jl_create_native_impl(jl_array_t *codeinfos, int external_linkage, int reu
 {
     uint64_t start = jl_typeinf_timing_begin();
     auto data = (jl_native_code_desc_t *)aot_emit_native(codeinfos, NULL, NULL, external_linkage ? 1 : 0,
-                                                         {reuse_method_roots, foreign_link_policy});
+                                                         {reuse_method_roots, foreign_link_policy, true});
 
     // move everything inside, now that we've merged everything
     // (before adding the exported headers)
@@ -852,9 +857,29 @@ static jl_code_instance_t *jl_get_ci_equiv_range(jl_code_instance_t *ci JL_PROPA
 }
 
 
+// A call from the function of one CodeInstance to that of another one
+struct aot_call_t {
+    const Function *caller;
+    unsigned pc;
+    jl_code_instance_t *callee;
+};
+
 // Static version of JuliaOJIT::linkOutput
-static void aot_link_output(jl_codegen_output_t &out) JL_CANSAFEPOINT
+// Adds the calls to functions that CodeInstances could share to `calls`, unless it is NULL.
+static void aot_link_output(jl_codegen_output_t &out, SmallVectorImpl<aot_call_t> *calls) JL_CANSAFEPOINT
 {
+    auto record_calls = [&](const Function &F, jl_code_instance_t *callee) JL_NOTSAFEPOINT {
+        for_each_caller(F, [&](const Function *caller, unsigned pc) JL_NOTSAFEPOINT {
+            calls->push_back({caller, pc, callee});
+        });
+    };
+    if (calls) {
+        // recursive calls do not have a call target
+        for (auto &[ci, funcs] : out.ci_funcs) {
+            if (funcs.specptr)
+                record_calls(*funcs.specptr, ci);
+        }
+    }
     jl_compiled_by_mi_t by_mi;
     for (auto &[call, target] : out.call_targets) {
         auto [ci, api] = call;
@@ -877,11 +902,24 @@ static void aot_link_output(jl_codegen_output_t &out) JL_CANSAFEPOINT
         jl_codeinst_funcs_t<Value *> funcs;
         if (it != out.ci_funcs.end()) {
             funcs = {it->second.invoke_api, it->second.invoke, it->second.specptr};
+            if (calls && api == JL_INVOKE_SPECSIG)
+                record_calls(*target.decl, it->first);
         }
         else if (out.external_linkage && api == JL_INVOKE_SPECSIG &&
                  (jl_atomic_load_relaxed(&ci->flags) & JL_CI_FLAGS_FROM_IMAGE)) {
             Function *f = emit_pkg_plt_thunk(out, ci, target.decl);
             funcs = {JL_INVOKE_SPECSIG, nullptr, f};
+            if (calls && (jl_atomic_load_relaxed(&ci->flags) & JL_CI_FLAGS_SHARED_SPECPTR)) {
+                record_calls(*target.decl, ci);
+                // the backtrace needs a reference to it
+                GlobalVariable *&GV = out.global_targets[ci];
+                if (!GV) {
+                    Module &M = out.get_module();
+                    GV = new GlobalVariable(M, PointerType::getUnqual(M.getContext()), false,
+                                            GlobalVariable::ExternalLinkage, nullptr,
+                                            out.make_name("jl_callee"));
+                }
+            }
         }
         else {
             Function *f = emit_tojlinvoke(ci, StringRef(), out);
@@ -898,6 +936,174 @@ static void aot_link_output(jl_codegen_output_t &out) JL_CANSAFEPOINT
 
         target.decl->replaceAllUsesWith(funcs.specptr);
         target.decl->eraseFromParent();
+    }
+}
+
+// The backtraces of a merged function are made from the debug info of the CodeInstance that was
+// running and the statement number in the debug location, so the numbers have to be the same.
+static bool haveSameDebugLocs(const Function &F, const Function &G) JL_NOTSAFEPOINT
+{
+    if (F.size() != G.size())
+        return false;
+    for (auto [BF, BG] : zip(F, G)) {
+        if (BF.size() != BG.size())
+            return false;
+        for (auto [I, J] : zip(BF, BG)) {
+            const DILocation *L = I.getDebugLoc(), *K = J.getDebugLoc();
+            if (I.getOpcode() != J.getOpcode() || !L != !K)
+                return false;
+            while (L && L->getInlinedAt())
+                L = L->getInlinedAt();
+            while (K && K->getInlinedAt())
+                K = K->getInlinedAt();
+            if (L && (L->getLine() != K->getLine() || L->getColumn() != K->getColumn()))
+                return false;
+        }
+    }
+    return true;
+}
+
+// Compiling a method for different types often gives the same code, for example if the types
+// only differ in what is behind a pointer. Compile only the first of those functions, and let the
+// CodeInstances of the others share it.
+//
+// The address of such a function does not tell which CodeInstance was running, so `jl_calls` gets
+// the ones that are called, for backtraces (see `stacktrace` in stacktraces.jl). Dynamic calls use
+// the `jfptr_` wrappers, which are not merged.
+static void mergeIdenticalFunctions(jl_native_code_desc_t *data, ArrayRef<aot_call_t> calls) JL_NOTSAFEPOINT
+{
+    auto &fvars = data->jl_sysimg_fvars;
+    SmallVector<jl_method_t *, 0> methods(fvars.size());
+    DenseMap<const Value *, unsigned> specptrs;
+    for (auto &[ci, ids] : data->jl_fvar_map) {
+        auto [invoke_id, specptr_id] = ids;
+        jl_atomic_fetch_and_relaxed(&ci->flags, ~JL_CI_FLAGS_SHARED_SPECPTR);
+        if (specptr_id == 0)
+            continue;
+        specptrs[fvars[specptr_id - 1]] = specptr_id - 1;
+        jl_value_t *def = jl_get_ci_mi(ci)->def.value;
+        if ((int32_t)invoke_id > 0 && jl_is_method(def))
+            methods[specptr_id - 1] = (jl_method_t *)def;
+    }
+    SmallVector<unsigned, 0> callers;
+    for (auto &call : calls) {
+        auto it = specptrs.find(call.caller);
+        callers.push_back(it == specptrs.end() ? ~0u : it->second);
+    }
+
+    // Only compare the versions of one method that have the same hash. The hash does not depend on
+    // which functions are called, so it stays valid when those are merged.
+    struct Bucket {
+        SmallVector<unsigned, 1> functions;
+        bool changed = true;
+    };
+    MapVector<std::pair<jl_method_t *, stable_hash>, Bucket> buckets;
+    // the debug info for native debuggers has the types of the variables
+    if (jl_options.debug_level <= 1) {
+        for (unsigned i = 0; i < fvars.size(); i++) {
+            if (methods[i] && !fvars[i]->isDeclaration())
+                buckets[{methods[i], StructuralHash(*cast<Function>(fvars[i]))}].functions.push_back(i);
+        }
+    }
+    buckets.remove_if([](auto &bucket) { return bucket.second.functions.size() == 1; });
+    DenseMap<const Function *, Bucket *> bucket_of;
+    for (auto &[_, bucket] : buckets) {
+        for (unsigned i : bucket.functions)
+            bucket_of[cast<Function>(fvars[i])] = &bucket;
+    }
+
+    GlobalNumberState numbers;
+    // the function that each one was merged into, or itself
+    SmallVector<unsigned, 0> merged(fvars.size());
+    std::iota(merged.begin(), merged.end(), 0);
+    auto mergeBucket = [&](Bucket &bucket) JL_NOTSAFEPOINT {
+        // sorted by the order that FunctionComparator defines, which ignores the debug locations
+        SmallVector<SmallVector<unsigned, 1>, 1> distinct;
+        for (unsigned i : bucket.functions) {
+            Function *G = cast<Function>(fvars[i]);
+            auto compare = [&](const SmallVector<unsigned, 1> &same) JL_NOTSAFEPOINT {
+                return FunctionComparator(cast<Function>(fvars[same[0]]), G, &numbers).compare();
+            };
+            auto same = partition_point(distinct, [&](auto &same) JL_NOTSAFEPOINT { return compare(same) < 0; });
+            if (same == distinct.end() || compare(*same) != 0)
+                same = distinct.insert(same, SmallVector<unsigned, 1>());
+            auto first = find_if(*same, [&](unsigned j) JL_NOTSAFEPOINT {
+                return haveSameDebugLocs(*cast<Function>(fvars[j]), *G);
+            });
+            if (first == same->end()) {
+                same->push_back(i);
+                continue;
+            }
+            Function *F = cast<Function>(fvars[*first]);
+            // this can make the callers identical
+            for (const User *U : G->users()) {
+                if (auto *I = dyn_cast<Instruction>(U)) {
+                    auto it = bucket_of.find(I->getFunction());
+                    if (it != bucket_of.end())
+                        it->second->changed = true;
+                }
+            }
+            numbers.erase(G);
+            bucket_of.erase(G);
+            G->replaceAllUsesWith(F);
+            G->eraseFromParent();
+            merged[i] = *first;
+        }
+        bucket.functions.clear();
+        for (auto &same : distinct)
+            bucket.functions.append(same);
+    };
+    bool changed;
+    do {
+        changed = false;
+        for (auto &[_, bucket] : buckets) {
+            if (bucket.changed && bucket.functions.size() > 1) {
+                bucket.changed = false;
+                mergeBucket(bucket);
+                changed = true;
+            }
+        }
+    } while (changed);
+
+    BitVector shared(fvars.size());
+    for (unsigned i = 0; i < fvars.size(); i++) {
+        unsigned first = i;
+        while (merged[first] != first)
+            first = merged[first];
+        if (first != i) {
+            fvars[i] = fvars[first];
+            shared.set(i);
+            shared.set(first);
+        }
+    }
+    for (auto &[ci, ids] : data->jl_fvar_map) {
+        unsigned specptr_id = std::get<1>(ids);
+        if (specptr_id != 0 && shared[specptr_id - 1])
+            jl_atomic_fetch_or_relaxed(&ci->flags, JL_CI_FLAGS_SHARED_SPECPTR);
+    }
+    DenseMap<void *, unsigned> gvars;
+    for (unsigned i = 0; i < data->jl_value_to_llvm.size(); i++)
+        gvars[data->jl_value_to_llvm[i]] = i;
+    DenseMap<std::pair<unsigned, GlobalValue *>, unsigned> callees;
+    for (unsigned i = 0; i < calls.size(); i++) {
+        auto [_, pc, callee] = calls[i];
+        if (callers[i] == ~0u || !(jl_atomic_load_relaxed(&callee->flags) & JL_CI_FLAGS_SHARED_SPECPTR))
+            continue;
+        auto it = data->jl_fvar_map.find(callee);
+        if (it == data->jl_fvar_map.end()) {
+            data->jl_calls.append({callers[i], pc, gvars.at(callee) | jl_sysimg_tag_mask});
+            continue;
+        }
+        unsigned id = std::get<1>(it->second) - 1;
+        data->jl_calls.append({callers[i], pc, id});
+        // Calls to several versions now look the same. Do not let LLVM combine them.
+        if (callees.insert({{callers[i], fvars[id]}, id}).first->second != id) {
+            for (User *U : fvars[id]->users()) {
+                auto *call = dyn_cast<CallBase>(U);
+                if (call && call->getFunction() == fvars[callers[i]])
+                    call->addFnAttr(Attribute::NoMerge);
+            }
+        }
     }
 }
 
@@ -975,7 +1181,8 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
                        [&ci_infos](jl_code_instance_t *ci) { return ci_infos.lookup(ci); });
     emit_llvmcall_modules(out);
     // finally, make sure all referenced methods get fixed up, particularly if the user declined to compile them
-    aot_link_output(out);
+    SmallVector<aot_call_t, 0> calls;
+    aot_link_output(out, params.merge_functions ? &calls : nullptr);
     // including generating cfunction thunks
     generate_cfunc_thunks(out);
     aot_optimize_roots(out, method_roots, params.reuse_method_roots);
@@ -1029,6 +1236,8 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
         }
         data->jl_fvar_map[ci] = {invoke_id, specptr_id};
     }
+    if (params.merge_functions)
+        mergeIdenticalFunctions(data, calls);
 }
 
 // also be used by extern consumers like GPUCompiler.jl to obtain a module containing
@@ -1036,7 +1245,7 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
 extern "C" JL_DLLEXPORT_CODEGEN
 void *jl_emit_native_impl(jl_array_t *codeinfos, LLVMOrcThreadSafeModuleRef llvmmod, const jl_cgparams_t *cgparams, int external_linkage)
 {
-    return aot_emit_native(codeinfos, llvmmod, cgparams, external_linkage, {1, nullptr});
+    return aot_emit_native(codeinfos, llvmmod, cgparams, external_linkage, {1, nullptr, false});
 }
 
 static void *aot_emit_native(jl_array_t *codeinfos, LLVMOrcThreadSafeModuleRef llvmmod,
@@ -1163,13 +1372,14 @@ static GlobalVariable *emit_ptls_table(Module &M, Type *T_size, Type *T_ptr) {
 }
 
 // See src/processor.h for documentation about this table. Corresponds to jl_image_header_t.
-static GlobalVariable *emit_image_header(Module &M, unsigned threads, unsigned nfvars, unsigned ngvars) {
-    constexpr uint32_t version = 1;
-    std::array<uint32_t, 4> header{
+static GlobalVariable *emit_image_header(Module &M, unsigned threads, unsigned nfvars, unsigned ngvars, unsigned ncalls) {
+    constexpr uint32_t version = 2;
+    std::array<uint32_t, 5> header{
         version,
         threads,
         nfvars,
         ngvars,
+        ncalls,
     };
     auto header_arr = ConstantDataArray::get(M.getContext(), header);
     auto header_gv = new GlobalVariable(M, header_arr->getType(), false,
@@ -1177,8 +1387,12 @@ static GlobalVariable *emit_image_header(Module &M, unsigned threads, unsigned n
     return header_gv;
 }
 
+// The indexes of a function in the function table: more than one if `mergeIdenticalFunctions`
+// made several CodeInstances share it.
+typedef DenseMap<GlobalValue *, SmallVector<unsigned, 1>> FvarMap;
+
 // Grab fvars and gvars data from the module
-static void get_fvars_gvars(Module &M, DenseMap<GlobalValue *, unsigned> &fvars, DenseMap<GlobalValue *, unsigned> &gvars) {
+static void get_fvars_gvars(Module &M, FvarMap &fvars, DenseMap<GlobalValue *, unsigned> &gvars) {
     auto fvars_gv = M.getGlobalVariable("jl_fvars");
     auto gvars_gv = M.getGlobalVariable("jl_gvars");
     auto fvars_idxs = M.getGlobalVariable("jl_fvar_idxs");
@@ -1192,10 +1406,8 @@ static void get_fvars_gvars(Module &M, DenseMap<GlobalValue *, unsigned> &fvars,
     for (unsigned i = 0; i < fvars_init->getNumOperands(); ++i) {
         auto gv = cast<GlobalValue>(fvars_init->getOperand(i)->stripPointerCasts());
         assert(gv && gv->hasName() && "fvar must be a named global");
-        assert(!fvars.count(gv) && "Duplicate fvar");
-        fvars[gv] = i;
+        fvars[gv].push_back(i);
     }
-    assert(fvars.size() == fvars_init->getNumOperands());
     for (unsigned i = 0; i < gvars_init->getNumOperands(); ++i) {
         auto gv = cast<GlobalValue>(gvars_init->getOperand(i)->stripPointerCasts());
         assert(gv && gv->hasName() && "gvar must be a named global");
@@ -1288,16 +1500,18 @@ static ModuleInfo compute_module_info(Module &M) {
 namespace {
 struct Partition {
     StringMap<bool> globals;
-    StringMap<unsigned> fvars;
+    StringMap<SmallVector<unsigned, 1>> fvars;
     StringMap<unsigned> gvars;
     size_t weight;
 };
 }  // anonymous namespace
 
-static inline bool verify_partitioning(const SmallVectorImpl<Partition> &partitions, const Module &M, DenseMap<GlobalValue *, unsigned> &fvars, DenseMap<GlobalValue *, unsigned> &gvars) {
+static inline bool verify_partitioning(const SmallVectorImpl<Partition> &partitions, const Module &M, FvarMap &fvars, DenseMap<GlobalValue *, unsigned> &gvars) {
     bool bad = false;
 #ifndef JL_NDEBUG
-    size_t fvars_size = fvars.size();
+    size_t fvars_size = 0;
+    for (auto &fvar : fvars)
+        fvars_size += fvar.second.size();
     size_t gvars_size = gvars.size();
     SmallVector<uint32_t, 0> fvars_partition(fvars_size);
     SmallVector<uint32_t, 0> gvars_partition(gvars_size);
@@ -1311,11 +1525,13 @@ static inline bool verify_partitioning(const SmallVectorImpl<Partition> &partiti
             GVNames[name.getKey()] = i;
         }
         for (auto &fvar : partitions[i].fvars) {
-            if (fvars_partition[fvar.second] != 0) {
-                bad = true;
-                dbgs() << "Duplicate fvar " << fvar.first() << " in partitions " << i << " and " << fvars_partition[fvar.second] - 1 << "\n";
+            for (unsigned idx : fvar.second) {
+                if (fvars_partition[idx] != 0) {
+                    bad = true;
+                    dbgs() << "Duplicate fvar " << fvar.first() << " in partitions " << i << " and " << fvars_partition[idx] - 1 << "\n";
+                }
+                fvars_partition[idx] = i+1;
             }
-            fvars_partition[fvar.second] = i+1;
         }
         for (auto &gvar : partitions[i].gvars) {
             if (gvars_partition[gvar.second] != 0) {
@@ -1360,7 +1576,7 @@ static inline bool verify_partitioning(const SmallVectorImpl<Partition> &partiti
     }
     for (uint32_t i = 0; i < fvars_size; i++) {
         if (fvars_partition[i] == 0) {
-            auto gv = llvm::find_if(fvars, [i](auto var) { return var.second == i; });
+            auto gv = llvm::find_if(fvars, [i](auto &var) { return is_contained(var.second, i); });
             bad = true;
             dbgs() << "fvar " << gv->first->getName() << " at " << i << " not in any partition\n";
         }
@@ -1378,7 +1594,8 @@ static inline bool verify_partitioning(const SmallVectorImpl<Partition> &partiti
 // Chop a module up as equally as possible by weight into threads partitions
 static SmallVector<Partition, 32> partitionModule(Module &M, unsigned threads) {
     //Start by stripping fvars and gvars, which helpfully removes their uses as well
-    DenseMap<GlobalValue *, unsigned> fvars, gvars;
+    FvarMap fvars;
+    DenseMap<GlobalValue *, unsigned> gvars;
     get_fvars_gvars(M, fvars, gvars);
 
     // Partition by union-find, since we only have def->use traversal right now
@@ -1909,7 +2126,8 @@ static void construct_vars(Module &M, Partition &partition, StringRef suffix) {
         auto F = M.getFunction(fvar.first());
         assert(F);
         assert(!F->isDeclaration());
-        fvar_pairs.push_back({ fvar.second, F });
+        for (unsigned idx : fvar.second)
+            fvar_pairs.push_back({ idx, F });
     }
     SmallVector<GlobalValue *, 0> fvars;
     SmallVector<uint32_t, 0> fvar_idxs;
@@ -2270,6 +2488,7 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
     // `data` is deleted when the text outputs finish compiling, well before
     // the metadata module is built, so take what the coverage table needs now.
     auto coverage_entries = std::move(data->jl_coverage_entries);
+    auto image_calls = std::move(data->jl_calls);
 
     // We don't want to use MCJIT's target machine because
     // it uses the large code model and we may potentially
@@ -2536,7 +2755,7 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
                                         value, "jl_dispatch_target_ids");
             auto shard_table = emit_shard_table(metadataM, T_size, T_psize, shards);
             auto ptls = emit_ptls_table(metadataM, T_size, T_ptr);
-            auto header = emit_image_header(metadataM, shards, nfvars, ngvars);
+            auto header = emit_image_header(metadataM, shards, nfvars, ngvars, image_calls.size() / 3);
             auto AT = ArrayType::get(T_size, sizeof(jl_small_typeof) / sizeof(void*));
             auto jl_small_typeof_copy = new GlobalVariable(metadataM, AT, false,
                                                         GlobalVariable::ExternalLinkage,
@@ -2594,7 +2813,13 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
                 addComdat(cov, TheTriple);
             }
 
-            AT = ArrayType::get(T_psize, 6);
+            // Corresponds to an array of jl_image_call_t in src/processor.h.
+            auto calls_data = ConstantDataArray::get(Context, image_calls);
+            auto calls_gv = new GlobalVariable(metadataM, calls_data->getType(), true,
+                                               GlobalVariable::InternalLinkage, calls_data,
+                                               "jl_image_calls");
+
+            AT = ArrayType::get(T_psize, 7);
             auto pointers = new GlobalVariable(metadataM, AT, false,
                                             GlobalVariable::ExternalLinkage,
                                             ConstantArray::get(AT, {
@@ -2603,7 +2828,8 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
                                                     ConstantExpr::getBitCast(ptls, T_psize),
                                                     ConstantExpr::getBitCast(jl_small_typeof_copy, T_psize),
                                                     ConstantExpr::getBitCast(target_ids, T_psize),
-                                                    ConstantExpr::getBitCast(cpu_target_global, T_psize)
+                                                    ConstantExpr::getBitCast(cpu_target_global, T_psize),
+                                                    ConstantExpr::getBitCast(calls_gv, T_psize)
                                             }),
                                             "jl_image_pointers");
             addComdat(pointers, TheTriple);

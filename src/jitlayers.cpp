@@ -291,8 +291,19 @@ jl_emitted_output_t jl_codegen_output_t::finish(std::unique_ptr<LLVMContext> ctx
                               funcs.invoke ? intern(funcs.invoke->getName()) : nullptr,
                               funcs.specptr ? intern(funcs.specptr->getName()) : nullptr};
     }
-    for (auto &[call, target] : call_targets)
+    DenseMap<const Function *, jl_code_instance_t *> callers;
+    for (auto &[ci, funcs] : ci_funcs) {
+        if (funcs.specptr)
+            callers[funcs.specptr] = ci;
+    }
+    for (auto &[call, target] : call_targets) {
         info->call_targets[call] = intern(target.decl->getName());
+        jl_code_instance_t *callee = call.first;
+        for_each_caller(*target.decl, [&](const Function *F, unsigned pc) JL_NOTSAFEPOINT {
+            if (jl_code_instance_t *caller = callers.lookup(F))
+                info->calls.push_back({caller, pc, callee});
+        });
+    }
     for (auto [val, gv] : global_targets) {
         info->global_targets[val] = intern(gv->getName());
     }
@@ -2753,6 +2764,13 @@ bool JuliaOJIT::linkOutput(orc::MaterializationResponsibility &MR, MemoryBufferR
                 EquivMap[CI] = Equiv;
         }
     }
+
+    llvm::erase_if(Info->calls, [&](auto &call) JL_NOTSAFEPOINT {
+        jl_code_instance_t *&callee = std::get<2>(call);
+        if (jl_code_instance_t *Equiv = EquivMap.lookup(callee))
+            callee = Equiv;
+        return !(jl_atomic_load_relaxed(&callee->flags) & JL_CI_FLAGS_SHARED_SPECPTR);
+    });
 
     // Rename referenced CIs in the workqueue.
     for (auto &[Call, T] : Info->call_targets) {

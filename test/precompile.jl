@@ -7271,6 +7271,88 @@ end
     end
 end
 
+precompile_test_harness("versions of a method that share their code") do load_path
+    write(joinpath(load_path, "SharedCode.jl"), """
+        module SharedCode
+        # the code of these does not depend on the element type
+        @noinline inlinee(x) = (length(x) > 3 && error("boom"); 1)
+        @inline checked(x) = inlinee(x) + 1
+        @noinline inner(x) = checked(x) + 1
+        @noinline outer(x) = inner(x) + 1
+        strings() = outer(String["a", "b", "c", "d"])
+        symbols() = outer(Symbol[:a, :b, :c, :d])
+        dynamic(x) = outer(Base.inferencebarrier(x))
+        # versions that call each other
+        struct Peel{T} end
+        @noinline peel(::Peel{Tuple{}}, x) = inlinee(x)
+        @noinline peel(::Peel{Tuple{Int, T}}, x) where {T} = peel(Peel{T}(), x) + 1
+        # functions that call several versions, also through an inlined function
+        @noinline leaf(x) = (length(x) > 3 && error("boom"); 2)
+        both(x, y) = leaf(x) + leaf(y)
+        nested(x, y) = leaf(y) + both(x, y)
+        const P = Peel{Tuple{Int, Tuple{Int, Tuple{}}}}
+        for T in (Vector{String}, Vector{Symbol}, Vector{Any})
+            precompile(dynamic, (T,))
+            precompile(outer, (T,))
+            precompile(peel, (P, T))
+        end
+        precompile(strings, ())
+        precompile(symbols, ())
+        precompile(both, (Vector{String}, Vector{Symbol}))
+        precompile(nested, (Vector{String}, Vector{Symbol}))
+        end
+        """)
+    write(joinpath(load_path, "SharedCodeUser.jl"), """
+        module SharedCodeUser
+        using SharedCode: leaf, both
+        nested(x, y) = leaf(y) + both(x, y)
+        precompile(nested, (Vector{String}, Vector{Symbol}))
+        end
+        """)
+    Base.compilecache(Base.PkgId("SharedCode"))
+    Base.compilecache(Base.PkgId("SharedCodeUser"))
+    @eval using SharedCode, SharedCodeUser
+    invokelatest() do
+        S = SharedCode
+        specptr(f, types...) = Base.method_instance(f, Tuple{types...}).cache.specptr
+        if Base.JLOptions().use_pkgimages == 1 && Base.JLOptions().debug_level < 2 && Base.JLOptions().code_coverage == 0
+            @test specptr(S.inner, Vector{String}) != C_NULL
+            @test specptr(S.inner, Vector{String}) == specptr(S.inner, Vector{Symbol}) == specptr(S.inner, Vector{Any})
+            @test specptr(S.leaf, Vector{String}) == specptr(S.leaf, Vector{Symbol}) != C_NULL
+        end
+        # the types of the arguments in the frames of `names`
+        function argtypes(f, names, args...)
+            bt = try
+                f(args...)
+                error("unreachable")
+            catch
+                stacktrace(catch_backtrace())
+            end
+            return [Any[Base.StackTraces.frame_mi(fr).specTypes.parameters[2:end]...] for fr in bt if fr.func in names]
+        end
+        names = (:inlinee, :checked, :inner, :outer)
+        for x in (["a", "b", "c", "d"], [:a, :b, :c, :d], Any[1, 2, 3, 4])
+            T = typeof(x)
+            @test argtypes(S.outer, names, x) == fill(Any[T], 4)
+            @test argtypes(S.dynamic, names, x) == fill(Any[T], 4)
+            @test argtypes(x -> S.inner(x), names, x) == fill(Any[T], 3)
+            @test argtypes(S.peel, (:peel,), S.P(), x) ==
+                [Any[S.Peel{P}, T] for P in (Tuple{}, Tuple{Int, Tuple{}}, Tuple{Int, Tuple{Int, Tuple{}}})]
+        end
+        @test argtypes(S.strings, names) == fill(Any[Vector{String}], 4)
+        @test argtypes(S.symbols, names) == fill(Any[Vector{Symbol}], 4)
+        for f in (S.both, S.nested, SharedCodeUser.nested, (x, y) -> S.leaf(y) + S.both(x, y))
+            @test argtypes(f, (:leaf,), ["a", "b", "c", "d"], Symbol[]) == [Any[Vector{String}]]
+            @test argtypes(f, (:leaf,), String[], [:a, :b, :c, :d]) == [Any[Vector{Symbol}]]
+        end
+        # without the caller, it is not known which version it was
+        bt = try; S.symbols(); catch; catch_backtrace(); end
+        frames = [fr for ip in bt for fr in StackTraces.lookup(ip) if fr.func === :inner]
+        @test length(frames) == 1
+        @test Base.StackTraces.frame_method_or_module(only(frames)) === only(methods(S.inner))
+    end
+end
+
 finish_precompile_test!()
 if original_num_precompile_tasks === nothing
     delete!(ENV, "JULIA_NUM_PRECOMPILE_TASKS")

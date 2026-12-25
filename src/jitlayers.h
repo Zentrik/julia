@@ -353,6 +353,22 @@ private:
     StringMap<unsigned> counter;
 };
 
+// Call `f` with each function that calls `F`, and the statement where it does.
+template<typename CB>
+static inline void for_each_caller(const Function &F, CB &&f) JL_NOTSAFEPOINT
+{
+    for (const Use &U : F.uses()) {
+        auto *call = dyn_cast<CallBase>(U.getUser());
+        if (!call || !call->isCallee(&U))
+            continue;
+        const DILocation *DL = call->getDebugLoc();
+        while (DL && DL->getInlinedAt())
+            DL = DL->getInlinedAt();
+        if (DL && DL->getColumn() != 0)
+            f(call->getFunction(), DL->getColumn());
+    }
+}
+
 struct jl_linker_info_t {
     DenseMap<jl_code_instance_t *, jl_codeinst_funcs_t<orc::SymbolStringPtr>> ci_funcs;
     // Key on the enum's underlying integer type: LLVM's DenseMapInfo requires
@@ -364,6 +380,9 @@ struct jl_linker_info_t {
     DenseMap<_Atomic(uint64_t) *, orc::SymbolStringPtr> coverage_counters;
     // The GOT entries of the trampolines for deferred calls, with the callee and API each is for
     SmallVector<std::tuple<jl_code_instance_t *, jl_invoke_api_t, orc::SymbolStringPtr>, 0> deferred_gots;
+    // The caller, statement and callee of each call to another CodeInstance's specptr. When
+    // linking, only those where others share the specptr are kept.
+    SmallVector<std::tuple<jl_code_instance_t *, unsigned, jl_code_instance_t *>, 0> calls;
 };
 
 struct jl_emitted_output_t {

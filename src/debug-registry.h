@@ -97,6 +97,10 @@ public:
         jl_image_fptrs_t fptrs;
         jl_code_instance_t **fvars_cinst;
         size_t fvars_n;
+        const jl_image_call_t *calls;
+        size_t ncalls;
+        const char *gvars_base;
+        const int32_t *gvars_offsets;
         // whether the function pointers are sorted by address, done on the first lookup
         bool sorted;
     };
@@ -142,6 +146,12 @@ private:
     rev_map<size_t, std::pair<size_t, jl_code_instance_t *>> cimap{};
 
     Locked<llvm::DenseMap<uint64_t, image_info_t>> image_info{};
+    // the CodeInstance that is called by a CodeInstance at a statement, for those with
+    // JL_CI_FLAGS_SHARED_SPECPTR, or null if there are several
+    Locked<llvm::DenseMap<std::pair<jl_code_instance_t *, unsigned>, jl_code_instance_t *>> calls{};
+
+    void sort_image_fptrs(image_info_t &image) JL_NOTSAFEPOINT;
+    void add_call(jl_code_instance_t *caller, unsigned pc, jl_code_instance_t *callee) JL_NOTSAFEPOINT;
 
     Locked<objfilemap_t> objfilemap{};
 
@@ -160,6 +170,7 @@ public:
     void add_image_info(image_info_t info) JL_NOTSAFEPOINT;
     bool get_image_info(uint64_t base, image_info_t *info) const JL_NOTSAFEPOINT;
     jl_code_instance_t *lookup_image_cinst(uint64_t base, void *fptr) JL_NOTSAFEPOINT;
+    jl_code_instance_t *lookup_call(jl_code_instance_t *caller, unsigned pc) JL_NOTSAFEPOINT;
     Locked<objfilemap_t>::LockT get_objfile_map() JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER;
 
     std::shared_mutex symbol_mutex;

@@ -38,10 +38,14 @@ JL_DLLEXPORT int jl_getFunctionInfo_fallback(jl_frame_t **frames, uintptr_t poin
     return 0;
 }
 
-JL_DLLEXPORT void jl_register_fptrs_fallback(uint64_t image_base, const struct _jl_image_fptrs_t *fptrs,
-                       jl_code_instance_t **linfos, size_t n)
+JL_DLLEXPORT void jl_register_fptrs_fallback(const jl_image_t *image, jl_code_instance_t **linfos, size_t n)
 {
-    (void)image_base; (void)fptrs; (void)linfos; (void)n;
+    (void)image; (void)linfos; (void)n;
+}
+
+JL_DLLEXPORT jl_value_t *jl_called_codeinst_fallback(jl_code_instance_t *caller, int pc)
+{
+    return jl_nothing;
 }
 
 JL_DLLEXPORT void jl_generate_fptr_for_unspecialized_fallback(jl_code_instance_t *unspec)

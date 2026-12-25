@@ -46,6 +46,17 @@ typedef struct _jl_image_fptrs_t {
     uint32_t *clone_idxs;
 } jl_image_fptrs_t;
 
+// A call to a function that several CodeInstances share, to tell which one of them it is for
+typedef struct {
+    // The function that calls it, as an index in `jl_fvars`
+    uint32_t caller;
+    // The statement in the caller
+    uint32_t pc;
+    // The CodeInstance that is called, as the index of its function in `jl_fvars`. With the tag
+    // bit, it is the index of a gvar that has the CodeInstance, which is from another image.
+    uint32_t callee;
+} jl_image_call_t;
+
 struct _jl_image_t {
     uint64_t base;
     const char *gvars_base;
@@ -53,6 +64,8 @@ struct _jl_image_t {
     uint32_t ngvars;
     jl_image_fptrs_t fptrs;
     void **jl_small_typeof;
+    const jl_image_call_t *calls;
+    uint32_t ncalls;
     const void *coverage; // jl_image_coverage_t *, if built with coverage counters
 };
 
@@ -60,7 +73,7 @@ struct _jl_image_t {
 // Details important counts about the image
 typedef struct {
     // The version of the image format
-    // Most up-to-date version is 1
+    // Most up-to-date version is 2
     uint32_t version;
     // The number of shards in this image
     uint32_t nshards;
@@ -68,6 +81,8 @@ typedef struct {
     uint32_t nfvars;
     // The total number of gvars in this image among all shards
     uint32_t ngvars;
+    // The number of calls to shared functions
+    uint32_t ncalls;
 } jl_image_header_t;
 
 // Per-shard data for image shards. Each image contains header->nshards of these.
@@ -161,6 +176,8 @@ typedef struct {
     const void *target_data;
     // Original CPU target string used to build this sysimage
     const char *cpu_target_string;
+    // The calls to shared functions
+    const jl_image_call_t *calls; // points to header->ncalls length array
 } jl_image_pointers_t;
 
 /**

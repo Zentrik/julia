@@ -130,7 +130,7 @@ void JITDebugInfoRegistry::add_image_info(image_info_t info) {
 
 
 // Sort the function pointers of an image in place, so that they can be binary searched.
-static void sort_image_fptrs(JITDebugInfoRegistry::image_info_t &image) JL_NOTSAFEPOINT
+void JITDebugInfoRegistry::sort_image_fptrs(image_info_t &image)
 {
     jl_image_fptrs_t &fptrs = image.fptrs;
     size_t n = image.fvars_n;
@@ -139,6 +139,12 @@ static void sort_image_fptrs(JITDebugInfoRegistry::image_info_t &image) JL_NOTSA
         sorted[i] = {fptrs.ptrs[i], (uint32_t)i};
     llvm::sort(sorted);
     std::vector<jl_code_instance_t *> cinsts(image.fvars_cinst, image.fvars_cinst + n);
+    for (size_t i = 0; i < image.ncalls; i++) {
+        const jl_image_call_t &call = image.calls[i];
+        uint32_t idx = call.callee & jl_sysimg_val_mask;
+        add_call(cinsts[call.caller], call.pc, call.callee & jl_sysimg_tag_mask ?
+            *(jl_code_instance_t **)(image.gvars_base + image.gvars_offsets[idx]) : cinsts[idx]);
+    }
     std::vector<uint32_t> new_idxs(n);
     for (size_t i = 0; i < n; i++) {
         uint32_t old_idx = sorted[i].second;
@@ -178,6 +184,18 @@ jl_code_instance_t *JITDebugInfoRegistry::lookup_image_cinst(uint64_t base, void
     if (ptr != end && *ptr == fptr)
         return image.fvars_cinst[image.fptrs.clone_idxs[ptr - image.fptrs.clone_ptrs]];
     return nullptr;
+}
+
+void JITDebugInfoRegistry::add_call(jl_code_instance_t *caller, unsigned pc, jl_code_instance_t *callee) {
+    auto map = *this->calls;
+    auto [it, inserted] = map->insert({{caller, pc}, callee});
+    if (!inserted && it->second != callee)
+        it->second = nullptr;
+}
+
+jl_code_instance_t *JITDebugInfoRegistry::lookup_call(jl_code_instance_t *caller, unsigned pc) {
+    auto map = *this->calls;
+    return map->lookup({caller, pc});
 }
 
 bool JITDebugInfoRegistry::get_image_info(uint64_t base, JITDebugInfoRegistry::image_info_t *info) const {
@@ -306,6 +324,11 @@ void JITDebugInfoRegistry::registerJITObject(
             sym_to_ci[*funcs.invoke] = ci;
         if (funcs.specptr)
             sym_to_ci[*funcs.specptr] = ci;
+    }
+    for (auto &[caller, pc, callee] : Info.calls) {
+        // the code of a top-level expression can be freed
+        if (jl_is_method(jl_get_ci_mi(caller)->def.value))
+            add_call(caller, pc, callee);
     }
 
     bool anyfunctions = false;
@@ -798,10 +821,19 @@ openDebugInfo(StringRef debuginfopath, const debug_link_info &info) JL_NOTSAFEPO
             std::move(SplitFile.get()));
 }
 extern "C" JL_DLLEXPORT_CODEGEN
-void jl_register_fptrs_impl(uint64_t image_base, const jl_image_fptrs_t *fptrs,
-    jl_code_instance_t **cinfos, size_t n)
+void jl_register_fptrs_impl(const jl_image_t *image, jl_code_instance_t **cinfos, size_t n)
 {
-    getJITDebugRegistry().add_image_info({(uintptr_t) image_base, *fptrs, cinfos, n});
+    getJITDebugRegistry().add_image_info({image->base, image->fptrs, cinfos, n,
+                                          image->calls, image->ncalls, image->gvars_base, image->gvars_offsets});
+}
+
+// Return the CodeInstance that `caller` calls at the statement `pc` if it shares its code
+// with others, and `nothing` for other calls.
+extern "C" JL_DLLEXPORT_CODEGEN
+jl_value_t *jl_called_codeinst_impl(jl_code_instance_t *caller, int pc)
+{
+    jl_code_instance_t *callee = getJITDebugRegistry().lookup_call(caller, pc);
+    return callee ? (jl_value_t*)callee : jl_nothing;
 }
 
 template<typename T>
