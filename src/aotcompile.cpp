@@ -6,6 +6,7 @@
 // target support
 #include <llvm/TargetParser/Triple.h>
 #include "llvm/Support/CodeGen.h"
+#include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/Statistic.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/Analysis/TargetTransformInfo.h>
@@ -2497,11 +2498,17 @@ static void drop_unused_globals(Module &M) JL_NOTSAFEPOINT
 // instead, in the order that its code refers to them, and note the name in the image of
 // each one that other units share, for `bind_unit_names`. `image_names` holds the names
 // that the image defines for itself.
+//
+// The declarations and variables of a unit are in the order of the image as well, and that
+// order is part of its bitcode, so put them in the order that its code refers to them too.
 static void number_unit_names(Module &M, const StringSet<> &image_names, StringMap<std::string> &bound) JL_NOTSAFEPOINT
 {
     SmallVector<GlobalValue *, 0> order;
     SmallPtrSet<GlobalValue *, 32> seen;
+    SmallSetVector<GlobalObject *, 32> referenced;
     auto note = [&](GlobalValue *G) JL_NOTSAFEPOINT {
+        if (isa<GlobalVariable>(G) || (isa<Function>(G) && G->isDeclaration()))
+            referenced.insert(cast<GlobalObject>(G));
         if (G->hasName() && image_names.contains(G->getName()) && seen.insert(G).second)
             order.push_back(G);
     };
@@ -2546,6 +2553,13 @@ static void number_unit_names(Module &M, const StringSet<> &image_names, StringM
     for (GlobalAlias &A : M.aliases()) {
         note(&A);
         visit(A.getAliasee());
+    }
+    for (GlobalObject *G : referenced) {
+        G->removeFromParent();
+        if (auto F = dyn_cast<Function>(G))
+            M.getFunctionList().push_back(F);
+        else
+            M.insertGlobalVariable(cast<GlobalVariable>(G));
     }
     // whatever is left, such as what only metadata refers to
     for (GlobalValue &G : M.global_values())
