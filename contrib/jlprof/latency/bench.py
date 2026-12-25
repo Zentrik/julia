@@ -8,7 +8,9 @@ usage: bench.py list [--filter REGEX]
 
 Variants (Julia builds to compare) come from $LAT_VARIANTS (default: variants.json next to this file):
   {"name": {"julia": "/path/bin/julia", "pc": "/dir/for/compiled/caches", "env": {...}, "flags": [...]}}
-Repetitions are interleaved: every round runs each selected benchmark once for each variant, so drift hits all alike.
+Repetitions are interleaved: every round runs each selected benchmark once for each variant, and the variant that goes
+first alternates from round to round, so drift and order effects hit all alike. Each row also records how long tasks
+waited for a CPU during the run (psi_cpu_us) and stolen time (steal): report.py can leave disturbed runs out.
 Shared, read-only: $LAT_DEPOT (packages, artifacts; default /opt/jl/depot) and $LAT_ENVS (default /opt/jl/envs).
 """
 import argparse, json, os, pty, re, select, shutil, signal, struct, subprocess, sys, tempfile, threading, time, fcntl, termios
@@ -31,12 +33,32 @@ def drop_caches():
     subprocess.run("sync; echo 3 > /proc/sys/vm/drop_caches", shell=True, check=True)
 
 
+def cpu_busy(dt=0.1):
+    """Number of busy CPUs over the next `dt` seconds (from /proc/stat)."""
+    def snap():
+        f = [int(x) for x in open("/proc/stat").readline().split()[1:9]]
+        return sum(f), f[3] + f[4]
+    t0, i0 = snap(); time.sleep(dt); t1, i1 = snap()
+    return (os.cpu_count() or 1) * (1 - (i1 - i0) / max(1, t1 - t0))
+
+
+def contention():
+    """(microseconds some task waited for a CPU, steal jiffies), both machine-wide and cumulative."""
+    psi = 0
+    try:
+        for l in open("/proc/pressure/cpu"):
+            if l.startswith("some"): psi = int(l.rsplit("total=", 1)[1])
+    except OSError: pass
+    return psi, int(open("/proc/stat").readline().split()[8])
+
+
 def wait_quiet(limit, patience=120.0):
-    """Wait until the 1-minute load average is below `limit` (other work on the machine makes timings useless)."""
+    """Wait until less than `limit` CPUs are busy (other work on the machine makes timings useless).
+    The load average is no use for this: it takes a minute to fall after a build that held the lock."""
     t0 = time.monotonic()
     while limit and time.monotonic() - t0 < patience:
-        if float(open("/proc/loadavg").read().split()[0]) < limit: return
-        time.sleep(2)
+        if cpu_busy() < limit: return
+        time.sleep(1)
 
 
 class Variant:
@@ -254,8 +276,9 @@ def main():
     ap.add_argument("--reps", type=int, default=None); ap.add_argument("--scale", type=float, default=1.0)
     ap.add_argument("--jlprof", default=None, help="record each run with jlprof into DIR/<variant>/<benchmark> (use --reps 1)")
     ap.add_argument("--trace", default=None, help="write --trace-compile-timing output to DIR/<variant>/<benchmark>.trace")
-    ap.add_argument("--quiet-load", type=float, default=1.5, help="wait until the load average is below this before each run; 0 = never wait")
+    ap.add_argument("--quiet-load", type=float, default=0.35, help="wait until fewer than this many CPUs are busy before each run; 0 = never wait")
     ap.add_argument("--tag", default="")
+    ap.add_argument("--slice", type=float, default=30.0, help="seconds to keep the machine lock before letting other jobs in (between benchmarks)")
     A = ap.parse_args()
     B = [b for b in suite_mod.suite() if re.search(A.filter, b["name"]) and not (A.exclude and re.search(A.exclude, b["name"]))]
     if A.cmd == "list":
@@ -270,32 +293,41 @@ def main():
     if A.cmd == "prime": return
     reps = {b["name"]: (A.reps or max(1, round(b["reps"] * A.scale))) for b in B}
     out = open(A.out, "a"); primed = set(); lock = open(os.environ.get("LAT_LOCK", "/opt/jl/machine.lock"), "w")
+    held = [None]  # when the machine lock was taken, or None
+
+    def take():  # other measurements and heavy jobs on this machine take the same lock
+        if held[0] is None: fcntl.flock(lock, fcntl.LOCK_EX); held[0] = time.monotonic()
+
+    def give(force=False):  # keep the lock for a time slice: fewer foreign jobs between the runs that are compared
+        if held[0] is not None and (force or time.monotonic() - held[0] > A.slice):
+            fcntl.flock(lock, fcntl.LOCK_UN); held[0] = None; time.sleep(0.05)  # let a waiting job have its turn
     for rnd in range(max(reps.values())):
-        for b in B:
+        for bi, b in enumerate(B):
             if rnd >= reps[b["name"]]: continue
-            for v in V:
+            k = (rnd + bi) % len(V)  # alternate who goes first, so that order effects and drift cancel between variants
+            for v in V[k:] + V[:k]:
                 tmp = tempfile.mkdtemp(prefix="run_", dir=f"{v.pc}/tmp"); log = f"{v.pc}/logs/{b['name']}.log"
                 run = RUNNERS[b["kind"]]
+                take()
                 if b.get("objcache", "warm") == "warm" and b["kind"] in ("phased", "cmd", "repl") and (v.name, b["name"]) not in primed:
-                    fcntl.flock(lock, fcntl.LOCK_EX)
                     run(v, b, log, tmp); primed.add((v.name, b["name"]))  # fills the object cache and the page cache; not recorded
-                    fcntl.flock(lock, fcntl.LOCK_UN)
-                if b.get("setup") == "drop_caches" and b["kind"] != "repl": drop_caches()
-                fcntl.flock(lock, fcntl.LOCK_EX)  # other measurements and heavy jobs on this machine take the same lock
                 wait_quiet(A.quiet_load)
+                if b.get("setup") == "drop_caches" and b["kind"] != "repl": drop_caches()  # under the lock: nothing refills the cache
+                c0 = contention()
                 jd = f"{A.jlprof}/{v.name}/{b['name']}#{rnd}" if A.jlprof else None
                 tr = None
                 if A.trace: os.makedirs(f"{A.trace}/{v.name}", exist_ok=True); tr = f"{A.trace}/{v.name}/{b['name']}.trace"
                 if tr and os.path.exists(tr): os.unlink(tr)
                 r = run(v, b, log, tmp, jd, tr)
+                c1 = contention(); r.update(psi_cpu_us=c1[0] - c0[0], steal=c1[1] - c0[1])
                 r.update(bench=b["name"], cat=b["cat"], variant=v.name, rep=rnd, tag=A.tag, time=time.strftime("%FT%T"), load1=float(open("/proc/loadavg").read().split()[0]))
-                fcntl.flock(lock, fcntl.LOCK_UN); time.sleep(0.02)  # let another job waiting for the lock have its turn
                 out.write(json.dumps(r) + "\n"); out.flush(); shutil.rmtree(tmp, ignore_errors=True)
                 extra = ""
                 if "sections" in r: extra = " start=%.3f " % r["startup"] + " ".join(f"{k}={x['wall']:.3f}(c{x['compile']:.2f})" for k, x in r["sections"].items()) + " exit=%.3f" % r["exit"]
                 if "prompt" in r: extra = " prompt=%.3f " % r["prompt"] + " ".join(f"{k}={x:.3f}" for k, x in r["steps"].items()) + " exit=%.3f" % r["exit"]
                 if "n_images" in r: extra = f" images={r['n_images']} {r.get('reported')}" + (f" ERRORS={r['errors']}" if r.get("errors") else "")
                 print(f"{b['name']:36s} {v.name:10s} #{rnd} rc={r['rc']} wall={r['wall']:8.3f} cpu={r['user'] + r['sys']:8.3f} rss={r['maxrss_kb'] / 1024:6.0f}MB{extra}", flush=True)
+            give()
 
 
 if __name__ == "__main__":

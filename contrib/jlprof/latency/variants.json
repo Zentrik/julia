@@ -1,5 +1,7 @@
-{
-  "nt":   {"julia": "/opt/jl/nt/bin/julia", "pc": "/opt/jl/pc/nt"},
-  "base": {"julia": "/opt/jl/build/usr/bin/julia", "pc": "/opt/jl/pc/base"},
-  "mb":   {"julia": "/opt/jl/wt/mb/usr/bin/julia", "pc": "/opt/jl/pc/base"}
-}
+{"nt": {"julia": "/opt/jl/nt/bin/julia", "pc": "/opt/jl/pc/nt"},
+ "base": {"julia": "/opt/jl/build/usr/bin/julia", "pc": "/opt/jl/pc/base"},
+ "mb": {"julia": "/opt/jl/wt/mb/usr/bin/julia", "pc": "/opt/jl/pc/base"},
+ "r114": {"julia": "/opt/jl/rel/r114/bin/julia", "pc": "/opt/jl/pc/r114"},
+ "r114opt": {"julia": "/opt/jl/rel/r114opt/bin/julia", "pc": "/opt/jl/pc/r114opt"},
+ "sl": {"julia": "/opt/jl/wt/sl/usr/bin/julia", "pc": "/opt/jl/pc/base"},
+ "st": {"julia": "/opt/jl/wt/st/usr/bin/julia", "pc": "/opt/jl/pc/st"}}
