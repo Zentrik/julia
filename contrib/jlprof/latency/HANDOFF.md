@@ -39,8 +39,8 @@ Measured on a shared 4-core virtual machine. None of these prototypes has had it
 | `imgfaults`: page faults when mapping images | system image: `julia -e 0` -15% with huge pages for its front and no slides read; package images: -3% for Makie and ODE | built, screened | Run `batchC.sh` (more rounds, modes 8-11), which never ran |
 | `gcpages`: populate GC pool pages in batches | kernel microbenchmark: 3.1 us -> 0.8-1.1 us per 16 KB page | written | Build and time `jit.*` and `ttfx.*` |
 | `printbuf`: compile printing once, for one IO type | output identical over 8.8 MB, sweep 132 -> 110 s; **but** printing a container to a file takes 1.1-5x as long per call | overlay only | Solve the per-call cost before anything else |
-| `jitfixed`: fixed cost of compiling a small function | profile: 2.9 ms per function, 0.64 ms warm, of which hashing the cache key 18% | four patches written, never built | Build each and time `jit.jit_many_small` |
-| `optnone`: no LLVM optimization for uninferred code, interpret top-level `@eval` loops | see "Still running" below | built | Read the result, then run tests |
+| `jitfixed`: fixed cost of compiling a small function | profile: 2.9 ms per function, 0.64 ms warm, of which hashing the cache key 18% | four patches written, not timed | Build each and time `jit.jit_many_small` |
+| `optnone`: no LLVM optimization for uninferred code and big top-level thunks, interpret top-level `@eval` loops | a test set looping over 120 `@test` lines 1.34 -> 0.77 s (-42%); first script using `Test` -6%; other first calls within noise | built, measured; stress run cut off | Run `experiments/optnone/stress.sh`, drop the `JL_XP_*` switches, time the `@eval` loop case. Keep `ExpandAtomicModifyPass` required |
 | `replgaps`: REPL precompile gaps, input lag after a prompt blink | traces collected | written | Build, time `repl.*` |
 | `loadjl`: package loading in `base/loading.jl` | profile of `using CairoMakie`: image restore 60%, backedges 26%, `__init__` 7%; path and TOML handling about 2%, so expect little | written | Time `load.*`, probably drop most of it |
 | `objlines`: object-cache key that survives line shifts | unpatched: a shifted line or a copied checkout misses 1 of 4 lookups | written | Build, repeat the four steps in `experiments/objlines/` |
@@ -59,13 +59,14 @@ Also open:
   fills it with the symbols of one section, that of the first lookup. Later lookups in other sections get wrong or empty names.
 * The ranked list was never audited against its sources; the two auditors were cut off.
 
-## Still running when this was written
+## Baseline
 
-On the old machine only: the rest of the baseline (`ttfx.sci`, precompile no-op and serial, compile traces), a repeated clean
-pass of the timings (`results/nt_clean.jsonl`) and the `optnone` timings. Whatever is not in `handoff/results/` was lost.
+Nightly `fde6b21ac`, in `handoff/results/`. `nt_clean.jsonl` has the repeated timings to compare against (startup 10 runs,
+standard library 5, REPL and package load 3, first calls 1); `nt_precompile.jsonl` the precompile times; `census_nt.md` what
+each benchmark compiled; `nt_trace.jsonl` the runs those traces come from.
 
-The first timings in `nt_timing.jsonl` are single runs made while about twenty jobs shared the machine (`julia -e 0` reads
-54 ms there and 19-22 ms on an idle machine). Do not compare against them; use paired runs.
+`nt_timing.jsonl` is an earlier pass of single runs made while about twenty jobs shared the machine (`julia -e 0` reads
+54 ms there and 19-22 ms on an idle machine). Do not compare against it.
 
 ## Setting up a new machine
 

@@ -133,10 +133,10 @@ idea("macro-interp", "first call", "Run macro expanders in the interpreter", 4, 
      "No macro has native code in any image, so every process compiles each expander it uses with LLVM, uninferred. A compiled expander is not faster in steady state.",
      "src/gf.c")
 
-idea("optnone-uninferred", "first call", "No LLVM optimization for uninferred code and big top-level thunks", 4, 4, 3, "C",
-     "A `@testset` thunk with a loop over 120 `@test` lines: 2654 ms at -O2, 690 ms at -O0, 25 ms interpreted",
-     "prototype in progress",
-     "Code generated from uninferred source is all dynamic calls on boxed values; optimizing it buys nothing and usually it runs once.",
+idea("optnone-uninferred", "first call", "No LLVM optimization for uninferred code and big top-level thunks", 3, 4, 3, "A",
+     "A test set with a loop over 120 `@test` lines runs in 0.77 s against 1.34 s (-42%, 5 paired runs); a first script using `Test` 6% faster, other first calls within noise (3 paired runs)",
+     "prototype built and timed; stress tests cut off, not reviewed",
+     "Code generated from uninferred source is all dynamic calls on boxed values; optimizing it buys nothing and usually it runs once. The pass that expands `julia.atomicmodify` has to become a required pass, or `optnone` code using `@atomic x += y` aborts.",
      "src/codegen.cpp")
 
 idea("eval-loops", "first call", "Interpret top-level `for ... @eval ... end` loops again", 2, 5, 5, "C",
@@ -306,8 +306,8 @@ idea("lowering-micro", "front end", "Lowering: assertions off in release, Symbol
 # upstream (upstream's own work to follow and test); everything else is an idea ---------------------------------------
 STATE = {k: v for v, ks in {
     "pr": "membarrier small-code-model image-early share-identical tpde small-fixes stacktrace-lookup image-objcache",
-    "measured": "source-byte-table lazy-codegen init-costs sysimg-prefault pkgimage-cow macro-interp print-one-io compile-once",
-    "proto": "repl-precompile repl-blink optnone-uninferred gc-first-touch objcache-lines "
+    "measured": "source-byte-table optnone-uninferred lazy-codegen init-costs sysimg-prefault pkgimage-cow macro-interp print-one-io compile-once",
+    "proto": "repl-precompile repl-blink gc-first-touch objcache-lines "
              "eval-loops jit-fixed-cost optlevel-images chain-priority only-what-ran concrete-eval-interp",
     "upstream": "upstream-65931 upstream-65571 inference-cache tiering link-cached spec-signatures opt-builds",
 }.items() for k in ks.split()}

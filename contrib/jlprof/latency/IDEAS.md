@@ -13,9 +13,9 @@ session, C = upper bound or stand-in measured here, D = estimate. Rank = win x (
 | 5 | [Close the precompile gaps of the REPL](#repl-precompile) | REPL | 4 | 4 | 5 | C | Compile time that would go away: first help query 75 ms, first Float64 matrix 130 ms, first error 190 ms, 3-18 ms before the first prompt | prototype in progress |
 | 6 | [Object-cache key independent of line numbers and checkout path](#objcache-lines) | first call | 4 | 3 | 4 | B | Upstream issue: DataFrames tests take 8 s with all hits, 13 s after a one-line edit, 20 s from another folder | prototype written, not built; upstream issue 65790 open, no PR |
 | 7 | [Small code model for the x86-64 JIT](#small-code-model) | first call | 3 | 5 | 4 | B | Earlier session: JIT CPU -7% in package builds, calls into session-compiled code 17-32% faster | fork PR 11; ported to the nightly for first-call timing, not built |
-| 8 | [PGO + LTO + BOLT builds by default, trained on package builds](#opt-builds) | precompile | 4 | 3 | 3 | B | Official 1.14.0-rc1 `+opt` binaries build 224 packages 17% faster (3 rounds); upstream's suite: precompile -12.6%, cold run -16%, load -8% | exists upstream as an experimental build flavour; no `+opt` nightly to download |
-| 9 | [Compile printing once, not once per IO type](#print-one-io) | first call | 4 | 3 | 2 | A | Overlay prototype: same output over an 8.8 MB sweep, which ran in 110 s against 132 s, but printing a container to a file takes 1.1-5x as long per call once compiled | prototype measured; the run-time cost has to be solved first |
-| 10 | [No LLVM optimization for uninferred code and big top-level thunks](#optnone-uninferred) | first call | 4 | 4 | 3 | C | A `@testset` thunk with a loop over 120 `@test` lines: 2654 ms at -O2, 690 ms at -O0, 25 ms interpreted | prototype in progress |
+| 8 | [No LLVM optimization for uninferred code and big top-level thunks](#optnone-uninferred) | first call | 3 | 4 | 3 | A | A test set with a loop over 120 `@test` lines runs in 0.77 s against 1.34 s (-42%, 5 paired runs); a first script using `Test` 6% faster, other first calls within noise (3 paired runs) | prototype built and timed; stress tests cut off, not reviewed |
+| 9 | [PGO + LTO + BOLT builds by default, trained on package builds](#opt-builds) | precompile | 4 | 3 | 3 | B | Official 1.14.0-rc1 `+opt` binaries build 224 packages 17% faster (3 rounds); upstream's suite: precompile -12.6%, cold run -16%, load -8% | exists upstream as an experimental build flavour; no `+opt` nightly to download |
+| 10 | [Compile printing once, not once per IO type](#print-one-io) | first call | 4 | 3 | 2 | A | Overlay prototype: same output over an 8.8 MB sweep, which ran in 110 s against 132 s, but printing a container to a file takes 1.1-5x as long per call once compiled | prototype measured; the run-time cost has to be solved first |
 | 11 | [Precompile widely shared Base specializations once](#dup-specializations) | precompile | 3 | 3 | 4 | B | Earlier session: 13% of compile time in a 299-package build is a signature that another package compiled too; the share owned by Base is unknown (estimate 3-6% of CPU) | idea; needs the owner breakdown first |
 | 12 | [Native code in an image only for what the workload ran](#only-what-ran) | precompile | 5 | 3 | 2 | C | Toy workload: the code that was only inferred costs as much LLVM time (1.12 s) as the code that ran (about 1.1 s). If that held, 10-25% of precompile CPU | to be measured on real packages |
 | 13 | [Object cache for package-image code](#image-objcache) | precompile | 5 | 2 | 2 | B | Fork PR 18: an unchanged rebuild takes 26-43% less wall time and 57-72% less CPU; cold builds not slower | fork PRs 17 and 18 (other sessions, experimental); upstream draft PR 64480 overlaps |
@@ -293,6 +293,15 @@ A comment added at the top of a file shifts every debug location below it and mi
 - Status: fork PR 11; ported to the nightly for first-call timing, not built
 - See: src/jitlayers.cpp
 
+<a id="optnone-uninferred"></a>
+**No LLVM optimization for uninferred code and big top-level thunks** (win 3, ease 4, land 3, proof A; rank score 10.5)
+
+Code generated from uninferred source is all dynamic calls on boxed values; optimizing it buys nothing and usually it runs once. The pass that expands `julia.atomicmodify` has to become a required pass, or `optnone` code using `@atomic x += y` aborts.
+
+- Size: A test set with a loop over 120 `@test` lines runs in 0.77 s against 1.34 s (-42%, 5 paired runs); a first script using `Test` 6% faster, other first calls within noise (3 paired runs)
+- Status: prototype built and timed; stress tests cut off, not reviewed
+- See: src/codegen.cpp
+
 <a id="print-one-io"></a>
 **Compile printing once, not once per IO type** (win 4, ease 3, land 2, proof A; rank score 10.0)
 
@@ -301,15 +310,6 @@ Render arrays, types and collections through one buffer-backed IO type inside th
 - Size: Overlay prototype: same output over an 8.8 MB sweep, which ran in 110 s against 132 s, but printing a container to a file takes 1.1-5x as long per call once compiled
 - Status: prototype measured; the run-time cost has to be solved first
 - See: base/arrayshow.jl, base/show.jl, contrib/generate_precompile.jl
-
-<a id="optnone-uninferred"></a>
-**No LLVM optimization for uninferred code and big top-level thunks** (win 4, ease 4, land 3, proof C; rank score 9.8)
-
-Code generated from uninferred source is all dynamic calls on boxed values; optimizing it buys nothing and usually it runs once.
-
-- Size: A `@testset` thunk with a loop over 120 `@test` lines: 2654 ms at -O2, 690 ms at -O0, 25 ms interpreted
-- Status: prototype in progress
-- See: src/codegen.cpp
 
 <a id="jit-fixed-cost"></a>
 **Cut the fixed cost of compiling one small function** (win 4, ease 3, land 3, proof C; rank score 8.4)
