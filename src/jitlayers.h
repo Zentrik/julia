@@ -838,6 +838,10 @@ public:
     void addBytes(size_t bytes) JL_NOTSAFEPOINT;
     void printTimers() JL_NOTSAFEPOINT;
 
+    ObjCache &getObjCache() JL_NOTSAFEPOINT {
+        return OCache;
+    }
+
     const char *objCacheDisabledNotice() JL_CANSAFEPOINT_ENTER_LEAVE {
         return OCache.disabledNotice();
     }

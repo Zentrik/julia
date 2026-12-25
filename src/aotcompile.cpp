@@ -44,6 +44,13 @@
 #include <llvm/Support/FormatAdapters.h>
 #include <llvm/Linker/Linker.h>
 #include <llvm/Support/TimeProfiler.h>
+#include <llvm/Support/Path.h>
+#include <llvm/Support/StringSaver.h>
+#include <llvm/Support/SmallVectorMemoryBuffer.h>
+#include <llvm/Support/xxhash.h>
+#include <llvm/Object/ObjectFile.h>
+#include <llvm/ObjCopy/ConfigManager.h>
+#include <llvm/ObjCopy/ObjCopy.h>
 
 using namespace llvm;
 
@@ -1121,6 +1128,9 @@ static GlobalVariable *emit_shard_table(Module &M, Type *T_size, Type *T_psize, 
     for (unsigned i = 0; i < threads; i++) {
         auto suffix = "_" + std::to_string(i);
         auto create_gv = [&](StringRef name, bool constant) {
+            // the tables of indices of an image compiled as units are in this module
+            if (auto gv = M.getNamedGlobal((name + suffix).str()))
+                return gv;
             auto gv = new GlobalVariable(M, T_size, constant,
                                          GlobalValue::ExternalLinkage, nullptr, name + suffix);
             gv->setVisibility(GlobalValue::HiddenVisibility);
@@ -1385,54 +1395,55 @@ static inline bool verify_partitioning(const SmallVectorImpl<Partition> &partiti
     return !bad;
 }
 
-// Chop a module up as equally as possible by weight into threads partitions
-static SmallVector<Partition, 32> partitionModule(Module &M, unsigned threads) {
-    //Start by stripping fvars and gvars, which helpfully removes their uses as well
-    DenseMap<GlobalValue *, unsigned> fvars, gvars;
-    get_fvars_gvars(M, fvars, gvars);
-
-    // Partition by union-find, since we only have def->use traversal right now
-    struct Partitioner {
-        struct Node {
-            GlobalValue *GV;
-            unsigned parent;
-            unsigned size;
-            size_t weight;
-        };
-        SmallVector<Node, 0> nodes;
-        DenseMap<GlobalValue *, unsigned> node_map;
-        unsigned merged;
-
-        unsigned make(GlobalValue *GV, size_t weight) {
-            unsigned idx = nodes.size();
-            nodes.push_back({GV, idx, 1, weight});
-            node_map[GV] = idx;
-            return idx;
-        }
-
-        unsigned find(unsigned idx) {
-            while (nodes[idx].parent != idx) {
-                nodes[idx].parent = nodes[nodes[idx].parent].parent;
-                idx = nodes[idx].parent;
-            }
-            return idx;
-        }
-
-        unsigned merge(unsigned x, unsigned y) {
-            x = find(x);
-            y = find(y);
-            if (x == y)
-                return x;
-            if (nodes[x].size < nodes[y].size)
-                std::swap(x, y);
-            nodes[y].parent = x;
-            nodes[x].size += nodes[y].size;
-            nodes[x].weight += nodes[y].weight;
-            merged++;
-            return x;
-        }
+namespace {
+// Union-find over the globals that have to be compiled together
+struct Partitioner {
+    struct Node {
+        GlobalValue *GV;
+        unsigned parent;
+        unsigned size;
+        size_t weight;
     };
+    SmallVector<Node, 0> nodes;
+    DenseMap<GlobalValue *, unsigned> node_map;
+    unsigned merged;
 
+    unsigned make(GlobalValue *GV, size_t weight) {
+        unsigned idx = nodes.size();
+        nodes.push_back({GV, idx, 1, weight});
+        node_map[GV] = idx;
+        return idx;
+    }
+
+    unsigned find(unsigned idx) {
+        while (nodes[idx].parent != idx) {
+            nodes[idx].parent = nodes[nodes[idx].parent].parent;
+            idx = nodes[idx].parent;
+        }
+        return idx;
+    }
+
+    unsigned merge(unsigned x, unsigned y) {
+        x = find(x);
+        y = find(y);
+        if (x == y)
+            return x;
+        if (nodes[x].size < nodes[y].size)
+            std::swap(x, y);
+        nodes[y].parent = x;
+        nodes[x].size += nodes[y].size;
+        nodes[x].weight += nodes[y].weight;
+        merged++;
+        return x;
+    }
+};
+}  // anonymous namespace
+
+// Make every global that is defined once for the whole image visible to all of its parts,
+// and group those that have to stay together: a global and the globals whose initializers
+// refer to it. Partition by union-find, since we only have def->use traversal right now.
+static Partitioner build_partitioner(Module &M, const DenseMap<GlobalValue *, unsigned> &fvars)
+{
     Partitioner partitioner;
 
     for (auto &G : M.global_values()) {
@@ -1476,6 +1487,16 @@ static SmallVector<Partition, 32> partitionModule(Module &M, unsigned threads) {
             partitioner.merge(i, idx->second);
         }
     }
+    return partitioner;
+}
+
+// Chop a module up as equally as possible by weight into threads partitions
+static SmallVector<Partition, 32> partitionModule(Module &M, unsigned threads) {
+    //Start by stripping fvars and gvars, which helpfully removes their uses as well
+    DenseMap<GlobalValue *, unsigned> fvars, gvars;
+    get_fvars_gvars(M, fvars, gvars);
+
+    Partitioner partitioner = build_partitioner(M, fvars);
 
     SmallVector<Partition, 32> partitions(threads);
     // always get the smallest partition first
@@ -1911,8 +1932,12 @@ static void materializePreserved(Module &M, Partition &partition) {
     }
 }
 
-// Reconstruct jl_fvars, jl_gvars, jl_fvars_idxs, and jl_gvars_idxs from the partition
-static void construct_vars(Module &M, Partition &partition, StringRef suffix) {
+// Reconstruct jl_fvars, jl_gvars, jl_fvars_idxs, and jl_gvars_idxs from the partition.
+// The indices, which are those into the tables of the whole image, are returned in
+// `fvar_idxs_out` and `gvar_idxs_out` instead of emitted when those are given.
+static void construct_vars(Module &M, Partition &partition, StringRef suffix,
+                           SmallVectorImpl<uint32_t> *fvar_idxs_out = nullptr,
+                           SmallVectorImpl<uint32_t> *gvar_idxs_out = nullptr) {
     SmallVector<std::pair<uint32_t, GlobalValue *>> fvar_pairs;
     fvar_pairs.reserve(partition.fvars.size());
     for (auto &fvar : partition.fvars) {
@@ -1952,6 +1977,12 @@ static void construct_vars(Module &M, Partition &partition, StringRef suffix) {
     auto T_size = M.getDataLayout().getIntPtrType(M.getContext());
     emit_table(M, fvars, "jl_fvars", PointerType::getUnqual(T_size->getContext()));
     emit_offset_table(M, T_size, gvars, "jl_gvar", suffix);
+    if (fvar_idxs_out) {
+        assert(gvar_idxs_out);
+        fvar_idxs_out->assign(fvar_idxs.begin(), fvar_idxs.end());
+        gvar_idxs_out->assign(gvar_idxs.begin(), gvar_idxs.end());
+        return;
+    }
     auto fidxs = ConstantDataArray::get(M.getContext(), fvar_idxs);
     auto fidxs_var = new GlobalVariable(M, fidxs->getType(), true,
                                         GlobalVariable::ExternalLinkage,
@@ -1976,6 +2007,92 @@ static inline void schedule_uv_thread(uv_thread_t *worker, CB &&cb)
         (*func)();
         delete func;
     }, func);
+}
+
+// Run `work(i)` for each i below `count` on a pool of worker threads pulling from a shared
+// queue. Without a jobserver the pool is `workers` threads. With one it is elastic: it
+// starts with the baseline thread plus whatever tokens are free, polls for tokens released
+// by sibling workers while unclaimed work remains, and returns each token as soon as its
+// thread runs out of work.
+template<typename Work>
+static void run_image_workers(unsigned count, unsigned workers, JobserverClient *jobserver, Work work)
+{
+    std::atomic<unsigned> next{0};
+    std::mutex pool_mutex; // guards held_tokens and live_threads
+    unsigned held_tokens = 0;
+    unsigned live_threads = 0;
+    std::vector<uv_thread_t> worker_threads(count);
+    unsigned spawned = 0;
+    auto spawn_worker = [&]() {
+        unsigned t = spawned++;
+        schedule_uv_thread(&worker_threads[t], [&, t]() {
+            // Initialize time trace profiler for this thread if enabled
+            if (jl_is_timing_trace)
+                timeTraceProfilerInitialize(jl_timing_trace_granularity, ("aot_thread_" + std::to_string(t)).c_str());
+#ifdef USE_TRACY
+            std::string tracy_thread_name = "AOT thread " + std::to_string(t);
+            TracyCSetThreadName(tracy_thread_name.c_str());
+#endif
+            while (true) {
+                unsigned i = next.fetch_add(1, std::memory_order_relaxed);
+                if (i >= count)
+                    break;
+                work(i);
+            }
+            // Merge this thread's time trace into the main thread
+            if (jl_is_timing_trace)
+                timeTraceProfilerFinishThread();
+            if (jobserver) {
+                // Out of work: return the surplus token so siblings can scale
+                // into it. The baseline token covers one thread, so keep
+                // held_tokens at live_threads - 1.
+                std::lock_guard<std::mutex> lock(pool_mutex);
+                live_threads--;
+                if (held_tokens > 0 && held_tokens >= live_threads) {
+                    held_tokens--;
+                    jobserver->release(1);
+                }
+            }
+        });
+    };
+
+    unsigned initial_pool = workers;
+    if (jobserver) {
+        // The orchestrator already holds this worker's baseline token (its
+        // main thread only sleeps/polls below); ration the rest from the pool.
+        held_tokens = jobserver->acquire(workers - 1);
+        initial_pool = 1 + held_tokens;
+    }
+    live_threads = initial_pool;
+    while (spawned < initial_pool)
+        spawn_worker();
+
+    // Elastic scale-up: while unclaimed work remains, grow the pool
+    // as sibling precompile workers return tokens to the budget.
+    while (jobserver && spawned < workers) {
+        unsigned claimed = next.load(std::memory_order_relaxed);
+        if (claimed >= count)
+            break;
+        unsigned want = std::min(count - claimed, workers - spawned);
+        unsigned got = jobserver->acquire(want);
+        if (got) {
+            {
+                std::lock_guard<std::mutex> lock(pool_mutex);
+                held_tokens += got;
+                live_threads += got;
+            }
+            for (unsigned k = 0; k < got; k++)
+                spawn_worker();
+        }
+        else {
+            uv_sleep(100);
+        }
+    }
+
+    // Wait for all of the worker threads to finish
+    for (unsigned t = 0; t < spawned; t++)
+        uv_thread_join(&worker_threads[t]);
+    assert(held_tokens == 0 && "precompile jobserver tokens leaked");
 }
 
 // Entrypoint to optionally-multithreaded image compilation. This handles global coordination of the threading,
@@ -2076,118 +2193,41 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, Stri
 
     // Compile the partitions with a pool of worker threads pulling from a
     // shared queue. The partition count fixes the shard layout; the pool size
-    // only controls how many compile concurrently. Without a jobserver the pool
-    // is `workers` threads. With one it is elastic: it starts with the
-    // baseline thread plus whatever tokens are free, polls for tokens released
-    // by sibling workers while unclaimed partitions remain, and returns each
-    // token as soon as its thread runs out of work.
+    // only controls how many compile concurrently.
     {
         JL_TIMING(NATIVE_AOT, NATIVE_Opt);
-        std::atomic<unsigned> next_partition{0};
-        std::mutex pool_mutex; // guards held_tokens and live_threads
-        unsigned held_tokens = 0;
-        unsigned live_threads = 0;
-        std::vector<uv_thread_t> worker_threads(threads);
-        unsigned spawned = 0;
-        auto spawn_worker = [&]() {
-            unsigned t = spawned++;
-            schedule_uv_thread(&worker_threads[t], [&, t]() {
-                // Initialize time trace profiler for this thread if enabled
-                if (jl_is_timing_trace)
-                    timeTraceProfilerInitialize(jl_timing_trace_granularity, ("aot_thread_" + std::to_string(t)).c_str());
-#ifdef USE_TRACY
-                std::string tracy_thread_name = "AOT thread " + std::to_string(t);
-                TracyCSetThreadName(tracy_thread_name.c_str());
-#endif
-                while (true) {
-                    unsigned i = next_partition.fetch_add(1, std::memory_order_relaxed);
-                    if (i >= threads)
-                        break;
-                    LLVMContext ctx;
-                    ctx.setDiscardValueNames(true);
-                    // Lazily deserialize the entire module
-                    timers[i].deserialize.startTimer();
-                    auto EM = getLazyBitcodeModule(MemoryBufferRef(StringRef(serialized.data(), serialized.size()), "Optimized"), ctx);
-                    // Make sure this also fails with only julia, but not LLVM assertions enabled,
-                    // otherwise, the first error we hit is the LLVM module verification failure,
-                    // which will look very confusing, because the module was partially deserialized.
-                    bool deser_succeeded = (bool)EM;
-                    auto M = cantFail(std::move(EM), "Error loading module");
-                    assert(deser_succeeded); (void)deser_succeeded;
-                    timers[i].deserialize.stopTimer();
+        run_image_workers(threads, workers, jobserver, [&](unsigned i) {
+            LLVMContext ctx;
+            ctx.setDiscardValueNames(true);
+            // Lazily deserialize the entire module
+            timers[i].deserialize.startTimer();
+            auto EM = getLazyBitcodeModule(MemoryBufferRef(StringRef(serialized.data(), serialized.size()), "Optimized"), ctx);
+            // Make sure this also fails with only julia, but not LLVM assertions enabled,
+            // otherwise, the first error we hit is the LLVM module verification failure,
+            // which will look very confusing, because the module was partially deserialized.
+            bool deser_succeeded = (bool)EM;
+            auto M = cantFail(std::move(EM), "Error loading module");
+            assert(deser_succeeded); (void)deser_succeeded;
+            timers[i].deserialize.stopTimer();
 
-                    timers[i].materialize.startTimer();
-                    materializePreserved(*M, partitions[i]);
-                    timers[i].materialize.stopTimer();
+            timers[i].materialize.startTimer();
+            materializePreserved(*M, partitions[i]);
+            timers[i].materialize.stopTimer();
 
-                    timers[i].construct.startTimer();
-                    std::string suffix = "_" + std::to_string(i);
-                    construct_vars(*M, partitions[i], suffix);
-                    M->setModuleFlag(Module::Error, "julia.mv.suffix", MDString::get(M->getContext(), suffix));
-                    // The DICompileUnit file is not used for anything, but ld64 requires it be a unique string per object file
-                    // or it may skip emitting debug info for that file. Here set it to ./julia#N
-                    DIFile *topfile = DIFile::get(M->getContext(), "julia#" + std::to_string(i), ".");
-                    if (M->getNamedMetadata("llvm.dbg.cu"))
-                        for (auto CU: M->getNamedMetadata("llvm.dbg.cu")->operands())
-                            CU->replaceOperandWith(0, topfile);
-                    timers[i].construct.stopTimer();
+            timers[i].construct.startTimer();
+            std::string suffix = "_" + std::to_string(i);
+            construct_vars(*M, partitions[i], suffix);
+            M->setModuleFlag(Module::Error, "julia.mv.suffix", MDString::get(M->getContext(), suffix));
+            // The DICompileUnit file is not used for anything, but ld64 requires it be a unique string per object file
+            // or it may skip emitting debug info for that file. Here set it to ./julia#N
+            DIFile *topfile = DIFile::get(M->getContext(), "julia#" + std::to_string(i), ".");
+            if (M->getNamedMetadata("llvm.dbg.cu"))
+                for (auto CU: M->getNamedMetadata("llvm.dbg.cu")->operands())
+                    CU->replaceOperandWith(0, topfile);
+            timers[i].construct.stopTimer();
 
-                    outputs[i] = add_output_impl(*M, TM, timers[i], unopt_out, opt_out, obj_out, asm_out);
-                }
-                // Merge this thread's time trace into the main thread
-                if (jl_is_timing_trace)
-                    timeTraceProfilerFinishThread();
-                if (jobserver) {
-                    // Out of work: return the surplus token so siblings can scale
-                    // into it. The baseline token covers one thread, so keep
-                    // held_tokens at live_threads - 1.
-                    std::lock_guard<std::mutex> lock(pool_mutex);
-                    live_threads--;
-                    if (held_tokens > 0 && held_tokens >= live_threads) {
-                        held_tokens--;
-                        jobserver->release(1);
-                    }
-                }
-            });
-        };
-
-        unsigned initial_pool = workers;
-        if (jobserver) {
-            // The orchestrator already holds this worker's baseline token (its
-            // main thread only sleeps/polls below); ration the rest from the pool.
-            held_tokens = jobserver->acquire(workers - 1);
-            initial_pool = 1 + held_tokens;
-        }
-        live_threads = initial_pool;
-        while (spawned < initial_pool)
-            spawn_worker();
-
-        // Elastic scale-up: while unclaimed partitions remain, grow the pool
-        // as sibling precompile workers return tokens to the budget.
-        while (jobserver && spawned < workers) {
-            unsigned claimed = next_partition.load(std::memory_order_relaxed);
-            if (claimed >= threads)
-                break;
-            unsigned want = std::min(threads - claimed, workers - spawned);
-            unsigned got = jobserver->acquire(want);
-            if (got) {
-                {
-                    std::lock_guard<std::mutex> lock(pool_mutex);
-                    held_tokens += got;
-                    live_threads += got;
-                }
-                for (unsigned k = 0; k < got; k++)
-                    spawn_worker();
-            }
-            else {
-                uv_sleep(100);
-            }
-        }
-
-        // Wait for all of the worker threads to finish
-        for (unsigned t = 0; t < spawned; t++)
-            uv_thread_join(&worker_threads[t]);
-        assert(held_tokens == 0 && "precompile jobserver tokens leaked");
+            outputs[i] = add_output_impl(*M, TM, timers[i], unopt_out, opt_out, obj_out, asm_out);
+        });
     }
 
     output_timer.stopTimer();
@@ -2213,8 +2253,530 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, Stri
     return outputs;
 }
 
+
 constexpr size_t jl_image_max_shard_weight = 250000;
 constexpr size_t jl_image_min_shard_weight = 10000;
+
+// --- Compiling an image as units ---
+//
+// The partitions that `partitionModule` makes are balanced for the threads at hand, so any
+// change to the code moves functions between them, and their bitcode holds what belongs to
+// the image as a whole: names numbered across the image, and indices into its tables.
+//
+// A unit instead holds the functions that share a key of their own, the source file they
+// come from, so a change elsewhere leaves the unit as it is. Its names are numbered within
+// the unit, and are bound to the names of the image in the compiled object, and its tables
+// of indices are emitted in the metadata module. The bitcode of a unit then depends on its
+// own code only, and the object cache can provide its object when another build of the
+// image, or of another version of it, makes the same unit again.
+
+// The suffix of the tables of a unit, until its object is bound to its place in the image.
+static const char *const unit_table_suffix = "_unit";
+
+static const char *image_units_env(const char *name) JL_NOTSAFEPOINT
+{
+    const char *env = getenv(name);
+    return env && *env ? env : nullptr;
+}
+
+// Experimental, so only on request
+static bool image_units_requested() JL_NOTSAFEPOINT
+{
+    const char *env = image_units_env("JULIA_IMAGE_UNITS");
+    return env && !strcmp(env, "1");
+}
+
+// The weight that a unit should have, more or less
+static size_t image_unit_weight() JL_NOTSAFEPOINT
+{
+    if (const char *env = image_units_env("JULIA_IMAGE_UNIT_WEIGHT")) {
+        unsigned long weight = strtoul(env, nullptr, 10);
+        if (weight)
+            return weight;
+    }
+    return 2 * jl_image_min_shard_weight;
+}
+
+// The name of the julia function that a function of the image was made for
+static StringRef unit_function_name(StringRef name) JL_NOTSAFEPOINT
+{
+    name = name.rtrim("0123456789");
+    name.consume_back("_");
+    for (const char *prefix : {"julia_", "jfptr_", "japi1_", "japi3_", "jlpkg_", "jlcapi_"}) {
+        if (name.consume_front(prefix))
+            break;
+    }
+    return name;
+}
+
+// What the functions of a unit have in common: the name of their source file, or else of
+// the function they were made for.
+static std::string unit_key(const Function &F, bool by_file) JL_NOTSAFEPOINT
+{
+    auto file_of = [](const Function &F) JL_NOTSAFEPOINT {
+        if (DISubprogram *SP = F.getSubprogram()) {
+            if (DIFile *file = SP->getFile())
+                return sys::path::filename(file->getFilename());
+        }
+        return StringRef();
+    };
+    if (by_file) {
+        StringRef file = file_of(F);
+        if (file.empty()) {
+            // a wrapper belongs with the function that it calls
+            for (const BasicBlock &BB : F) {
+                for (const Instruction &I : BB) {
+                    auto call = dyn_cast<CallBase>(&I);
+                    auto callee = call ? dyn_cast<Function>(call->getCalledOperand()->stripPointerCasts()) : nullptr;
+                    if (callee && !callee->isDeclaration())
+                        file = file_of(*callee);
+                    if (!file.empty())
+                        break;
+                }
+                if (!file.empty())
+                    break;
+            }
+        }
+        if (!file.empty())
+            return ("file:" + file).str();
+    }
+    return ("name:" + unit_function_name(F.getName())).str();
+}
+
+namespace {
+struct UnitInfo {
+    uint64_t id = 0; // of what its functions have in common; that of a unit without code is 0
+    bool has_code = false;
+    std::string label;
+};
+}  // anonymous namespace
+
+// Divide a module into units. The first holds the globals that no function is tied to,
+// such as the slots for julia values, which every other unit may refer to.
+static SmallVector<Partition, 32> partitionUnits(Module &M, SmallVectorImpl<UnitInfo> &infos)
+{
+    DenseMap<GlobalValue *, unsigned> fvars, gvars;
+    get_fvars_gvars(M, fvars, gvars);
+
+    Partitioner partitioner = build_partitioner(M, fvars);
+    const char *key_env = image_units_env("JULIA_IMAGE_UNIT_KEY");
+    bool by_file = !(key_env && !strcmp(key_env, "name"));
+    size_t unit_weight = image_unit_weight();
+
+    // The key and the name of each group of globals that must stay together are those of
+    // its function with the first name, so that they do not depend on the order of the module.
+    struct Group {
+        std::string key;
+        std::string name;
+        size_t weight = 0;
+        bool has_code = false;
+        unsigned unit = 0;
+    };
+    SmallVector<Group, 0> groups;
+    DenseMap<unsigned, unsigned> group_of_root;
+    SmallVector<unsigned, 0> group_of_node(partitioner.nodes.size());
+    for (unsigned i = 0; i < partitioner.nodes.size(); i++) {
+        unsigned root = partitioner.find(i);
+        auto it = group_of_root.try_emplace(root, groups.size());
+        if (it.second) {
+            groups.emplace_back();
+            groups.back().weight = partitioner.nodes[root].weight;
+        }
+        group_of_node[i] = it.first->second;
+        Group &group = groups[it.first->second];
+        if (auto F = dyn_cast<Function>(partitioner.nodes[i].GV)) {
+            StringRef name = unit_function_name(F->getName());
+            if (!group.has_code || name < group.name) {
+                group.name = name.str();
+                group.key = unit_key(*F, by_file);
+            }
+            group.has_code = true;
+        }
+    }
+
+    // A key with little code shares a unit with other such keys, and one with a lot of
+    // code is split up by the names of its functions. Both only depend on the code with
+    // that key, and on how much code there is with small keys in total.
+    StringMap<size_t> key_weight;
+    size_t small_weight = 0;
+    for (Group &group : groups) {
+        if (group.has_code)
+            key_weight[group.key] += group.weight;
+    }
+    for (auto &key : key_weight) {
+        if (key.second < unit_weight / 4)
+            small_weight += key.second;
+    }
+    uint64_t small_units = PowerOf2Ceil(std::max<uint64_t>(divideCeil(small_weight, unit_weight), 1));
+
+    SmallVector<Partition, 32> partitions(1);
+    infos.clear();
+    infos.emplace_back();
+    infos[0].label = "globals";
+    StringMap<unsigned> unit_of_label;
+    for (Group &group : groups) {
+        if (!group.has_code)
+            continue;
+        size_t weight = key_weight[group.key];
+        std::string label;
+        if (weight < unit_weight / 4) {
+            label = ("small " + Twine(xxh3_64bits(group.key) & (small_units - 1)) + "/" + Twine(small_units)).str();
+        }
+        else if (weight > 2 * unit_weight) {
+            uint64_t parts = PowerOf2Ceil(divideCeil(weight, unit_weight));
+            label = (group.key + " " + Twine(xxh3_64bits(group.name) & (parts - 1)) + "/" + Twine(parts)).str();
+        }
+        else {
+            label = group.key;
+        }
+        auto it = unit_of_label.try_emplace(label, partitions.size());
+        if (it.second) {
+            partitions.emplace_back();
+            infos.emplace_back();
+            infos.back().id = xxh3_64bits(label);
+            infos.back().has_code = true;
+            infos.back().label = label;
+        }
+        group.unit = it.first->second;
+    }
+
+    for (unsigned i = 0; i < partitioner.nodes.size(); i++) {
+        auto &node = partitioner.nodes[i];
+        Group &group = groups[group_of_node[i]];
+        Partition &P = partitions[group.unit];
+        auto name = node.GV->getName();
+        P.globals.insert({name, true});
+        if (fvars.count(node.GV))
+            P.fvars[name] = fvars[node.GV];
+        if (gvars.count(node.GV))
+            P.gvars[name] = gvars[node.GV];
+    }
+    for (Group &group : groups)
+        partitions[group.unit].weight += group.weight;
+
+    bool verified = verify_partitioning(partitions, M, fvars, gvars);
+    if (!verified)
+        llvm_dump(&M);
+    assert(verified && "Partitioning failed to partition globals correctly");
+    (void) verified;
+
+    return partitions;
+}
+
+// A unit is read from the bitcode of the whole image, which leaves it with the
+// declarations of everything in the image, and with the code that every part of an image
+// gets a copy of. Remove what the unit does not use.
+static void drop_unused_globals(Module &M) JL_NOTSAFEPOINT
+{
+    auto unused = [](GlobalValue &G) JL_NOTSAFEPOINT {
+        if (!(G.isDeclaration() || G.hasLocalLinkage() || G.hasAvailableExternallyLinkage()))
+            return false;
+        G.removeDeadConstantUsers();
+        return G.use_empty();
+    };
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (Function &F : make_early_inc_range(M.functions())) {
+            if (unused(F)) {
+                F.eraseFromParent();
+                changed = true;
+            }
+        }
+        for (GlobalVariable &G : make_early_inc_range(M.globals())) {
+            if (unused(G)) {
+                G.eraseFromParent();
+                changed = true;
+            }
+        }
+    }
+}
+
+// Codegen numbers the names of the globals it makes across the whole image, so the name
+// of a function depends on what else the image holds. Number those names within the unit
+// instead, in the order that its code refers to them, and note the name in the image of
+// each one that other units share, for `bind_unit_names`. `image_names` holds the names
+// that the image defines for itself.
+static void number_unit_names(Module &M, const StringSet<> &image_names, StringMap<std::string> &bound) JL_NOTSAFEPOINT
+{
+    SmallVector<GlobalValue *, 0> order;
+    SmallPtrSet<GlobalValue *, 32> seen;
+    auto note = [&](GlobalValue *G) JL_NOTSAFEPOINT {
+        if (G->hasName() && image_names.contains(G->getName()) && seen.insert(G).second)
+            order.push_back(G);
+    };
+    SmallPtrSet<Constant *, 32> visited;
+    SmallVector<Constant *, 16> stack;
+    auto visit = [&](Value *V) JL_NOTSAFEPOINT {
+        if (auto C = dyn_cast_or_null<Constant>(V))
+            stack.push_back(C);
+        while (!stack.empty()) {
+            Constant *C = stack.pop_back_val();
+            if (auto G = dyn_cast<GlobalValue>(C)) {
+                note(G);
+                continue;
+            }
+            if (isa<ConstantData>(C) || !visited.insert(C).second)
+                continue;
+            for (unsigned i = C->getNumOperands(); i > 0; i--) {
+                if (auto op = dyn_cast<Constant>(C->getOperand(i - 1)))
+                    stack.push_back(op);
+            }
+        }
+    };
+    for (Function &F : M) {
+        if (F.isDeclaration())
+            continue;
+        note(&F);
+        for (Use &op : F.operands())
+            visit(op.get());
+        for (BasicBlock &BB : F) {
+            for (Instruction &I : BB) {
+                for (Use &op : I.operands())
+                    visit(op.get());
+            }
+        }
+    }
+    for (GlobalVariable &G : M.globals()) {
+        if (G.isDeclaration())
+            continue;
+        note(&G);
+        visit(G.getInitializer());
+    }
+    for (GlobalAlias &A : M.aliases()) {
+        note(&A);
+        visit(A.getAliasee());
+    }
+    // whatever is left, such as what only metadata refers to
+    for (GlobalValue &G : M.global_values())
+        note(&G);
+
+    SmallVector<std::string, 0> names(order.size());
+    for (size_t i = 0; i < order.size(); i++) {
+        names[i] = order[i]->getName().str();
+        order[i]->setName("");
+    }
+    StringMap<unsigned> counters;
+    for (size_t i = 0; i < order.size(); i++) {
+        GlobalValue *G = order[i];
+        // the number is at the end of a name, or in front of the `_got` of the slot of a PLT entry
+        StringRef stem = names[i];
+        StringRef tail = stem.consume_back("_got") ? "_got" : "";
+        stem = stem.rtrim("0123456789");
+        unsigned &counter = counters[(stem + "\1" + tail).str()];
+        std::string name;
+        do {
+            name = (stem + Twine(counter++) + tail).str();
+        } while (M.getNamedValue(name));
+        G->setName(name);
+        assert(G->getName() == name);
+        if (auto F = dyn_cast<Function>(G)) {
+            DISubprogram *SP = F->getSubprogram();
+            if (SP && SP->getLinkageName() == names[i])
+                SP->replaceLinkageName(MDString::get(M.getContext(), name));
+        }
+        if (!G->hasLocalLinkage())
+            bound[name] = std::move(names[i]);
+    }
+}
+
+// Give the symbols of the object of a unit the names they have in the image: those in
+// `bound`, the tables of the unit, which get the suffix of its place in the image, and the
+// clones of its functions for other targets, which are named after them.
+static void bind_unit_names(StringRef obj, const StringMap<std::string> &bound, StringRef suffix,
+                            const DataLayout &DL, SmallVectorImpl<char> &out) JL_NOTSAFEPOINT
+{
+    raw_svector_ostream OS(out);
+    auto file = cantFail(object::ObjectFile::createObjectFile(MemoryBufferRef(obj, "unit")));
+    char prefix = DL.getGlobalPrefix();
+    BumpPtrAllocator alloc;
+    StringSaver saver(alloc);
+    objcopy::ConfigManager config;
+    config.Common.InputFilename = "unit";
+    config.Common.OutputFilename = "unit";
+    for (const object::SymbolRef &symbol : file->symbols()) {
+        Expected<StringRef> symbol_name = symbol.getName();
+        if (!symbol_name) {
+            consumeError(symbol_name.takeError());
+            continue;
+        }
+        StringRef name = *symbol_name;
+        if (prefix && !name.consume_front(StringRef(&prefix, 1)))
+            continue;
+        std::string image_name;
+        auto it = bound.find(name);
+        if (it != bound.end()) {
+            image_name = it->second;
+        }
+        else if (name.starts_with("jl_") && name.ends_with(unit_table_suffix)) {
+            image_name = (name.drop_back(strlen(unit_table_suffix)) + suffix).str();
+        }
+        else {
+            for (size_t dot = name.rfind('.'); dot != StringRef::npos && dot > 0; dot = name.rfind('.', dot - 1)) {
+                it = bound.find(name.take_front(dot));
+                if (it != bound.end()) {
+                    image_name = (it->second + name.drop_front(dot)).str();
+                    break;
+                }
+            }
+        }
+        if (image_name.empty() || image_name == name)
+            continue;
+        if (prefix)
+            image_name.insert(image_name.begin(), prefix);
+        config.Common.SymbolsToRename[*symbol_name] = saver.save(image_name);
+    }
+    if (config.Common.SymbolsToRename.empty())
+        OS << obj;
+    else
+        cantFail(objcopy::executeObjcopyOnBinary(config, *file, OS));
+}
+
+namespace {
+struct UnitOutputs {
+    SmallVector<AOTOutputs, 16> outputs;
+    // the indices of the functions and the globals of each unit in the tables of the image
+    SmallVector<SmallVector<uint32_t, 0>, 0> fvar_idxs;
+    SmallVector<SmallVector<uint32_t, 0>, 0> gvar_idxs;
+};
+}  // anonymous namespace
+
+namespace {
+// Gives the object of a module, from the object cache or else from the given compiler
+typedef std::function<std::unique_ptr<MemoryBuffer>(Module &, CompileFn)> UnitCache;
+}  // anonymous namespace
+
+// Compile the text of an image as units, taking from `cache` the objects of those that it
+// has. `config` is everything that the object of a unit depends on beside its bitcode.
+template<typename ModuleReleasedFunc>
+static UnitOutputs add_output_units(Module &M, TargetMachine &TM, unsigned workers, bool unopt_out,
+                                    JobserverClient *jobserver, const UnitCache &cache, StringRef config,
+                                    ModuleReleasedFunc module_released)
+{
+    uint64_t counter = 0;
+    for (auto &G : M.global_values()) {
+        if (!G.isDeclaration() && !G.hasName())
+            G.setName("jl_ext_" + Twine(counter++));
+    }
+    SmallVector<UnitInfo, 0> infos;
+    auto partitions = partitionUnits(M, infos);
+    StringSet<> image_names;
+    for (auto &G : M.global_values()) {
+        if (!G.isDeclaration() && (G.hasLocalLinkage() || G.hasHiddenVisibility()))
+            image_names.insert(G.getName());
+    }
+    auto serialized = serializeModule(M);
+    DataLayout DL = M.getDataLayout();
+    module_released(M);
+
+    unsigned count = partitions.size();
+    UnitOutputs units;
+    units.outputs.resize(count);
+    units.fvar_idxs.resize(count);
+    units.gvar_idxs.resize(count);
+    SmallVector<ShardTimers, 1> timers(count);
+    SmallVector<uint64_t, 0> bind_time(count), lookup_time(count);
+    SmallVector<uint8_t, 0> compiled(count);
+    // heaviest first, to end with the units that fit into whatever time is left
+    SmallVector<unsigned, 0> order(count);
+    std::iota(order.begin(), order.end(), 0);
+    llvm::stable_sort(order, [&](unsigned a, unsigned b) { return partitions[a].weight > partitions[b].weight; });
+
+    uint64_t start = jl_hrtime();
+    {
+        JL_TIMING(NATIVE_AOT, NATIVE_Opt);
+        run_image_workers(count, std::min(workers, count), jobserver, [&](unsigned k) {
+            unsigned i = order[k];
+            LLVMContext ctx;
+            ctx.setDiscardValueNames(true);
+            timers[i].deserialize.startTimer();
+            auto M = cantFail(getLazyBitcodeModule(MemoryBufferRef(StringRef(serialized.data(), serialized.size()), "Optimized"), ctx),
+                              "Error loading module");
+            timers[i].deserialize.stopTimer();
+
+            timers[i].materialize.startTimer();
+            materializePreserved(*M, partitions[i]);
+            timers[i].materialize.stopTimer();
+
+            timers[i].construct.startTimer();
+            construct_vars(*M, partitions[i], unit_table_suffix, &units.fvar_idxs[i], &units.gvar_idxs[i]);
+            M->setModuleFlag(Module::Error, "julia.mv.suffix", MDString::get(ctx, unit_table_suffix));
+            // ld64 wants the file of the DICompileUnit to differ between the objects (see add_output)
+            DIFile *topfile = DIFile::get(ctx, "julia#" + utohexstr(infos[i].id), ".");
+            if (M->getNamedMetadata("llvm.dbg.cu"))
+                for (auto CU: M->getNamedMetadata("llvm.dbg.cu")->operands())
+                    CU->replaceOperandWith(0, topfile);
+            drop_unused_globals(*M);
+            StringMap<std::string> bound;
+            number_unit_names(*M, image_names, bound);
+            M->addModuleFlag(Module::Warning, "julia.image.unit", MDString::get(ctx, config));
+            timers[i].construct.stopTimer();
+
+            if (unopt_out)
+                units.outputs[i].unopt = std::move(add_output_impl(*M, TM, timers[i], true, false, false, false).unopt);
+
+            auto compile = [&]() -> std::unique_ptr<MemoryBuffer> {
+                compiled[i] = 1;
+                AOTOutputs out = add_output_impl(*M, TM, timers[i], false, false, true, false);
+                return std::make_unique<SmallVectorMemoryBuffer>(std::move(out.obj), false);
+            };
+            uint64_t t0 = jl_hrtime();
+            // The unit without code holds something for every other unit, so it never is the same.
+            std::unique_ptr<MemoryBuffer> obj = infos[i].has_code ? cache(*M, compile) : compile();
+            uint64_t t1 = jl_hrtime();
+            bind_unit_names(obj->getBuffer(), bound, "_" + std::to_string(i), DL, units.outputs[i].obj);
+            lookup_time[i] = t1 - t0;
+            bind_time[i] = jl_hrtime() - t1;
+        });
+    }
+
+    // JULIA_IMAGE_UNITS_LOG=1 reports what the cache provided, 2 lists the units too, and
+    // a path appends the report to that file.
+    if (const char *log_env = image_units_env("JULIA_IMAGE_UNITS_LOG")) {
+        uint64_t des = 0, mat = 0, con = 0, opt = 0, emit = 0, bind = 0, look = 0;
+        size_t hits = 0, hit_weight = 0, weight = 0, bytes = 0;
+        for (unsigned i = 0; i < count; i++) {
+            des += timers[i].deserialize.elapsed;
+            mat += timers[i].materialize.elapsed;
+            con += timers[i].construct.elapsed;
+            opt += timers[i].optimize.elapsed;
+            emit += timers[i].obj.elapsed;
+            bind += bind_time[i];
+            if (!compiled[i])
+                look += lookup_time[i];
+            bytes += units.outputs[i].obj.size();
+            if (infos[i].has_code) {
+                weight += partitions[i].weight;
+                if (!compiled[i]) {
+                    hits++;
+                    hit_weight += partitions[i].weight;
+                }
+            }
+        }
+        std::string report;
+        raw_string_ostream out(report);
+        out << format("image units: %u units, %zu of %u with code from the cache (%.1f%% by weight), %u threads, %.3f s\n",
+                      count, hits, count - 1, weight ? 100.0 * hit_weight / weight : 0.0, std::min(workers, count),
+                      (jl_hrtime() - start) / 1e9);
+        out << format("  cpu s: read %.3f, materialize %.3f, prepare %.3f, optimize %.3f, emit %.3f, cache hits %.3f, bind names %.3f; %zu bytes\n",
+                      des / 1e9, mat / 1e9, con / 1e9, opt / 1e9, emit / 1e9, look / 1e9, bind / 1e9, bytes);
+        if (!strcmp(log_env, "2")) {
+            for (unsigned i = 0; i < count; i++)
+                out << format("  unit %3u %-5s weight %7zu  ", i, !infos[i].has_code ? "-" : compiled[i] ? "miss" : "hit", partitions[i].weight)
+                    << infos[i].label << "\n";
+        }
+        if (log_env[0] == '/') {
+            std::error_code EC;
+            raw_fd_ostream file(log_env, EC, sys::fs::OF_Append);
+            if (!EC)
+                file << report;
+        }
+        else {
+            dbgs() << report;
+        }
+    }
+    return units;
+}
 
 static unsigned get_env_threads(const char *name)
 {
@@ -2275,7 +2837,7 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
                            const char *unopt_bc_fname, const char *obj_fname,
                            const char *asm_fname, ios_t *z, uint32_t checksum,
                            const char *unpack_func, jl_emission_params_t *params,
-                           Module &dataM)
+                           Module &dataM) JL_CANSAFEPOINT
 {
     // `data` is deleted when the text outputs finish compiling, well before
     // the metadata module is built, so take what the coverage table needs now.
@@ -2386,6 +2948,9 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
     const bool imaging_mode = true;
     unsigned shards = 1;
     unsigned workers = 1;
+    bool units = false;
+    unsigned unit_workers = 1;
+    UnitOutputs unit_outputs;
     unsigned nfvars = 0;
     unsigned ngvars = 0;
 
@@ -2441,8 +3006,14 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
                 << "    weight: " << module_info.weight << "\n"
             );
             workers = compute_image_thread_count();
+            // Units have no code coverage yet, and only objects come from the cache.
+            units = image_units_requested() && obj_fname && !bc_fname && !asm_fname &&
+                    none_of(dataM.globals(), [](GlobalVariable &G) { return isCoverageCounter(G); });
+            unit_workers = workers;
             shards = compute_image_shard_count(module_info, workers);
             workers = std::min(workers, shards);
+            if (units && jobserver.active() && unit_workers > 1)
+                text_jobserver = &jobserver;
             if (jobserver.active() && workers > 1) {
                 // `shards` is the partition count and `workers` the concurrency
                 // ceiling; add_output rations the actual pool size from the
@@ -2486,7 +3057,34 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
 
     };
 
-    {
+    if (units) {
+        // What the object of a unit depends on that its bitcode does not hold
+        std::string config;
+        raw_string_ostream(config)
+            << SourceTM->getTargetCPU() << ';' << SourceTM->getTargetFeatureString() << ';'
+            << (jl_options.cpu_target ? jl_options.cpu_target : "") << ';'
+            << (int)jl_options.opt_level << ';' << (int)SourceTM->getOptLevel() << ';'
+            << (int)SourceTM->getRelocationModel() << ';' << (int)SourceTM->getCodeModel() << ';'
+            << (int)jl_options.target_sanitize_memory << (int)jl_options.target_sanitize_thread
+            << (int)jl_options.target_sanitize_address;
+        ObjCache &cache = jl_ExecutionEngine->getObjCache();
+        {
+            // open the cache, which the threads that compile cannot do
+            jl_task_t *ct = jl_current_task;
+            int8_t gc_state = jl_gc_safe_enter(ct->ptls);
+            cache.disabledNotice();
+            jl_gc_safe_leave(ct->ptls, gc_state);
+        }
+        // The threads that compile are not known to the GC, like the JIT's while it compiles.
+        UnitCache unit_cache = [&cache](Module &M, CompileFn compile) JL_CANSAFEPOINT_ENTER_LEAVE {
+            return cache.get(M, std::move(compile));
+        };
+        unit_outputs = add_output_units(dataM, *SourceTM, unit_workers, !!unopt_bc_fname, text_jobserver, unit_cache, config,
+                                        [data](Module &) { delete data; });
+        data_outputs = std::move(unit_outputs.outputs);
+        shards = data_outputs.size();
+    }
+    else {
         data_outputs = compile(dataM, "text", shards, workers, text_jobserver, [data](Module &) {
             // Delete data when add_output thinks it's done with it
             // Saves memory for use when multithreading
@@ -2544,6 +3142,16 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
             auto target_ids = new GlobalVariable(metadataM, value->getType(), true,
                                         GlobalVariable::InternalLinkage,
                                         value, "jl_dispatch_target_ids");
+            // The object of a unit holds nothing that says where the unit is in the image.
+            for (unsigned i = 0; units && i < shards; i++) {
+                auto emit_idxs = [&](const char *name, ArrayRef<uint32_t> idxs) {
+                    auto value = ConstantDataArray::get(Context, idxs);
+                    new GlobalVariable(metadataM, value->getType(), true, GlobalVariable::InternalLinkage,
+                                       value, name + Twine("_") + Twine(i));
+                };
+                emit_idxs("jl_fvar_idxs", unit_outputs.fvar_idxs[i]);
+                emit_idxs("jl_gvar_idxs", unit_outputs.gvar_idxs[i]);
+            }
             auto shard_table = emit_shard_table(metadataM, T_size, T_psize, shards);
             auto ptls = emit_ptls_table(metadataM, T_size, T_ptr);
             auto header = emit_image_header(metadataM, shards, nfvars, ngvars);
@@ -2661,7 +3269,7 @@ extern "C" JL_DLLEXPORT_CODEGEN void
 jl_dump_native_impl(void *native_code, const char *bc_fname, const char *unopt_bc_fname,
                     const char *obj_fname, const char *asm_fname, ios_t *z,
                     uint32_t checksum, const char *unpack_func,
-                    jl_emission_params_t *params)
+                    jl_emission_params_t *params) JL_CANSAFEPOINT
 {
     JL_TIMING(NATIVE_AOT, NATIVE_Dump);
     jl_native_code_desc_t *data = (jl_native_code_desc_t*)native_code;
@@ -2682,7 +3290,7 @@ jl_dump_native_impl(void *native_code, const char *bc_fname, const char *unopt_b
                               checksum, unpack_func, params, *data->TSM.getModuleUnlocked());
     }
     else {
-        data->TSM_ref->withModuleDo([&](Module &dataM) {
+        data->TSM_ref->withModuleDo([&](Module &dataM) JL_CANSAFEPOINT {
             jl_dump_native_locked(data, bc_fname, unopt_bc_fname, obj_fname, asm_fname, z,
                                   checksum, unpack_func, params, dataM);
         });

@@ -2879,7 +2879,7 @@ JL_DLLIMPORT void *jl_create_native(jl_array_t *codeinfos, int external_linkage,
 JL_DLLIMPORT void *jl_emit_native(jl_array_t *codeinfos, LLVMOrcThreadSafeModuleRef llvmmod, const jl_cgparams_t *cgparams, int _external_linkage) JL_CANSAFEPOINT;
 JL_DLLIMPORT void jl_dump_native(void *native_code,
         const char *bc_fname, const char *unopt_bc_fname, const char *obj_fname, const char *asm_fname,
-        ios_t *z, uint32_t checksum, const char *unpack_func, jl_emission_params_t *params);
+        ios_t *z, uint32_t checksum, const char *unpack_func, jl_emission_params_t *params) JL_CANSAFEPOINT;
 JL_DLLIMPORT void jl_free_native(void *native_code);
 JL_DLLIMPORT int jl_native_code_is_empty(void *native_code);
 JL_DLLIMPORT void jl_get_llvm_gvs(void *native_code, size_t *num_els, void **gvs);
