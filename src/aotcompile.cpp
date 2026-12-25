@@ -1840,7 +1840,8 @@ static auto serializeModule(const Module &M) {
 // that are not in this partition. Once unnecessary functions are
 // deleted, we then materialize the entire module to make use-lists
 // consistent.
-static void materializePreserved(Module &M, Partition &partition) {
+// With `import_constants`, the values of the constants of other partitions stay visible.
+static void materializePreserved(Module &M, Partition &partition, bool import_constants = false) {
     DenseSet<GlobalValue *> Preserve;
     for (auto &Name : partition.globals) {
         auto *GV = M.getNamedValue(Name.first());
@@ -1883,6 +1884,14 @@ static void materializePreserved(Module &M, Partition &partition) {
             continue;
         if (GV.hasLocalLinkage())
             continue;
+        if (import_constants && GV.isConstant() && !GV.isThreadLocal() &&
+            GV.getDLLStorageClass() == GlobalValue::DLLStorageClassTypes::DefaultStorageClass) {
+            GV.setLinkage(GlobalValue::AvailableExternallyLinkage);
+            GV.setVisibility(GlobalValue::HiddenVisibility);
+            GV.setDSOLocal(true);
+            GV.setComdat(nullptr);
+            continue;
+        }
         GV.setInitializer(nullptr);
         GV.setLinkage(GlobalValue::ExternalLinkage);
         GV.setVisibility(GlobalValue::HiddenVisibility);
@@ -2709,7 +2718,7 @@ static UnitOutputs add_output_units(Module &M, TargetMachine &TM, unsigned worke
             timers[i].deserialize.stopTimer();
 
             timers[i].materialize.startTimer();
-            materializePreserved(*M, partitions[i]);
+            materializePreserved(*M, partitions[i], /* import_constants */ true);
             timers[i].materialize.stopTimer();
 
             timers[i].construct.startTimer();
