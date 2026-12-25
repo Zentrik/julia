@@ -197,9 +197,20 @@ def run_repl(v, b, log, tmp, jlprof_dir=None, trace=None):
             if t is None: res["rc"] = -996; break
             res["steps"][name] = t - (t0 if b.get("typeahead") else ts); marks.append((name + ".done", int(t * 1e9)))
         res["total"] = time.monotonic() - t0
-    # leave: ask politely, then make sure
+        # Let the session come back to an idle prompt, so that "exit" times the exit alone. A benchmark that leaves text
+        # in the input line says clear=True: ^U empties the line. (^U or backspace on an empty line would make the prompt
+        # blink for 0.2 s, and the REPL holds back the next key until that is over.)
+        if res["rc"] == 0 and b.get("clear"):
+            try: os.write(fd, b"\x15")
+            except OSError: pass
+        elif res["rc"] == 0 and b["steps"] and not b["steps"][-1][2].endswith("julia> "):
+            ts = time.monotonic(); marks.append(("settle.send", int(ts * 1e9)))
+            t, pos = expect(r"julia> ", pos, T)
+            if t is None: res["rc"] = -996
+            else: res["steps"]["settle"] = t - ts; marks.append(("settle.done", int(t * 1e9)))
+    # leave: ask politely, then make sure. Benchmarks leave sticky modes (pkg>, shell>) themselves.
     ts = time.monotonic(); marks.append(("exit.send", int(ts * 1e9))); res["marks"] = marks  # CLOCK_MONOTONIC, as jlprof's ts + meta.t0
-    try: os.write(fd, b"\x15exit()\r")  # ^U clears the line; benchmarks leave sticky modes (pkg>, shell>) themselves
+    try: os.write(fd, b"exit()\r")
     except OSError: pass
     end = time.monotonic() + 20; status = None
     while time.monotonic() < end:
@@ -278,7 +289,7 @@ def main():
                 if tr and os.path.exists(tr): os.unlink(tr)
                 r = run(v, b, log, tmp, jd, tr)
                 r.update(bench=b["name"], cat=b["cat"], variant=v.name, rep=rnd, tag=A.tag, time=time.strftime("%FT%T"), load1=float(open("/proc/loadavg").read().split()[0]))
-                fcntl.flock(lock, fcntl.LOCK_UN)
+                fcntl.flock(lock, fcntl.LOCK_UN); time.sleep(0.02)  # let another job waiting for the lock have its turn
                 out.write(json.dumps(r) + "\n"); out.flush(); shutil.rmtree(tmp, ignore_errors=True)
                 extra = ""
                 if "sections" in r: extra = " start=%.3f " % r["startup"] + " ".join(f"{k}={x['wall']:.3f}(c{x['compile']:.2f})" for k, x in r["sections"].items()) + " exit=%.3f" % r["exit"]
