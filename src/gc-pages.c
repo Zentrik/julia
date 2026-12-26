@@ -66,14 +66,11 @@ static char *jl_gc_try_alloc_pages_(int pg_cnt) JL_NOTSAFEPOINT
         // boundary if mmap didn't already do so.
         mem = (char*)gc_page_data(mem + GC_PAGE_SZ - 1);
 #ifdef MADV_HUGEPAGE
-    // Pool pages are handed out one after another, so nearly all of a block gets used:
-    // huge pages save page faults, and TLB misses when many small objects are live.
     static char *last_block = NULL; // protected by `gc_pages_lock`
     static size_t last_block_sz;
+    // All pages of the last block were handed out. It keeps its huge pages, but khugepaged
+    // must not rebuild them later: that would undo the `MADV_FREE` of `jl_gc_free_page`.
     if (last_block != NULL)
-        // A new block is only mapped once all pages of the last one were handed out. The
-        // block keeps its huge pages, but the kernel must not collapse it again later:
-        // that would bring back the memory of all pages released by `jl_gc_free_page`.
         madvise(last_block, last_block_sz, MADV_NOHUGEPAGE);
     last_block = mem;
     last_block_sz = GC_PAGE_SZ * pg_cnt;
