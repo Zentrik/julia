@@ -1571,9 +1571,7 @@ JL_DLLEXPORT int jl_atomic_storeonce_bits(jl_datatype_t *dt, char *dst, const jl
         return v;                                                                       \
     }
 PERMBOXN_FUNC(8)
-PERMBOXN_FUNC(16)
 PERMBOXN_FUNC(32)
-PERMBOXN_FUNC(64)
 
 #define UNBOX_FUNC(j_type,c_type)                                       \
     JL_DLLEXPORT c_type jl_unbox_##j_type(jl_value_t *v) JL_NOTSAFEPOINT\
@@ -1673,31 +1671,49 @@ JL_DLLEXPORT jl_value_t *jl_box_uint8(uint8_t x)
     return jl_boxed_uint8_cache[x];
 }
 
+// Fill a cache with the boxes of `n` consecutive values, starting at `first`.
+// The boxes are laid out as `jl_gc_permobj` lays out each `jl_permbox`, but
+// allocated in one piece: every startup makes thousands of them.
+#define BOX_CACHE_FUNC(nb)                                                              \
+    static void init_box_cache##nb(jl_value_t **cache, size_t n, uintptr_t tag,         \
+                                   int64_t first) JL_NOTSAFEPOINT                       \
+    {                                                                                   \
+        size_t sz = sizeof(jl_taggedvalue_t) + LLT_ALIGN(sizeof(uint##nb##_t), sizeof(void*)); \
+        unsigned align = sz <= sizeof(void*) * 2 ? sizeof(void*) * 2 : 16;              \
+        size_t stride = LLT_ALIGN(sz, align);                                           \
+        char *p = (char*)jl_gc_perm_alloc(n * stride, 0, align, sizeof(jl_taggedvalue_t) % align); \
+        for (size_t i = 0; i < n; i++) {                                                \
+            jl_value_t *v = jl_valueof(p + i * stride);                                 \
+            jl_set_typetagof(v, tag, GC_PERM_BITS);                                     \
+            *(uint##nb##_t*)jl_data_ptr(v) = (uint##nb##_t)(first + (int64_t)i);        \
+            cache[i] = v;                                                               \
+        }                                                                               \
+    }
+BOX_CACHE_FUNC(8)
+BOX_CACHE_FUNC(16)
+BOX_CACHE_FUNC(32)
+BOX_CACHE_FUNC(64)
+
 void jl_init_box_caches(void)
 {
-    int64_t i;
-    for (i = 0; i < NBOX_C; i++) {
-        boxed_int32_cache[i]  = jl_permbox32(jl_int32_type, jl_int32_tag, i-NBOX_C/2);
-        boxed_int64_cache[i]  = jl_permbox64(jl_int64_type, jl_int64_tag, i-NBOX_C/2);
-        boxed_uint16_cache[i] = jl_permbox16(jl_uint16_type, jl_uint16_tag, i);
-        boxed_uint64_cache[i] = jl_permbox64(jl_uint64_type, jl_uint64_tag, i);
-        boxed_uint32_cache[i] = jl_permbox32(jl_uint32_type, jl_uint32_tag, i);
-        boxed_int16_cache[i]  = jl_permbox16(jl_int16_type, jl_int16_tag, i-NBOX_C/2);
+    init_box_cache32(boxed_int32_cache, NBOX_C, jl_int32_tag, -NBOX_C/2);
+    init_box_cache64(boxed_int64_cache, NBOX_C, jl_int64_tag, -NBOX_C/2);
+    init_box_cache16(boxed_uint16_cache, NBOX_C, jl_uint16_tag, 0);
+    init_box_cache64(boxed_uint64_cache, NBOX_C, jl_uint64_tag, 0);
+    init_box_cache32(boxed_uint32_cache, NBOX_C, jl_uint32_tag, 0);
+    init_box_cache16(boxed_int16_cache, NBOX_C, jl_int16_tag, -NBOX_C/2);
 #ifdef _P64
-        boxed_ssavalue_cache[i] = jl_permbox64(jl_ssavalue_type, jl_ssavalue_tag, i);
-        boxed_slotnumber_cache[i] = jl_permbox64(jl_slotnumber_type, jl_slotnumber_tag, i);
+    init_box_cache64(boxed_ssavalue_cache, NBOX_C, jl_ssavalue_tag, 0);
+    init_box_cache64(boxed_slotnumber_cache, NBOX_C, jl_slotnumber_tag, 0);
 #else
-        boxed_ssavalue_cache[i] = jl_permbox32(jl_ssavalue_type, jl_ssavalue_tag, i);
-        boxed_slotnumber_cache[i] = jl_permbox32(jl_slotnumber_type, jl_slotnumber_tag, i);
+    init_box_cache32(boxed_ssavalue_cache, NBOX_C, jl_ssavalue_tag, 0);
+    init_box_cache32(boxed_slotnumber_cache, NBOX_C, jl_slotnumber_tag, 0);
 #endif
-    }
-    for (i = 0; i < 128; i++) {
+    for (int i = 0; i < 128; i++) {
         boxed_char_cache[i] = jl_permbox32(jl_char_type, jl_char_tag, i << 24);
     }
-    for (i = 0; i < 256; i++) {
-        jl_boxed_uint8_cache[i] = jl_permbox8(jl_uint8_type, jl_uint8_tag, i);
-        jl_boxed_int8_cache[i] = jl_permbox8(jl_int8_type, jl_int8_tag, i);
-    }
+    init_box_cache8(jl_boxed_uint8_cache, 256, jl_uint8_tag, 0);
+    init_box_cache8(jl_boxed_int8_cache, 256, jl_int8_tag, 0);
 }
 
 JL_DLLEXPORT jl_value_t *jl_box_bool(int8_t x)
