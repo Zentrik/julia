@@ -9989,9 +9989,11 @@ static jl_llvm_functions_t
     const bool inline_scopes = ctx.params->debug_info_inline_scopes || !jl_is_method(ctx.linfo->def.method);
     // Number the lines instead of naming them (see jl_stmt_line_source), if whoever
     // reads the line table will know this CodeInstance and find this debuginfo in it.
+    // The source may be that of an equivalent CodeInstance, with an equal debuginfo.
+    jl_debuginfo_t *ci_debuginfo = codeinst ? jl_atomic_load_relaxed(&codeinst->debuginfo) : NULL;
     const bool stmt_lines = debug_enabled && !inline_scopes && out.stmt_lines &&
-        ctx.params->debug_info_level <= 1 && codeinst != NULL &&
-        jl_atomic_load_relaxed(&codeinst->debuginfo) == src->debuginfo;
+        ctx.params->debug_info_level <= 1 && ci_debuginfo != NULL &&
+        jl_egal((jl_value_t*)ci_debuginfo, (jl_value_t*)src->debuginfo);
     DenseMap<uint64_t, unsigned> stmt_line_ids; // line => statement that stands for it
     DenseMap<DIFile*, DIFile*> stmt_files; // file => the name that stands for it
     auto stmt_line = [&] (ssize_t line, size_t pc) JL_NOTSAFEPOINT {
