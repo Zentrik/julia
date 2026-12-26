@@ -33,10 +33,21 @@ JL_DLLEXPORT uint64_t jl_get_pg_size(void)
 
 static int block_pg_cnt = DEFAULT_BLOCK_PG_ALLOC;
 
+#ifdef _OS_LINUX_
+// Prototype switch, read once in `jl_gc_init_page`: JULIA_GC_REUSE_FREED=1 prefers pages
+// released with MADV_FREE to never-used pages
+static int gc_reuse_freed;
+#endif
+
 void jl_gc_init_page(void)
 {
     if (GC_PAGE_SZ * block_pg_cnt < jl_page_size)
         block_pg_cnt = jl_page_size / GC_PAGE_SZ; // exact division
+#ifdef _OS_LINUX_
+    const char *s = getenv("JULIA_GC_REUSE_FREED");
+    if (s != NULL)
+        gc_reuse_freed = atoi(s) != 0;
+#endif
 }
 
 #ifndef MAP_NORESERVE // not defined in POSIX, FreeBSD, etc.
@@ -120,6 +131,19 @@ NOINLINE jl_gc_pagemeta_t *jl_gc_alloc_page(void) JL_NOTSAFEPOINT
         // page is already mapped
         return meta;
     }
+
+#ifdef _OS_LINUX_
+    // A page released with `MADV_FREE` keeps its memory until the kernel needs it, so
+    // writing to it again usually costs nothing, unlike the first write to a new page.
+    if (gc_reuse_freed) {
+        meta = pop_lf_back(&global_page_pool_freed);
+        if (meta != NULL) {
+            jl_atomic_fetch_add_relaxed(&gc_heap_stats.bytes_resident, GC_PAGE_SZ);
+            gc_alloc_map_set(meta->data, GC_PAGE_ALLOCATED);
+            goto exit;
+        }
+    }
+#endif
 
     // try to get page from `pool_clean`
     meta = pop_lf_back(&global_page_pool_clean);
