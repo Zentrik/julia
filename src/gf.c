@@ -4451,12 +4451,21 @@ static jl_code_instance_t *jl_compile_method_very_internal(jl_method_instance_t 
 
     jl_method_instance_t *mi2 = mi;
     int compile_option = jl_options.compile_enabled;
+    int interpret_macro = 0;
     // disabling compilation per-module can override global setting
     if (jl_is_method(def)) {
         int mod_setting = jl_get_module_compile(((jl_method_t*)def)->module);
         if (mod_setting == JL_OPTIONS_COMPILE_OFF ||
             mod_setting == JL_OPTIONS_COMPILE_MIN)
             compile_option = ((jl_method_t*)def)->module->compile;
+        // Compiling a macro expander takes longer than the few calls that most of them get.
+        // A request without a call (`precompile`, `code_native`) is for native code.
+        else if (compile_option == JL_OPTIONS_COMPILE_DEFAULT && mod_setting == -1 &&
+                 jl_method_is_macro(def) && (F != NULL || cause != TRIGGER_FOREIGN) &&
+                 jl_options.malloc_log == JL_LOG_NONE) {
+            compile_option = JL_OPTIONS_COMPILE_MIN;
+            interpret_macro = 1;
+        }
     }
 
     // if compilation is disabled or source is unavailable, try calling unspecialized version
@@ -4491,7 +4500,7 @@ static jl_code_instance_t *jl_compile_method_very_internal(jl_method_instance_t 
         // Root src explicitly: it is reachable as m->source only until a
         // concurrent thread publishes its own uncompressed copy there.
         JL_GC_PUSH1(&src);
-        int interpretable = !jl_code_requires_compiler(src, 0);
+        int interpretable = !jl_code_requires_compiler(src, interpret_macro);
         JL_GC_POP();
         if (interpretable) {
             jl_debuginfo_t *di = NULL;

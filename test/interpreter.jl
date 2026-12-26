@@ -53,3 +53,39 @@ let code = """
     """
     @test read(`$(Base.julia_cmd()) --startup-file=no --compile=min -e $code`, String) == "ok"
 end
+
+# Calls of a macro expander that has no code yet run in the interpreter, unless its body or
+# the user asks for the compiler
+let code = """
+    const interp = unsafe_load(cglobal(:jl_fptr_interpret_call_addr, Ptr{Cvoid}))
+    isinterpreted(f) = any(mi -> isdefined(mi, :cache) && mi.cache.invoke === interp, Base.specializations(only(methods(f))))
+    ex(m, args...) = macroexpand(Main, Expr(:macrocall, m, LineNumberNode(1, :none), args...))
+    macro plain(x)
+        return x
+    end
+    macro ccalls(x)
+        ccall(:jl_gc_safepoint, Cvoid, ())
+        return x
+    end
+    macro forced(x)
+        Base.Experimental.@force_compile
+        return x
+    end
+    macro hinted(x)
+        return x
+    end
+    var"@sparam"(::LineNumberNode, ::Module, ::T) where {T} = QuoteNode(T)
+    @assert ex(Symbol("@plain"), 1) === 1 && isinterpreted(var"@plain")
+    # the static parameters are those of each call
+    @assert ex(Symbol("@sparam"), 1) == QuoteNode(Int) && isinterpreted(var"@sparam")
+    @assert ex(Symbol("@sparam"), :a) == QuoteNode(Symbol)
+    @assert ex(Symbol("@ccalls"), 1) === 1 && !isinterpreted(var"@ccalls")
+    @assert ex(Symbol("@forced"), 1) === 1 && !isinterpreted(var"@forced")
+    # `precompile` still makes native code, which later calls use
+    @assert precompile(var"@hinted", (LineNumberNode, Module, Int))
+    @assert ex(Symbol("@hinted"), 1) === 1 && !isinterpreted(var"@hinted")
+    print("ok")
+    """
+    cmd = `$(Base.julia_cmd()) --startup-file=no --compile=yes --track-allocation=none`
+    @test read(`$cmd -e $code`, String) == "ok"
+end
