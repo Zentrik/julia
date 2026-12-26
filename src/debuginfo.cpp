@@ -51,6 +51,10 @@ namespace {
 // finder; level 3, zstd's own default, avoids most of that for a little more memory.
 constexpr int JIT_OBJ_ZSTD_LEVEL = 3;
 
+// Most sessions compile too little for compression to save much memory, so only compress
+// the objects after the first few megabytes.
+constexpr size_t JIT_OBJ_UNCOMPRESSED_BYTES = 4 << 20;
+
 struct debug_link_info {
     StringRef filename;
     uint32_t crc32;
@@ -408,8 +412,11 @@ void JITDebugInfoRegistry::registerJITObject(
 
     SmallVector<uint8_t, 0> packed;
     ArrayRef<uint8_t> unpacked = arrayRefFromStringRef(Object.getData());
+    static std::atomic<size_t> total_bytes{0};
     std::optional<compression::Format> F;
-    if (compression::zstd::isAvailable())
+    if (total_bytes.fetch_add(unpacked.size(), std::memory_order_relaxed) < JIT_OBJ_UNCOMPRESSED_BYTES)
+        F = std::nullopt;
+    else if (compression::zstd::isAvailable())
         F = compression::Format::Zstd;
     else if (compression::zlib::isAvailable())
         F = compression::Format::Zlib;
