@@ -2701,6 +2701,40 @@ precompile_test_harness("Test flags") do load_path
     end
 end
 
+precompile_test_harness("Image code is the same in every build") do load_path
+    write(joinpath(load_path, "SameCode.jl"),
+          """
+          module SameCode
+          struct A
+              x::Vector{Any}
+          end
+          # Calls that are not inlined, to code in this image and in others, and
+          # values that the code refers to.
+          @noinline f(x) = string(x, :a, 0x01, "b")
+          @noinline g(a, y) = (push!(a.x, y); a)
+          @noinline h(x) = sum(abs2, x; init=zero(eltype(x)))
+          k(x) = (g(A(Any[]), f(x)); h(Float32[1, 2]) + h(BigFloat[1, 2]) + length(repr(x)))
+          for T in (Int8, Int16, Int32, Int64, UInt8, Float32, Float64, String, Symbol, Char)
+              precompile(f, (T,))
+              precompile(g, (A, T))
+              precompile(h, (Vector{T},))
+              precompile(k, (T,))
+          end
+          end
+          """)
+    # The bitcode files in the archive: the code of the image, its tables and, last, its heap,
+    # which holds things like the time of the build.
+    function code(n)
+        path = joinpath(load_path, "SameCode$n.a")
+        Base.compilecache(Base.PkgId("SameCode"); flags=`--output-unopt-bc $path`)
+        data = read(path)
+        starts = findall(b"BC\xc0\xde", data)
+        @test length(starts) >= 3
+        return data[first(first(starts)):first(last(starts))-128] # without the header of the last file
+    end
+    @test code(1) == code(2)
+end
+
 if Base.get_bool_env("CI", false) && (Sys.ARCH === :x86_64 || Sys.ARCH === :aarch64)
     @testset "Multiversioning" begin # This test isn't the most robust because it relies on being in CI,
         pkg = Base.identify_package("Test")  # but we need better target reflection to make a better one.
