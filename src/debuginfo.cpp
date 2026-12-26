@@ -526,6 +526,13 @@ static int lookup_pointer(
     // This function is not allowed to reference any TLS variables
     // since it can be called from an unmanaged thread on OSX.
     if (!context || !Section.getObject()) {
+        if (!(*frames)[0].func_name) {
+            // The debug info names nearly every function, so `jl_getDylibFunctionInfo` leaves
+            // the name to here: the first lookup in an object file reads its whole symbol table.
+            uint64_t symslide;
+            jl_dylib_DI_for_fptr(pointer, &Section, &symslide, &context, false, nullptr,
+                                 nullptr, nullptr, &(*frames)[0].func_name, nullptr);
+        }
         if (demangle) {
             char *oldname = (*frames)[0].func_name;
             if (oldname != NULL) {
@@ -1259,13 +1266,20 @@ static int jl_getDylibFunctionInfo(jl_frame_t **frames, size_t pointer, int skip
     bool isImage;
     void *saddr;
     uint64_t fbase;
-    if (!jl_dylib_DI_for_fptr(pointer, &Section, &slide, &context, skipC, &isImage, &fbase, &saddr, &frame0->func_name, &frame0->file_name)) {
+    if (!jl_dylib_DI_for_fptr(pointer, &Section, &slide, &context, skipC, &isImage, &fbase, &saddr, nullptr, &frame0->file_name)) {
         frame0->fromC = 1;
         return 1;
     }
     frame0->fromC = !isImage;
-    if (isImage && saddr)
+    if (isImage && saddr) {
         frame0->ci = getJITDebugRegistry().lookup_image_cinst(fbase, saddr);
+        // A jlcall wrapper has no debug info and counts as a C frame, so a caller that skips
+        // those does not need its name.
+        if (skipC && frame0->ci && saddr == (void*)jl_atomic_load_relaxed(&frame0->ci->invoke)) {
+            frame0->fromC = 1;
+            return 1;
+        }
+    }
     return lookup_pointer(Section, context, frames, pointer, slide, isImage, noInline);
 }
 
