@@ -541,6 +541,85 @@ end
                       "JULIA_OBJCACHE" => "0"), String) == "nothing"
 end
 
+# Code that moves to other lines or to another directory finds its objects in the cache, and
+# whoever reads their line tables sees where the code is now.
+@testset "object cache reuse of code that moved" begin
+    mktempdir() do dir
+        source = """
+            macro check(x)
+                :(\$(esc(x)) > 3 && error("too large"))
+            end
+            @noinline moved_callee(x) = Base.inferencebarrier(x)::Int
+            @noinline function moved_caller(x)
+                y = moved_callee(x)
+                y += 1
+                @check y
+                return moved_callee(y)
+            end
+            """
+        # the lines of the method body in the table, from the disassembler and from lookups
+        script = """
+            include(ARGS[1])
+            using InteractiveUtils
+            moved_caller(1)
+            ptr = Base.method_instance(moved_caller, (Int,)).cache.specptr
+            asm = sprint(io -> code_native(io, moved_caller, (Int,); debuginfo=:source, dump_module=false))
+            foreach(m -> println(m.match), eachmatch(r"@ \\S+:\\d+", asm))
+            lookup(ip) = ccall(:jl_lookup_code_address, Any, (Ptr{Cvoid}, Cint), ip, 0)[end]
+            for frame in unique!([lookup(ptr + i)[1:3] for i in 0:40])
+                println(frame)
+            end
+            try
+                moved_caller(9)
+            catch
+                foreach(println, stacktrace(catch_backtrace())[1:3])
+            end
+            # Exiting drops queued writes. The writer works in order, so all is stored
+            # once this entry is.
+            function finish_writes()
+                ccall(:jl_objcache_kv_enabled, Cint, ()) != 0 || return
+                ccall(:jl_objcache_kv_put, Cint, (Cstring, Ptr{UInt8}, Csize_t, Ptr{UInt8}, Csize_t),
+                      "moved-test", "key", 3, "value", 5)
+                for _ in 1:600
+                    ccall(:jl_objcache_kv_get, Any, (Cstring, Ptr{UInt8}, Csize_t),
+                          "moved-test", "key", 3) === nothing || break
+                    sleep(0.1)
+                end
+            end
+            finish_writes()
+            """
+        shift(source) = "# a comment\n\n" * source
+        original, copied = joinpath(dir, "a", "source.jl"), joinpath(dir, "b", "source.jl")
+        cache = joinpath(dir, "cache")
+        function run_source(path, source; named=false)
+            mkpath(dirname(path))
+            write(path, source)
+            log = tempname(dir)
+            cmd = addenv(`$(Base.julia_cmd()) --startup-file=no --color=no -e $script $path`,
+                         "JULIA_OBJCACHE" => named ? "0" : "1", "JULIA_OBJCACHE_PATH" => cache,
+                         "JULIA_OBJCACHE_LOG" => log, "JULIA_OBJLINES" => named ? "0" : nothing)
+            out = read(cmd, String)
+            lookups = isfile(log) ? filter(startswith("lookup,"), readlines(log)) : String[]
+            return out, count(contains(",hit,"), lookups), length(lookups)
+        end
+        out, _, n = run_source(original, source)
+        @test occursin("source.jl:9", out)
+        @test out == run_source(original, source; named=true)[1]
+        # builds with assertions and `-g2` name the lines
+        named = Base.JLOptions().debug_level > 1 ||
+            unsafe_load(cglobal(:jl_default_cgparams, Base.CodegenParams)).debug_info_inline_scopes != 0
+        if n == 0 || named
+            @test_skip false # the cache is disabled here, or does not find code that moved
+        else
+            for (path, source) in ((original, shift(source)), (copied, source))
+                out, hits, n = run_source(path, source)
+                @test hits == n > 0
+                @test out == run_source(path, source; named=true)[1]
+            end
+        end
+    end
+end
+
 # Processes that open a cache at the same time all get to use it, and exit together.
 @testset "object-cache shared by processes" begin
     mktempdir() do dir
