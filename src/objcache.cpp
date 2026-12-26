@@ -35,16 +35,6 @@ static constexpr int64_t OBJCACHE_ATIME_GRANULARITY = 300;
 // sleeps until woken, so that a run of cache hits does not wake it once per hit.
 static constexpr int OBJCACHE_WRITER_LINGER_MS = 20;
 
-// EXPERIMENT SWITCH, not part of the change: JULIA_JITFIXED_OFF=wake (or all) turns it off.
-static bool jitfixed_wake_on() JL_NOTSAFEPOINT
-{
-    static const bool On = [] {
-        const char *Off = getenv("JULIA_JITFIXED_OFF");
-        return !(Off && (strstr(Off, "wake") || strstr(Off, "all")));
-    }();
-    return On;
-}
-
 static uint64_t parseEnvU64(const char *Name, uint64_t Default)
 {
     const char *S = getenv(Name);
@@ -824,7 +814,7 @@ void ObjCache::writerThread()
                 return;
             }
             std::swap(LocalQueue, ObjQueue);
-            WriterLingering = jitfixed_wake_on();
+            WriterLingering = true;
         }
 
         MDBTxn Txn{Env};
