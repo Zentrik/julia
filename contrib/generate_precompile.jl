@@ -98,6 +98,12 @@ precompile(Tuple{Core.TypeEgal{Base.IOContext{IO_t} where IO_t<:IO}, Base.PipeEn
 precompile(Tuple{typeof(Base.print), Base.IOContext{Base.PipeEndpoint}, String})
 precompile(Tuple{typeof(Base.HashArrayMappedTries.next), Base.HashArrayMappedTries.HashState{Base.ScopedValues.ScopedValue{Any}}})
 
+# Inferred here, so REPL's package image doesn't store code for them, even if its workload runs them
+precompile(Tuple{typeof(Base.print), Base.IOContext{Base.TTY}, String})
+precompile(Tuple{typeof(Base.println), Base.IOContext{Base.TTY}})
+precompile(Tuple{typeof(Base.getindex), Base.RefValue{Any}})
+precompile(Tuple{typeof(Base.length), Array{Base.StackTraces.StackFrame, 1}})
+
 # used by Revise.jl
 precompile(Tuple{typeof(Base.parse_cache_header), String})
 precompile(Base.read_dependency_src, (String, String))

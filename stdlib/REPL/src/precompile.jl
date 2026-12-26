@@ -24,6 +24,9 @@ function repl_workload()
     allowed_errors = [
         "BoundsError: attempt to access 0-element Vector{Any} at index [1]",
         "MethodError: no method matching f(::$Int, ::$Int)",
+        "MethodError: no method matching +(::$Int, ::String)",
+        "DomainError with -1.0",
+        "UndefVarError: `undefined_name` not defined",
         "Padding of type", # reinterpret docstring has ERROR examples
     ]
 
@@ -72,19 +75,28 @@ function repl_workload()
 
     repl_script = """
     2+2
+    $UP_ARROW
     print("")
     printstyled("a", "b")
+    println("a", 1, "b")
     display([1])
     display([1 2; 3 4])
     display("a string")
+    1.5
+    [1.5 2.5; 3.5 4.5]
     foo(x) = 1
     @time @eval foo(1)
     ;
     $CTRL_C
+    ;unset JULIA_REPL_PRECOMPILE
+    \x7f$CTRL_C
     $CTRL_R$CTRL_C#
     ? reinterpret
+    ? sin
     using Ra\t$CTRL_C
     \\alpha\t$CTRL_C
+    prin\t\tl\t$CTRL_C
+    Base.Iterators.par\t$CTRL_C
     \e[200~paste here ;)\e[201~"$CTRL_C
     $UP_ARROW$DOWN_ARROW$CTRL_C
     123\b\b\b$CTRL_C
@@ -92,6 +104,9 @@ function repl_workload()
     f(x) = x03
     f(1,2)
     [][1]
+    sqrt(-1)
+    undefined_name
+    1 + "a"
     cd("complete_path\t\t$CTRL_C
     \x12?\x7f\e[A\e[B\t history\r
     println("done")
@@ -142,6 +157,9 @@ function repl_workload()
         orig_stdin = stdin
         orig_stdout = stdout
         orig_stderr = stderr
+        # Most sessions run in a color terminal, but `TERM` is empty here
+        orig_have_color = Base.have_color
+        Base.have_color = true
         repltask = @task try
             Base.run_std_repl(REPL, false, :yes, true)
         finally
@@ -188,6 +206,7 @@ function repl_workload()
             redirect_stdin(isopen(orig_stdin) ? orig_stdin : devnull)
             redirect_stdout(isopen(orig_stdout) ? orig_stdout : devnull)
             close(pts)
+            Base.have_color = orig_have_color
         end
         wait(tee)
     end
@@ -207,6 +226,12 @@ let
             precompile(Tuple{typeof(Base.setindex!), Base.Dict{Any, Any}, Any, Char})
             precompile(Tuple{typeof(Base.setindex!), Base.Dict{Any, Any}, Any, Int})
             precompile(Tuple{typeof(Base.delete!), Base.Set{Any}, String})
+            # The prompt of the Pkg mode, which the workload can't enter without loading Pkg
+            precompile(Tuple{typeof(REPL.Pkg_promptf)})
+            precompile(Tuple{typeof(REPL.projname), String})
+            precompile(Tuple{typeof(REPL.safe_realpath), String})
+            # `LineEdit.beep`, which does nothing in the workload as it is not interactive
+            precompile(Tuple{typeof(Core.kwcall), @NamedTuple{beeping::Bool}, typeof(REPL.LineEdit.refresh_multi_line), REPL.Terminals.TTYTerminal, REPL.LineEdit.PromptState})
         finally
             ccall(:jl_tag_newly_inferred_disable, Cvoid, ())
         end
