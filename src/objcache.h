@@ -97,6 +97,8 @@ private:
     // Non-null MemoryBuffer -> cache miss, want to write new entry
     // Null MemoryBuffer     -> cache hit, want to update atime
     std::vector<std::pair<Hash, std::unique_ptr<llvm::MemoryBuffer>>> ObjQueue;
+    // Set by the writer (under Mutex) while it looks at the queue again by itself
+    bool WriterLingering = false;
     std::mutex Mutex;
     std::mutex LogMutex;
     std::condition_variable QueueCond;
