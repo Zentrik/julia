@@ -22,10 +22,6 @@
 #include <llvm/Object/ELFObjectFile.h>
 #include <llvm-Compression.h>
 #include <llvm/Support/Compression.h>
-#include <llvm/Config/llvm-config.h>
-#if LLVM_ENABLE_ZSTD
-#include <zstd.h>
-#endif
 
 using namespace llvm;
 
@@ -55,24 +51,9 @@ namespace {
 // finder; level 3, zstd's own default, avoids most of that for a little more memory.
 constexpr int JIT_OBJ_ZSTD_LEVEL = 3;
 
-#if LLVM_ENABLE_ZSTD
-// Like `compression::compress`, but that makes a zstd context for every call, which costs
-// about as much as compressing one small object with it. Keep one for all objects instead.
-static void compressJITObject(ArrayRef<uint8_t> Input, SmallVectorImpl<uint8_t> &Packed) JL_NOTSAFEPOINT
-{
-    static std::mutex Lock;
-    static ZSTD_CCtx *const Cctx = ZSTD_createCCtx();
-    std::lock_guard<std::mutex> Guard(Lock);
-    if (!Cctx)
-        report_bad_alloc_error("Failed to create ZSTD_CCtx");
-    ZSTD_CCtx_setParameter(Cctx, ZSTD_c_compressionLevel, JIT_OBJ_ZSTD_LEVEL);
-    Packed.resize_for_overwrite(ZSTD_compressBound(Input.size()));
-    size_t Size = ZSTD_compress2(Cctx, Packed.data(), Packed.size(), Input.data(), Input.size());
-    if (ZSTD_isError(Size))
-        report_bad_alloc_error("Failed to compress JIT object");
-    Packed.truncate(Size);
-}
-#endif
+// Most sessions compile too little for compression to save much memory, so only compress
+// the objects after the first few megabytes.
+constexpr size_t JIT_OBJ_UNCOMPRESSED_BYTES = 4 << 20;
 
 struct debug_link_info {
     StringRef filename;
@@ -431,17 +412,18 @@ void JITDebugInfoRegistry::registerJITObject(
 
     SmallVector<uint8_t, 0> packed;
     ArrayRef<uint8_t> unpacked = arrayRefFromStringRef(Object.getData());
+    static std::atomic<size_t> total_bytes{0};
     std::optional<compression::Format> F;
-    if (compression::zstd::isAvailable())
+    if (total_bytes.fetch_add(unpacked.size(), std::memory_order_relaxed) < JIT_OBJ_UNCOMPRESSED_BYTES)
+        F = std::nullopt;
+    else if (compression::zstd::isAvailable())
         F = compression::Format::Zstd;
     else if (compression::zlib::isAvailable())
         F = compression::Format::Zlib;
     if (F) {
-#if LLVM_ENABLE_ZSTD
         if (*F == compression::Format::Zstd)
-            compressJITObject(unpacked, packed);
+            compression::compress(compression::Params(*F, JIT_OBJ_ZSTD_LEVEL), unpacked, packed);
         else
-#endif
             compression::compress(*F, unpacked, packed);
     }
     // intentionally leak this so that we don't need to ref-count it
