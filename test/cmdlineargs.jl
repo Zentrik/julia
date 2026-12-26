@@ -2080,6 +2080,10 @@ end
 end
 end
 
+# A system image that is not at its preferred address has to be relocated
+@test readchomp(addenv(`$(Base.julia_cmd()) --startup-file=no -e 'print(sum([1, 2]))'`,
+                       "JULIA_IMAGE_FORCE_SLIDE" => "1")) == "3"
+
 ## `Main.main` entrypoint
 
 # Basic usage

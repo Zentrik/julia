@@ -3562,12 +3562,13 @@ static void jl_save_system_image_to_stream(ios_t *f, jl_ji_header_t *h, jl_array
         write_section(f, payload_start, &h->auxdata, &auxdata, "auxdata");
         write_section(f, payload_start, &h->strtab, &symbols, "strtab");
         write_relocs_section(f, payload_start, &h->binds, &maps.binds, "binds");
-        write_relocs_section(f, payload_start, &h->slides, &maps.slides, "slides");
         write_section(f, payload_start, &h->specials, &specials, "specials");
         write_section(f, payload_start, &h->gvars, &gvar_refs, "gvars");
         write_section(f, payload_start, &h->fixup_types, &fixup_types, "fixup_types");
         write_section(f, payload_start, &h->fixup_objs, &fixup_objs, "fixup_objs");
         write_section(f, payload_start, &h->fptrs, &fptr_record, "fptrs");
+        // last, because most processes do not read it (see jl_image_read_ji)
+        write_relocs_section(f, payload_start, &h->slides, &maps.slides, "slides");
     }
 
     assert(object_worklist.len == 0);
@@ -3973,8 +3974,11 @@ static int jl_image_read_ji(ios_t *s, jl_image_buf_t *image, int map) JL_NOTSAFE
             jl_image_fatal("Failed to map the heap of an image file.");
         image->heap = p + heap_offset;
     }
-    // read the file, leaving out the heap if it is mapped
+    // read the file, leaving out the heap if it is mapped, and the slides if it is mapped
+    // where they are not needed
     size_t size = payload_end - (map ? image->heap_size : 0);
+    if (map && (uintptr_t)image->heap == h.preferred_base)
+        size -= h.slides.size;
     char *buf = (char *)malloc_s(size);
     ios_seek(s, 0);
     ios_bufmode(s, bm_none);
