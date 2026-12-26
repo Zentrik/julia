@@ -31,19 +31,8 @@ static const uint32_t jl_sysimg_val_mask = ~((uint32_t)0x80000000u);
 typedef struct _jl_image_fptrs_t {
     // number of functions
     uint32_t nptrs;
-    // function pointers
+    // function pointers for the selected target
     void **ptrs;
-
-    // Following fields contain the information about the selected target.
-    // All of these fields are 0 if the selected targets have all the functions cloned.
-    // Instead the offsets are stored in `nptrs` and `ptrs`.
-
-    // number of cloned functions
-    uint32_t nclones;
-    // function pointer of cloned functions
-    void **clone_ptrs;
-    // sorted indices of the cloned functions (including the tag bit)
-    uint32_t *clone_idxs;
 } jl_image_fptrs_t;
 
 struct _jl_image_t {

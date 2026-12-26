@@ -67,8 +67,6 @@ static inline jl_image_t load_sysimg_target(jl_image_buf_t image, F &&callback, 
     std::vector<void*> fvars(pointers->header->nfvars);
     std::vector<const char*> gvars(pointers->header->ngvars);
 
-    std::vector<std::pair<uint32_t, void*>> clones;
-
     for (unsigned i = 0; i < pointers->header->nshards; i++) {
         auto shard = pointers->shards[i];
 
@@ -118,12 +116,6 @@ static inline jl_image_t load_sysimg_target(jl_image_buf_t image, F &&callback, 
                 assert(fvar_shard);
             }
             clone_idxs++;
-            unsigned start = clones.size();
-            clones.resize(start + tag_len);
-            auto idxs = shard.fvar_idxs;
-            for (unsigned i = 0; i < tag_len; i++) {
-                clones[start + i] = {(clone_idxs[i] & ~jl_sysimg_val_mask) | idxs[clone_idxs[i] & jl_sysimg_val_mask], clone_ptrs[i]};
-            }
         }
         // Do relocation
         uint32_t reloc_i = 0;
@@ -163,6 +155,12 @@ static inline jl_image_t load_sysimg_target(jl_image_buf_t image, F &&callback, 
         for (uint32_t i = 0; i < nfunc; i++) {
             fvars[fidxs[i]] = fvar_shard[i];
         }
+        if (!clone_all) {
+            // the functions cloned for this target replace those of its base
+            for (uint32_t i = 0; i < len; i++) {
+                fvars[fidxs[clone_idxs[i] & jl_sysimg_val_mask]] = clone_ptrs[i];
+            }
+        }
 
         // .data base
         auto gidxs = shard.gvar_idxs;
@@ -193,23 +191,6 @@ static inline jl_image_t load_sysimg_target(jl_image_buf_t image, F &&callback, 
         }
         res.gvars_offsets = offsets;
         res.ngvars = gvars.size();
-    }
-
-    if (!clones.empty()) {
-        assert(!fvars.empty());
-        std::sort(clones.begin(), clones.end(),
-            [](const std::pair<uint32_t, const void*> &a, const std::pair<uint32_t, const void*> &b) {
-                return (a.first & jl_sysimg_val_mask) < (b.first & jl_sysimg_val_mask);
-        });
-        auto clone_ptrs = (void**) malloc(sizeof(void*) * clones.size());
-        auto clone_idxs = (uint32_t *) malloc(sizeof(uint32_t) * clones.size());
-        for (size_t i = 0; i < clones.size(); i++) {
-            clone_idxs[i] = clones[i].first;
-            clone_ptrs[i] = clones[i].second;
-        }
-        res.fptrs.clone_idxs = clone_idxs;
-        res.fptrs.clone_ptrs = clone_ptrs;
-        res.fptrs.nclones = clones.size();
     }
 
     res.base = image.base;

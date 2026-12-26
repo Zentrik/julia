@@ -139,24 +139,10 @@ static void sort_image_fptrs(JITDebugInfoRegistry::image_info_t &image) JL_NOTSA
         sorted[i] = {fptrs.ptrs[i], (uint32_t)i};
     llvm::sort(sorted);
     std::vector<jl_code_instance_t *> cinsts(image.fvars_cinst, image.fvars_cinst + n);
-    std::vector<uint32_t> new_idxs(n);
     for (size_t i = 0; i < n; i++) {
         uint32_t old_idx = sorted[i].second;
         fptrs.ptrs[i] = sorted[i].first;
         image.fvars_cinst[i] = cinsts[old_idx];
-        new_idxs[old_idx] = i;
-    }
-    sorted.clear();
-    for (size_t i = 0; i < fptrs.nclones; i++) {
-        uint32_t idx = fptrs.clone_idxs[i] & jl_sysimg_val_mask;
-        if (idx < n) // items after this were cloned but not referenced directly by a method (such as our ccall PLT thunks)
-            sorted.push_back({fptrs.clone_ptrs[i], new_idxs[idx]});
-    }
-    llvm::sort(sorted);
-    fptrs.nclones = sorted.size();
-    for (size_t i = 0; i < sorted.size(); i++) {
-        fptrs.clone_ptrs[i] = sorted[i].first;
-        fptrs.clone_idxs[i] = sorted[i].second;
     }
     image.sorted = true;
 }
@@ -173,10 +159,6 @@ jl_code_instance_t *JITDebugInfoRegistry::lookup_image_cinst(uint64_t base, void
     void **ptr = std::lower_bound(image.fptrs.ptrs, end, fptr);
     if (ptr != end && *ptr == fptr)
         return image.fvars_cinst[ptr - image.fptrs.ptrs];
-    end = image.fptrs.clone_ptrs + image.fptrs.nclones;
-    ptr = std::lower_bound(image.fptrs.clone_ptrs, end, fptr);
-    if (ptr != end && *ptr == fptr)
-        return image.fvars_cinst[image.fptrs.clone_idxs[ptr - image.fptrs.clone_ptrs]];
     return nullptr;
 }
 
