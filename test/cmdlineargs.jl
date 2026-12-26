@@ -1553,6 +1553,26 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
         @test occursin(" ms =# precompile(Tuple{typeof(Main.foo), Int", _stderr)
     end
 
+    # --trace-compile shows compilation that `precompile` cannot ask for, as comments
+    for timing in (``, `--trace-compile-timing`)
+        io = IOBuffer()
+        v = writereadpipeline(
+            """
+            macro traced_macro(x); esc(x); end
+            @traced_macro 1
+            let s = 0; for i in 1:3; s += i; end; s; end
+            """,
+            `$exename --trace-compile=stderr $timing -i`,
+            stderr=io)
+        lines = split(String(take!(io)), '\n')
+        prefix = isempty(timing.exec) ? r"^" : r"^#= +[0-9.]+ ms =# "
+        @test count(startswith(prefix * r"# uninferred: Tuple\{Main\.var\"#@traced_macro\", LineNumberNode, Module, Any\}$"), lines) == 1
+        @test count(startswith(prefix * r"# top-level scope: Main at .+:\d+$"), lines) == 1
+        # a trace can still be run as a list of precompile statements
+        @test !any(l -> occursin("precompile(", l) && (occursin("# uninferred", l) || occursin("# top-level", l)), lines)
+        @test all(l -> Meta.parse(l) === nothing, filter(l -> occursin("# uninferred", l) || occursin("# top-level", l), lines))
+    end
+
     # Base.@trace_compile (local version of the 2 above args)
     let
         io = IOBuffer()
