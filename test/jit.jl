@@ -160,6 +160,54 @@ let m = only(methods(copyspecsig))
     end
 end
 
+# Functions that are called the same way share an invoke wrapper, which must call the function
+# of the CodeInstance it is given and pass every kind of argument and return value correctly.
+module SharedInvoke
+    struct Bits; a::Int; b::Float64; end
+    struct Mixed; a::Int; b::Any; end
+    struct Ghost end
+    add1(x::Int) = x + 1
+    add2(x::Int) = x + 2
+    boxedarg(s::String) = sizeof(s)
+    boxedret(x::Int) = Any[x]
+    typearg(::Type{Int}, x::Int) = x
+    ghosts(x::Int, ::Ghost, y::Int) = x - y
+    ghostret(x::Int) = Ghost()
+    small(x::UInt8, y::Int16, z::Float32) = (x, y, z)
+    bits(p::Bits) = Bits(p.a + 1, p.b)
+    mixed(q::Mixed) = Mixed(q.a + 1, q.b)
+    unionghosts(x::Int) = x > 0 ? nothing : missing
+    unionbits(x::Int) = x > 0 ? x : 1.5
+    unionboxed(x::Int) = x > 0 ? x : "neg"
+    varargs(x::Int, ys::Int...) = x + sum(ys)
+    first3(a::Vector{Any}, b::Vector{Any}, c::Int) = a # returns an argument
+    second3(a::Vector{Any}, b::Vector{Any}, c::Int) = b
+    throws(x::Int) = throw(DomainError(x))
+end
+@testset "shared invoke wrappers" begin
+    S = SharedInvoke
+    u, v = Any[1], Any[2]
+    for (f, args, want) in Any[
+            (S.add1, (1,), 2), (S.add2, (1,), 3), (S.boxedarg, ("abc",), 3),
+            (S.boxedret, (1,), Any[1]), (S.typearg, (Int, 5), 5),
+            (S.ghosts, (5, S.Ghost(), 3), 2), (S.ghostret, (1,), S.Ghost()),
+            (S.small, (0x01, Int16(2), 3f0), (0x01, Int16(2), 3f0)),
+            (S.bits, (S.Bits(1, 2.0),), S.Bits(2, 2.0)),
+            (S.mixed, (S.Mixed(1, u),), S.Mixed(2, u)),
+            (S.unionghosts, (1,), nothing), (S.unionghosts, (-1,), missing),
+            (S.unionbits, (1,), 1), (S.unionbits, (-1,), 1.5),
+            (S.unionboxed, (1,), 1), (S.unionboxed, (-1,), "neg"),
+            (S.varargs, (1, 2, 3), 6)]
+        @test isequal(f(args...), want)
+    end
+    @test S.first3(u, v, 1) === u
+    @test S.second3(u, v, 1) === v
+    @test_throws DomainError(3) S.throws(Base.inferencebarrier(3))
+    ci(f) = (@atomic :acquire only(Base.specializations(only(methods(f)))).cache)::CodeInstance
+    @test (@atomic ci(S.add1).invoke) == (@atomic ci(S.add2).invoke)
+    @test (@atomic ci(S.first3).invoke) != (@atomic ci(S.second3).invoke)
+end
+
 # External symbol renames must keep JITLink's external symbol map consistent.
 @testset "JITLink external symbol rename" begin
     jitlink_rename_resolve(chunks, i, x) =

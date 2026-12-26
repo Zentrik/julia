@@ -522,16 +522,6 @@ static void emit_deferred_trampolines(jl_codegen_output_t &out) JL_CANSAFEPOINT
     }
 }
 
-// EXPERIMENT SWITCH, not part of the change: JULIA_JITFIXED_OFF=invoke (or all) turns it off.
-static bool jitfixed_invoke_on() JL_NOTSAFEPOINT
-{
-    static const bool On = [] {
-        const char *Off = getenv("JULIA_JITFIXED_OFF");
-        return !(Off && (strstr(Off, "invoke") || strstr(Off, "all")));
-    }();
-    return On;
-}
-
 // The invoke wrapper of the specsig functions whose jl_shared_invoke_key is `key` and that
 // return argument `retarg` (or -1). An invoke wrapper costs as much to compile as a small
 // function does, and the same few are needed again and again: this one is compiled when the
@@ -603,7 +593,7 @@ jl_emit_codeinsts_to_jit_impl(jl_code_instance_t **codeinsts, jl_code_info_t **s
     jl_codegen_output_t out{*mod};
     out.get_context().setDiscardValueNames(true);
     out.imaging_mode = false;
-    out.shared_invoke_wrappers = jitfixed_invoke_on();
+    out.shared_invoke_wrappers = true;
     JL_GC_PUSH1(&out.temporary_roots);
 
     for (int i = 0; i < len; ++i) {

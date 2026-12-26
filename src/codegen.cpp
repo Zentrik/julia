@@ -8053,7 +8053,7 @@ static std::string get_function_name(bool specsig, bool needsparams, const char 
     return funcName.str();
 }
 
-static void gen_invoke_wrapper(jl_method_instance_t *lam, jl_value_t *abi, jl_value_t *jlretty, jl_value_t *declrt, jl_returninfo_t &f, int retarg, bool is_opaque_closure, StringRef funcName,
+static void gen_invoke_wrapper(jl_method_instance_t *lam, jl_value_t *abi, jl_value_t *jlretty, jl_value_t *declrt, jl_returninfo_t *f, int retarg, bool is_opaque_closure, StringRef funcName,
         Module *M, jl_codegen_output_t &out) JL_CANSAFEPOINT;
 
 Function *get_or_emit_fptr1(StringRef preal_decl, Module *M)
@@ -9126,10 +9126,9 @@ const char *jl_generate_ccallable(jl_codegen_output_t &out, jl_value_t *nameval,
 
 // generate a julia-callable function that calls f (AKA lam)
 // if is_opaque_closure, then generate the OC invoke, rather than a real invoke
-// The wrapper that calls a specsig function with the arguments of a `jl_callptr_t`.
-// If `f` is NULL, the wrapper calls the `specptr` of the CodeInstance it is called with (its
-// fourth argument) instead of one function, so that it can be the `invoke` of every
-// CodeInstance whose specsig function is called the same way (see `jl_shared_invoke_key`).
+// if f is NULL, call the `specptr` of the CodeInstance that the wrapper is called with (its
+// fourth argument) instead, so that it can be the `invoke` of every CodeInstance whose specsig
+// function is called the same way (see `jl_shared_invoke_key`); lam is NULL then
 static void gen_invoke_wrapper(jl_method_instance_t *lam, jl_value_t *abi, jl_value_t *jlretty, jl_value_t *declrt, jl_returninfo_t *f, int retarg, bool is_opaque_closure, StringRef funcName,
         Module *M, jl_codegen_output_t &out)
 {
