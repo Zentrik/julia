@@ -746,7 +746,8 @@ static Function *emit_pkg_plt_thunk(jl_codegen_output_t &out, jl_code_instance_t
     auto &Ctx = out.get_context();
     Type *PtrTy = PointerType::getUnqual(Ctx);
     StringRef Name = name_from_method_instance(jl_get_ci_mi(ci));
-    auto GVName = out.make_name(JL_SYM_JLPLT_GOT, Name);
+    auto Key = out.name_key((jl_value_t*)ci);
+    auto GVName = out.make_name(JL_SYM_JLPLT_GOT, Name, Key);
 
     auto GV = new GlobalVariable(M, PtrTy, false, GlobalVariable::ExternalLinkage, nullptr,
                                  GVName);
@@ -772,7 +773,7 @@ static Function *emit_pkg_plt_thunk(jl_codegen_output_t &out, jl_code_instance_t
 
     auto FTy = FunctionType::get(Type::getVoidTy(Ctx), !Code);
     auto F = Function::Create(FTy, Function::PrivateLinkage, 0,
-                              out.make_name(JL_SYM_JLPLT, Name), &M);
+                              out.make_name(JL_SYM_JLPLT, Name, Key), &M);
     F->setCallingConv(CallSite->getCallingConv());
     AttrBuilder Attrs{Ctx};
     Attrs.addAttribute("frame-pointer", "none");
@@ -916,6 +917,7 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
     out.params = &target_cgparams;
     assert(out.imaging_mode); // `_imaging_mode` controls if broken features like code-coverage are disabled
     out.external_linkage = external_linkage;
+    out.stable_names = true;
     if (params.foreign_link_policy != nullptr) {
         jl_sym_t *static_sym = jl_symbol("static");
         for (size_t i = 0; i < jl_array_nrows(params.foreign_link_policy); i++) {

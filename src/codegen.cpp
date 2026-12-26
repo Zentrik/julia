@@ -2624,7 +2624,7 @@ static GlobalVariable *get_pointer_to_constant(jl_codegen_output_t &emission_con
         return gv;
     };
     if (gv == nullptr) {
-        gv = get_gv(name + "#" + Twine(emission_context.mergedConstants.size()));
+        gv = get_gv(emission_context.make_name((name + "#").str(), emission_context.name_key(val)));
     }
     else if (gv->getParent() != &M) {
         StringRef gvname = gv->getName();
@@ -8034,8 +8034,17 @@ static Value *get_scope_field(jl_codectx_t &ctx)
     return emit_ptrgep(ctx, ct, offsetof(jl_task_t, scope), "scope");
 }
 
-static std::string get_function_name(bool specsig, bool needsparams, const char *unadorned_name, const Triple &TargetTriple)
+// The JIT finds these thunks by name, so their numbers are unique in the session.
+static std::string number_thunk(jl_codegen_output_t &out, const std::string &name, std::optional<uint32_t> key = std::nullopt)
 {
+    if (out.stable_names)
+        return out.make_name(name, key);
+    return name + std::to_string(jl_atomic_fetch_add_relaxed(&globalUniqueGeneratedNames, 1));
+}
+
+static std::string get_function_name(jl_codegen_output_t &out, bool specsig, bool needsparams, jl_method_instance_t *mi)
+{
+    const char *unadorned_name = name_from_method_instance(mi);
     std::string _funcName;
     raw_string_ostream funcName(_funcName);
     // try to avoid conflicts in the global symbol table
@@ -8045,12 +8054,12 @@ static std::string get_function_name(bool specsig, bool needsparams, const char 
         funcName << "japi3_";
     else
         funcName << "japi1_";
-    if (TargetTriple.isOSLinux()) {
+    if (out.TargetTriple.isOSLinux()) {
         if (unadorned_name[0] == '@')
             unadorned_name++;
     }
-    funcName << unadorned_name << "_" << jl_atomic_fetch_add_relaxed(&globalUniqueGeneratedNames, 1);
-    return funcName.str();
+    funcName << unadorned_name << "_";
+    return number_thunk(out, _funcName, out.name_key((jl_value_t*)mi));
 }
 
 static void gen_invoke_wrapper(jl_method_instance_t *lam, jl_value_t *abi, jl_value_t *jlretty, jl_value_t *declrt, jl_returninfo_t &f, int retarg, bool is_opaque_closure, StringRef funcName,
@@ -8137,7 +8146,7 @@ static Function *emit_tojlinvoke(jl_code_instance_t *codeinst, Value *theFunc, j
 {
     ++EmittedToJLInvokes;
     jl_codectx_t ctx(out);
-    std::string name = out.make_name("tojlinvoke");
+    std::string name = out.make_name("tojlinvoke", out.name_key((jl_value_t*)codeinst));
     Function *f = Function::Create(ctx.types().T_jlfunc,
             GlobalVariable::InternalLinkage,
             name, out.get_module());
@@ -8365,7 +8374,7 @@ Function *emit_specsig_to_fptr1(jl_codegen_output_t &out, jl_code_instance_t *ci
         jl_is_method(mi->def.value) && mi->def.method->is_for_opaque_closure;
 
     std::string gf_thunk_name =
-        get_function_name(true, false, name_from_method_instance(mi), out.TargetTriple);
+        get_function_name(out, true, false, mi);
     gf_thunk_name += "_gfthunk";
 
     jl_value_t *specTypes = get_ci_abi(ci);
@@ -8440,7 +8449,7 @@ std::string emit_abi_converter(jl_codegen_output_t &out, jl_abi_t from_abi, jl_c
     bool needsparams = false;
     bool target_is_opaque_closure = false;
     jl_method_instance_t *mi = jl_get_ci_mi(codeinst);
-    std::string gf_thunk_name = get_function_name(from_abi.specsig, needsparams, name_from_method_instance(mi), out.TargetTriple);
+    std::string gf_thunk_name = get_function_name(out, from_abi.specsig, needsparams, mi);
     gf_thunk_name += "_gfthunk";
     if (target_specsig) {
         jl_value_t *abi = get_ci_abi(codeinst);
@@ -8479,7 +8488,7 @@ std::string emit_abi_dispatcher(jl_codegen_output_t &out, jl_abi_t from_abi, jl_
         raw_string_ostream(gf_thunk_name) << JL_SYM_INVOKE_SPECSIG << name_from_method_instance(jl_get_ci_mi(codeinst)) << "_";
     else
         raw_string_ostream(gf_thunk_name) << JL_SYM_PROTO_SPECSIG;
-    raw_string_ostream(gf_thunk_name) << jl_atomic_fetch_add_relaxed(&globalUniqueGeneratedNames, 1) << "_gfthunk";
+    gf_thunk_name = number_thunk(out, gf_thunk_name) + "_gfthunk";
     if (from_abi.specsig)
         emit_specsig_to_specsig(M, gf_thunk_name, from_abi.sigt, from_abi.rt, from_abi.is_opaque_closure, out,
                 target, from_abi.sigt, codeinst ? codeinst->rettype : (jl_value_t*)jl_any_type, nullptr, nullptr);
@@ -8491,8 +8500,7 @@ std::string emit_abi_dispatcher(jl_codegen_output_t &out, jl_abi_t from_abi, jl_
 std::string emit_abi_constreturn(jl_codegen_output_t &out, jl_abi_t from_abi, jl_value_t *rettype_const)
 {
     Module *M = &out.get_module();
-    std::string gf_thunk_name;
-    raw_string_ostream(gf_thunk_name) << JL_SYM_SPECPTR_CONST << jl_atomic_fetch_add_relaxed(&globalUniqueGeneratedNames, 1);
+    std::string gf_thunk_name = number_thunk(out, JL_SYM_SPECPTR_CONST);
     if (from_abi.specsig) {
         emit_specsig_to_specsig(M, gf_thunk_name, from_abi.sigt, from_abi.rt, from_abi.is_opaque_closure, out,
                 nullptr, from_abi.sigt, jl_typeof(rettype_const), nullptr, rettype_const);
@@ -9713,7 +9721,7 @@ static jl_llvm_functions_t
                                       needsparams ? JL_INVOKE_SPARAM :
                                       specsig     ? JL_INVOKE_SPECSIG :
                                                     JL_INVOKE_ARGS,
-                                      ctx.name);
+                                      ctx.name, out.name_key((jl_value_t*)lam));
 
     // allocate Function declarations and wrapper objects
     //Safe because params holds ctx lock
@@ -9771,7 +9779,7 @@ static jl_llvm_functions_t
         }();
 
         declarations.invoke_api = JL_INVOKE_SPECSIG;
-        auto invoke_name = out.make_name(JL_SYMBOL_INVOKE_DEF, JL_INVOKE_SPECSIG, ctx.name);
+        auto invoke_name = out.make_name(JL_SYMBOL_INVOKE_DEF, JL_INVOKE_SPECSIG, ctx.name, out.name_key((jl_value_t*)lam));
         gen_invoke_wrapper(lam, abi, jlrettype, jlrettype, returninfo, retarg,
                            ctx.is_opaque_closure, invoke_name, M,
                            ctx.emission_context);
@@ -11314,7 +11322,7 @@ static jl_llvm_functions_t jl_emit_oc_wrapper(jl_codegen_output_t &out, jl_metho
         Module *M = &out.get_module();
         jl_codectx_t ctx(out);
         ctx.name = M->getModuleIdentifier().data();
-        std::string funcName = out.make_name(JL_SYMBOL_SPECPTR_DEF, JL_INVOKE_SPECSIG, ctx.name);
+        std::string funcName = out.make_name(JL_SYMBOL_SPECPTR_DEF, JL_INVOKE_SPECSIG, ctx.name, out.name_key((jl_value_t*)mi));
         jl_returninfo_t returninfo = get_specsig_function(out, M, NULL, funcName, mi->specTypes, rettype, true);
         Function *gf_thunk = cast<Function>(returninfo.decl.getCallee());
         jl_init_function(gf_thunk, ctx.emission_context);
@@ -11336,6 +11344,7 @@ std::optional<jl_llvm_functions_t> jl_emit_codeinst(
     jl_timing_show_method_instance(jl_get_ci_mi(codeinst), JL_TIMING_DEFAULT_BLOCK);
     jl_method_instance_t *mi = jl_get_ci_mi(codeinst);
     std::optional<jl_llvm_functions_t> decls;
+    out.begin_function(mi);
     if (!src) {
         // Assert that this this is the generic method for opaque closure wrappers:
         // this signals to instead compile specptr such that it holds the specptr -> invoke wrapper
