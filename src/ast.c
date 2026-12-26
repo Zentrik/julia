@@ -1135,7 +1135,7 @@ static int has_macroscope(jl_value_t *expr) JL_NOTSAFEPOINT
     if (!jl_is_expr(expr))
         return 0;
     jl_expr_t *e = (jl_expr_t*)expr;
-    if (e->head == jl_hygienicscope_sym || e->head == jl_escape_sym || e->head == jl_quote_sym)
+    if (e->head == jl_hygienicscope_sym || e->head == jl_escape_sym)
         return 1;
     for (size_t i = 0; i < jl_array_nrows(e->args); i++) {
         jl_value_t *a = jl_array_ptr_ref(e->args, i);
