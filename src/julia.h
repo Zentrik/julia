@@ -560,6 +560,7 @@ typedef struct JL_GC_TRACKED_TYPE _jl_opaque_closure_t {
 #define JL_CI_FLAGS_FROM_IMAGE               0b0100
 #define JL_CI_FLAGS_NATIVE_CACHE_VALID       0b1000
 #define JL_CI_FLAGS_UNIQUE_BACKEDGES         0b10000 // no backedge appears twice in edges
+#define JL_CI_FLAGS_SHARED_INVOKE            0b100000 // invoke calls the specptr of the CodeInstance it is called with: it is no use to another one
 
 struct JL_GC_TRACKED_TYPE _jl_code_instance_t {
     JL_DATA_TYPE

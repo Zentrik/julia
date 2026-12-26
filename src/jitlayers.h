@@ -364,6 +364,9 @@ struct jl_linker_info_t {
     DenseMap<_Atomic(uint64_t) *, orc::SymbolStringPtr> coverage_counters;
     // The GOT entries of the trampolines for deferred calls, with the callee and API each is for
     SmallVector<std::tuple<jl_code_instance_t *, jl_invoke_api_t, orc::SymbolStringPtr>, 0> deferred_gots;
+    // The `invoke` of the specsig CodeInstances in ci_funcs that have no invoke function in
+    // this module: a wrapper that many CodeInstances share (see jl_get_shared_invoke)
+    DenseMap<jl_code_instance_t *, void *> shared_invokes;
 };
 
 struct jl_emitted_output_t {
@@ -412,6 +415,9 @@ public:
     DenseMap<std::pair<jl_code_instance_t *, std::underlying_type_t<jl_invoke_api_t>>, jl_codegen_call_target_t>
         call_targets;
     DenseMap<jl_code_instance_t *, jl_llvm_functions_t> ci_funcs;
+    // The specsig CodeInstances that were emitted without an invoke wrapper (see
+    // shared_invoke_wrappers), with their jl_shared_invoke_key and the argument they return
+    DenseMap<jl_code_instance_t *, std::pair<jl_value_t *, int>> shared_invokes;
     SmallVector<std::pair<jl_code_instance_t *, GlobalVariable *>, 0> external_fns;
 
     SmallVector<cfunc_decl_t,0> cfuncs;
@@ -466,6 +472,9 @@ public:
     DenseMap<std::pair<jl_value_t *, size_t>, foreign_link_policy_t> foreign_link_policy;
     bool safepoint_on_entry = true;
     bool use_swiftcc = true;
+    // Emit no invoke wrapper for a specsig function whose wrapper can be shared with other
+    // functions; record it in shared_invokes instead. Only the JIT can supply such wrappers.
+    bool shared_invoke_wrappers = false;
 
     jl_codegen_output_t(Module &M) JL_NOTSAFEPOINT
       : M(M), DL(M.getDataLayout()), TargetTriple(M.getTargetTriple())
@@ -509,6 +518,8 @@ enum CompilationPolicy {
 
 std::string emit_abi_dispatcher(jl_codegen_output_t &out, jl_abi_t from_abi, jl_code_instance_t *codeinst, Value *invoke) JL_CANSAFEPOINT;
 std::string emit_abi_converter(jl_codegen_output_t &out, jl_abi_t from_abi, jl_code_instance_t *codeinst, Value *target, bool target_specsig) JL_CANSAFEPOINT;
+jl_value_t *jl_shared_invoke_key(jl_codegen_output_t &out, jl_value_t *abi, jl_value_t *jlrettype) JL_CANSAFEPOINT;
+void emit_shared_invoke_wrapper(jl_codegen_output_t &out, jl_value_t *key, int retarg, StringRef name) JL_CANSAFEPOINT;
 std::string emit_abi_constreturn(jl_codegen_output_t &out, jl_abi_t from_abi, jl_value_t *rettype_const) JL_CANSAFEPOINT;
 std::string emit_abi_constreturn(jl_codegen_output_t &out, bool specsig, jl_code_instance_t *codeinst) JL_CANSAFEPOINT;
 
@@ -812,6 +823,12 @@ public:
     // entries in CISymbols, to prevent invokes to a new CodeInstance with the
     // same address from being linked to old symbol.
     void unregisterCI(jl_code_instance_t *CI) JL_NOTSAFEPOINT;
+    // Record the shared wrapper that is the `invoke` of CI, for publishCIs. Must hold
+    // LinkerMutex (as for makeUniqueCIName).
+    void setSharedInvoke(jl_code_instance_t *CI, void *Invoke) JL_NOTSAFEPOINT
+    {
+        SharedInvokes[CI] = Invoke;
+    }
     // Point the trampolines for calls to CI made before it had code (see linkCallTarget)
     // at its code, once CI or an equivalent CodeInstance has some with their API.
     void linkDeferredStubs(jl_code_instance_t *CI) JL_NOTSAFEPOINT;
@@ -935,6 +952,9 @@ private:
     // CodeInstance is eligible for garbage collection, it must be removed from
     // this map first, with unregisterCI.
     CISymbolMap CISymbols;
+    // The `invoke` of the CodeInstances in CISymbols that have no invoke symbol of their
+    // own (see jl_get_shared_invoke). Protected by LinkerMutex.
+    DenseMap<jl_code_instance_t *, void *> SharedInvokes;
     // The GOT entries of the trampolines for calls to CodeInstances that had no code yet, not
     // yet pointed at their code, by the CodeInstance they call, with their API. Protected by
     // DeferredStubsMutex, which may be taken while holding LinkerMutex but not the other
