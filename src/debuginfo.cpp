@@ -612,9 +612,8 @@ static int lookup_pointer(
 
         std::string file_name(info.FileName);
         unsigned line = info.Line;
-        // the JIT may number the lines of method code instead of naming them
-        if (!inlined_frame && frame->ci)
-            jl_stmt_line_source(frame->ci, info.Line, true, file_name, line);
+        if (!inlined_frame)
+            jl_absolute_line(frame->ci, true, file_name, line);
         frame->line = line;
         if (fromC) {
             frame->pc = info.Column;

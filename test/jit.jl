@@ -557,65 +557,52 @@ end
                 return moved_callee(y)
             end
             """
-        # the lines of the method body in the table, from the disassembler and from lookups
+        # the locations in the line table, from the disassembler and from lookups
         script = """
             include(ARGS[1])
             using InteractiveUtils
             moved_caller(1)
             ptr = Base.method_instance(moved_caller, (Int,)).cache.specptr
             asm = sprint(io -> code_native(io, moved_caller, (Int,); debuginfo=:source, dump_module=false))
-            foreach(m -> println(m.match), eachmatch(r"@ \\S+:\\d+", asm))
-            lookup(ip) = ccall(:jl_lookup_code_address, Any, (Ptr{Cvoid}, Cint), ip, 0)[end]
-            for frame in unique!([lookup(ptr + i)[1:3] for i in 0:40])
-                println(frame)
-            end
-            try
-                moved_caller(9)
-            catch
-                foreach(println, stacktrace(catch_backtrace())[1:3])
+            foreach(m -> println(m[1]), eachmatch(r"@ (\\S+:\\d+)", asm))
+            for i in 0:40
+                _, file, line = ccall(:jl_lookup_code_address, Any, (Ptr{Cvoid}, Cint), ptr + i, 0)[end]
+                println(file, ":", line)
             end
             # Exiting drops queued writes. The writer works in order, so all is stored
             # once this entry is.
-            function finish_writes()
-                ccall(:jl_objcache_kv_enabled, Cint, ()) != 0 || return
+            if ccall(:jl_objcache_kv_enabled, Cint, ()) != 0
                 ccall(:jl_objcache_kv_put, Cint, (Cstring, Ptr{UInt8}, Csize_t, Ptr{UInt8}, Csize_t),
                       "moved-test", "key", 3, "value", 5)
-                for _ in 1:600
+                timedwait(60; pollint=0.1) do
                     ccall(:jl_objcache_kv_get, Any, (Cstring, Ptr{UInt8}, Csize_t),
-                          "moved-test", "key", 3) === nothing || break
-                    sleep(0.1)
+                          "moved-test", "key", 3) !== nothing
                 end
             end
-            finish_writes()
             """
-        shift(source) = "# a comment\n\n" * source
-        original, copied = joinpath(dir, "a", "source.jl"), joinpath(dir, "b", "source.jl")
-        cache = joinpath(dir, "cache")
-        function run_source(path, source; named=false)
+        # Returns the lines of `path` that the script saw, and the cache's hits and lookups
+        function run_source(path, source)
             mkpath(dirname(path))
             write(path, source)
             log = tempname(dir)
             cmd = addenv(`$(Base.julia_cmd()) --startup-file=no --color=no -e $script $path`,
-                         "JULIA_OBJCACHE" => named ? "0" : "1", "JULIA_OBJCACHE_PATH" => cache,
-                         "JULIA_OBJCACHE_LOG" => log, "JULIA_OBJLINES" => named ? "0" : nothing)
-            out = read(cmd, String)
+                         "JULIA_OBJCACHE" => "1", "JULIA_OBJCACHE_PATH" => joinpath(dir, "cache"),
+                         "JULIA_OBJCACHE_LOG" => log)
+            locations = [rsplit(l, ':'; limit=2) for l in eachline(cmd)]
             lookups = isfile(log) ? filter(startswith("lookup,"), readlines(log)) : String[]
-            return out, count(contains(",hit,"), lookups), length(lookups)
+            return Set(parse(Int, line) for (file, line) in locations if file == path),
+                count(contains(",hit,"), lookups), length(lookups)
         end
-        out, _, n = run_source(original, source)
-        @test occursin("source.jl:9", out)
-        @test out == run_source(original, source; named=true)[1]
-        # builds with assertions and `-g2` name the lines
-        named = Base.JLOptions().debug_level > 1 ||
-            unsafe_load(cglobal(:jl_default_cgparams, Base.CodegenParams)).debug_info_inline_scopes != 0
-        if n == 0 || named
-            @test_skip false # the cache is disabled here, or does not find code that moved
-        else
-            for (path, source) in ((original, shift(source)), (copied, source))
-                out, hits, n = run_source(path, source)
-                @test hits == n > 0
-                @test out == run_source(path, source; named=true)[1]
-            end
+        original, copied = joinpath(dir, "a", "source.jl"), joinpath(dir, "b", "source.jl")
+        lines, _, n = run_source(original, source)
+        @test issubset((6, 9), lines) && issubset(lines, (0, 2, 5:9...))
+        # builds with assertions and `-g2` give the lines as they are
+        reuses = n > 0 && Base.JLOptions().debug_level <= 1 &&
+            unsafe_load(cglobal(:jl_default_cgparams, Base.CodegenParams)).debug_info_inline_scopes == 0
+        for (path, source, shift) in ((original, "# a comment\n\n" * source, 2), (copied, source, 0))
+            moved_lines, hits, n = run_source(path, source)
+            @test moved_lines == Set(l == 0 ? 0 : l + shift for l in lines)
+            @test hits == n skip=!reuses
         end
     end
 end

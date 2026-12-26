@@ -607,7 +607,7 @@ jl_value_t *jl_dump_fptr_asm_impl(uint64_t fptr, char emit_mc, const char* asm_v
     uint64_t slide = 0;
     uint64_t symsize = 0;
     llvm::DIContext *context = NULL;
-    // the JIT may number the lines of method code instead of naming them
+    // JIT code needs it to give the lines of its method (see jl_absolute_line)
     jl_code_instance_t *ci = NULL;
     if (jl_DI_for_fptr(fptr, &symsize, &slide, &Section, &context)) {
         ci = jl_gdblookupci((void*)fptr);
@@ -966,7 +966,7 @@ static void jl_dump_asm_internal(
         di_lineinfo = di_ctx->getLineInfoForAddressRange(makeAddress(Section, Fptr + slide), Fsize);
     if (ci) {
         for (auto &info : di_lineinfo)
-            jl_stmt_line_source(ci, info.second.Line, false, info.second.FileName, info.second.Line);
+            jl_absolute_line(ci, false, info.second.FileName, info.second.Line);
     }
     if (!di_lineinfo.empty()) {
         auto cur_addr = di_lineinfo[0].first;
@@ -1052,7 +1052,7 @@ static void jl_dump_asm_internal(
                     if (dbg.getNumberOfFrames()) {
                         if (ci) {
                             DILineInfo *outer = dbg.getMutableFrame(dbg.getNumberOfFrames() - 1);
-                            jl_stmt_line_source(ci, outer->Line, false, outer->FileName, outer->Line);
+                            jl_absolute_line(ci, false, outer->FileName, outer->Line);
                         }
                         dbgctx.emit_lineinfo(buf, dbg);
                     }
