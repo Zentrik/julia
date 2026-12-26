@@ -58,7 +58,7 @@ end
 # the user asks for the compiler
 let code = """
     const interp = unsafe_load(cglobal(:jl_fptr_interpret_call_addr, Ptr{Cvoid}))
-    isinterpreted(f) = only(methods(f)).unspecialized.cache.invoke === interp
+    isinterpreted(f) = any(mi -> isdefined(mi, :cache) && mi.cache.invoke === interp, Base.specializations(only(methods(f))))
     ex(m, args...) = macroexpand(Main, Expr(:macrocall, m, LineNumberNode(1, :none), args...))
     macro plain(x)
         return x
