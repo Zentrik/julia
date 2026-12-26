@@ -1156,10 +1156,6 @@ void jl_fprint_critical_error(ios_t *s, int sig, int si_code, bt_context_t *cont
     // backtrace buffer; a small stack buffer is used for them instead.
     jl_bt_element_t bt_data_foreign[JL_BT_MAX_ENTRY_SIZE * 8];
     if (sig) {
-        // In the handler of the signal, nothing may load libjulia-codegen to print
-        // code locations from here on.
-        if (context)
-            jl_atomic_store_relaxed(&jl_reporting_fatal_signal, 1);
         // kill this task, so that we cannot get back to it accidentally (via an untimely ^C or jl_fprint_backtrace in jl_exit)
         // and also resets the state of ct and ptls so that some code can run on this task again
         jl_task_frame_noreturn(ct);
@@ -1220,8 +1216,6 @@ void jl_fprint_critical_error(ios_t *s, int sig, int si_code, bt_context_t *cont
     }
     if (n == 0 && context)
         jl_safe_fprintf(s, "no backtrace could be recorded from the signal context\n");
-    if (n != 0 && !jl_codegen_debuginfo_loaded())
-        jl_safe_fprintf(s, "note: libjulia-codegen is not loaded, so the frames above have no function names or line numbers from debug info (JULIA_LOAD_CODEGEN_LIB=1 loads it at startup)\n");
     jl_gc_debug_fprint_status(s);
     jl_gc_debug_fprint_critical_error(s);
 }

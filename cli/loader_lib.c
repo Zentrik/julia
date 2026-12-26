@@ -293,101 +293,59 @@ static const char *libstdcxxprobe(void)
 void *libjulia_internal = NULL;
 void *libjulia_codegen = NULL;
 
-// When libjulia-codegen (and with it LLVM) is loaded, see `jl_loader_codegen_load_mode`
-enum { CODEGEN_LOAD_NEVER, CODEGEN_LOAD_EAGER, CODEGEN_LOAD_LAZY };
-static int codegen_load_mode = CODEGEN_LOAD_EAGER;
-
-// JULIA_LOAD_CODEGEN_LIB: false to use the fallbacks of libjulia-internal, true to load the
-// library at startup; otherwise it is loaded on first use where that is supported.
-static int get_codegen_load_mode(void) {
-    int load_codegen = 1;
-    if (env_var_bool("JULIA_LOAD_CODEGEN_LIB", &load_codegen))
-        return load_codegen ? CODEGEN_LOAD_EAGER : CODEGEN_LOAD_NEVER;
+// Loading libjulia-codegen (and with it LLVM) on first use. src/codegen-stubs.c drives
+// this, and calls the two steps below from one thread at a time.
+static const char *lazy_codegen_path = NULL; // set if the library is loaded on first use
 #ifdef JL_CODEGEN_LAZY_SUPPORTED
-    return CODEGEN_LOAD_LAZY;
-#else
-    return CODEGEN_LOAD_EAGER;
-#endif
-}
-
-// 0: libjulia-codegen is not used, 1: it was loaded at startup, 2: it is loaded on first use
-JL_DLLEXPORT int jl_loader_codegen_load_mode(void) {
-    return codegen_load_mode;
-}
-
-#ifdef JL_CODEGEN_LAZY_SUPPORTED
-static const char *codegen_rel_path = NULL;
 static anonfunc *codegen_impl_addrs[jl_codegen_nfuncs];
-static int (*codegen_lazy_load)(const char *) = NULL;
+static void (*jl_load_codegen_ptr)(void) = NULL;
+#endif
 
-static int file_exists(const char *rel_path, const char *src_dir) {
-    char path[2*JL_PATH_MAX + 1] = {0};
-    strncat(path, src_dir, sizeof(path) - 1);
-    strncat(path, PATHSEPSTRING, sizeof(path) - 1);
-    strncat(path, rel_path, sizeof(path) - 1);
-    return !access(path, F_OK);
+JL_DLLEXPORT int jl_loader_codegen_is_lazy(void) {
+    return lazy_codegen_path != NULL;
 }
-
-// The two steps of loading libjulia-codegen on first use. libjulia-internal calls them
-// (see `jl_load_codegen` in src/codegen-stubs.c), one thread at a time.
 
 // Load the library and look up its functions, without pointing anything at them yet.
 JL_DLLEXPORT void *jl_loader_load_codegen(void) {
-    if (libjulia_codegen != libjulia_internal)
-        return libjulia_codegen;
-    // threads started while the library loads must inherit a mask without our signals,
-    // as in `jl_load_libjulia_internal`
+#ifdef JL_CODEGEN_LAZY_SUPPORTED
+    // threads started by constructors must not take our signals, see `jl_load_libjulia_internal`
     sigset_t all_signals, prev_mask;
     sigfillset(&all_signals);
     pthread_sigmask(SIG_BLOCK, &all_signals, &prev_mask);
-    void *handle = load_library(codegen_rel_path, jl_get_libdir(), /* allow_basename */ 0, /* err */ 0);
+    void *handle = load_library(lazy_codegen_path, jl_get_libdir(), /* allow_basename */ 0, /* err */ 1);
     pthread_sigmask(SIG_SETMASK, &prev_mask, NULL);
-    if (handle == NULL) {
-        // it was there when this process started
-        jl_loader_print_stderr3("ERROR: Unable to load dependent library ", codegen_rel_path, "\n");
-        exit(1);
-    }
-    for (unsigned int symbol_idx=0; jl_codegen_exported_func_names[symbol_idx] != NULL; ++symbol_idx) {
-        void *addr = lookup_symbol(handle, jl_codegen_exported_func_names[symbol_idx]);
-        if (addr == NULL) {
-            jl_loader_print_stderr3("ERROR: Unable to load ", jl_codegen_exported_func_names[symbol_idx], " from libjulia-codegen\n");
+    for (unsigned int i = 0; i < jl_codegen_nfuncs; i++) {
+        codegen_impl_addrs[i] = (anonfunc*)lookup_symbol(handle, jl_codegen_exported_func_names[i]);
+        if (codegen_impl_addrs[i] == NULL) {
+            jl_loader_print_stderr3("ERROR: Unable to load ", jl_codegen_exported_func_names[i], " from libjulia-codegen\n");
             exit(1);
         }
-        codegen_impl_addrs[symbol_idx] = (anonfunc*)addr;
     }
     libjulia_codegen = handle;
     return handle;
-}
-
-// Point the exported functions at the library: with `initialized` all of them, without
-// only those that do not need `jl_init_codegen` to have run.
-JL_DLLEXPORT void jl_loader_publish_codegen(int initialized) {
-    for (unsigned int symbol_idx=0; symbol_idx < jl_codegen_nfuncs; ++symbol_idx) {
-        if (initialized || jl_codegen_lazy_class[symbol_idx] == 2)
-            __atomic_store_n(jl_codegen_exported_func_addrs[symbol_idx], codegen_impl_addrs[symbol_idx], __ATOMIC_RELEASE);
-    }
-}
-
-// Called by `jl_codegen_lazy_resolver` (the trampolines) for a call through `slot` to a
-// function that needs the library. Returns where that call goes.
-JL_HIDDEN anonfunc *jl_codegen_lazy_resolve(anonfunc **slot) {
-    unsigned int symbol_idx = 0;
-    while (jl_codegen_exported_func_addrs[symbol_idx] != slot)
-        symbol_idx++;
-    if (codegen_lazy_load(jl_codegen_exported_func_names[symbol_idx])) {
-        // the runtime only reports the calls that need the library
-        return (anonfunc*)lookup_symbol(libjulia_internal, jl_codegen_fallback_func_names[symbol_idx]);
-    }
-    // `slot` still holds its stub if the runtime is not initialized yet. The library is
-    // loaded but not initialized then, like it used to be at that point.
-    return codegen_impl_addrs[symbol_idx];
-}
 #else
-JL_DLLEXPORT void *jl_loader_load_codegen(void) {
     return NULL;
+#endif
 }
-JL_DLLEXPORT void jl_loader_publish_codegen(int initialized) {
-    (void)initialized;
+
+// Point the exported functions at the library.
+JL_DLLEXPORT void jl_loader_publish_codegen(void) {
+#ifdef JL_CODEGEN_LAZY_SUPPORTED
+    for (unsigned int i = 0; i < jl_codegen_nfuncs; i++)
+        __atomic_store_n(jl_codegen_exported_func_addrs[i], codegen_impl_addrs[i], __ATOMIC_RELEASE);
+#endif
+}
+
+#ifdef JL_CODEGEN_LAZY_SUPPORTED
+// Called by `jl_codegen_lazy_resolver` (the trampolines) for a call through `slot`.
+// Returns the function to go on to.
+JL_HIDDEN anonfunc *jl_codegen_lazy_resolve(anonfunc **slot) {
+    unsigned int i = 0;
+    while (jl_codegen_exported_func_addrs[i] != slot)
+        i++;
+    jl_load_codegen_ptr();
+    // not `*slot`, which still holds the stub if the runtime is not initialized yet
+    return codegen_impl_addrs[i];
 }
 #endif
 
@@ -511,13 +469,20 @@ __attribute__((constructor)) void jl_load_libjulia_internal(void) {
                 libjulia_internal = load_library(curr_dep, lib_dir, /* allow_basename */ 0, /* err */ 1);
             } else if (special_idx == 2) {
                 // This special library is `libjulia-codegen`
-                codegen_load_mode = get_codegen_load_mode();
-                if (codegen_load_mode == CODEGEN_LOAD_EAGER)
-                    libjulia_codegen = load_library(curr_dep, lib_dir, /* allow_basename */ 0, /* err */ 0);
+                int load_codegen = 1;
+                int is_set = env_var_bool("JULIA_LOAD_CODEGEN_LIB", &load_codegen);
 #ifdef JL_CODEGEN_LAZY_SUPPORTED
-                else if (codegen_load_mode == CODEGEN_LOAD_LAZY && file_exists(curr_dep, lib_dir))
-                    codegen_rel_path = curr_dep; // stays valid, it is part of `dep_libs`
+                char path[2*JL_PATH_MAX + 1];
+                snprintf(path, sizeof(path), "%s%s%s", lib_dir, PATHSEPSTRING, curr_dep);
+                if (!is_set && access(path, F_OK) == 0) {
+                    lazy_codegen_path = curr_dep; // stays valid, it is part of `dep_libs`
+                    load_codegen = 0;
+                }
+#else
+                (void)is_set;
 #endif
+                if (load_codegen)
+                    libjulia_codegen = load_library(curr_dep, lib_dir, /* allow_basename */ 0, /* err */ 0);
             }
             special_idx++;
         } else {
@@ -536,10 +501,6 @@ __attribute__((constructor)) void jl_load_libjulia_internal(void) {
         libjulia_codegen = libjulia_internal;
         codegen_func_names = jl_codegen_fallback_func_names;
         codegen_liberr = " from libjulia-internal\n";
-#ifdef JL_CODEGEN_LAZY_SUPPORTED
-        if (codegen_rel_path == NULL)
-#endif
-            codegen_load_mode = CODEGEN_LOAD_NEVER;
     }
     else {
         codegen_func_names = jl_codegen_exported_func_names;
@@ -561,8 +522,7 @@ __attribute__((constructor)) void jl_load_libjulia_internal(void) {
 
     for (unsigned int symbol_idx=0; codegen_func_names[symbol_idx] != NULL; ++symbol_idx) {
 #ifdef JL_CODEGEN_LAZY_SUPPORTED
-        if (codegen_load_mode == CODEGEN_LOAD_LAZY && !jl_codegen_lazy_class[symbol_idx]) {
-            // the first call to it loads the library
+        if (lazy_codegen_path && !jl_codegen_lazy_keeps_fallback[symbol_idx]) {
             (*jl_codegen_exported_func_addrs[symbol_idx]) = jl_codegen_lazy_stubs[symbol_idx];
             continue;
         }
@@ -575,12 +535,10 @@ __attribute__((constructor)) void jl_load_libjulia_internal(void) {
         (*jl_codegen_exported_func_addrs[symbol_idx]) = addr;
     }
 #ifdef JL_CODEGEN_LAZY_SUPPORTED
-    if (codegen_load_mode == CODEGEN_LOAD_LAZY) {
-        codegen_lazy_load = (int (*)(const char *))lookup_symbol(libjulia_internal, "jl_load_codegen");
-        if (codegen_lazy_load == NULL) {
-            jl_loader_print_stderr("ERROR: Cannot find jl_load_codegen() function within libjulia-internal!\n");
-            exit(1);
-        }
+    jl_load_codegen_ptr = (void (*)(void))lookup_symbol(libjulia_internal, "jl_load_codegen");
+    if (jl_load_codegen_ptr == NULL) {
+        jl_loader_print_stderr("ERROR: Cannot find jl_load_codegen() function within libjulia-internal!\n");
+        exit(1);
     }
 #endif
     // Next, if we're on Linux/FreeBSD, set up fast TLS.

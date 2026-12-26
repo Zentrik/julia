@@ -2120,7 +2120,6 @@ void jl_fprint_critical_error(ios_t *t, int sig, int si_code, bt_context_t *cont
 JL_DLLEXPORT void jl_raise_debugger(void) JL_NOTSAFEPOINT;
 JL_DLLEXPORT void jl_print_task_backtraces(int show_done) JL_NOTSAFEPOINT;
 void jl_fprint_native_codeloc(ios_t *s, uintptr_t ip) JL_NOTSAFEPOINT;
-extern _Atomic(int) jl_reporting_fatal_signal;
 void jl_fprint_bt_entry_codeloc(ios_t *s, jl_bt_element_t *bt_data) JL_NOTSAFEPOINT;
 void jl_thread_resume(int tid) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_LEAVE;
 int jl_thread_suspend(int16_t tid, bt_context_t *ctx) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER_CONDITIONAL(1);
@@ -2895,17 +2894,11 @@ JL_DLLIMPORT void jl_get_llvm_cis(void *native_code, size_t *num_els,
                                   jl_code_instance_t **CIs);
 JL_DLLIMPORT void jl_init_codegen(void) JL_CANSAFEPOINT;
 JL_DLLIMPORT void jl_teardown_codegen(void) JL_NOTSAFEPOINT;
-// Loading libjulia-codegen on first use (codegen-stubs.c). The loader says when it loads
-// the library and, in the last case, leaves the two steps of that to the runtime.
-#define JL_CODEGEN_LOAD_NEVER 0
-#define JL_CODEGEN_LOAD_EAGER 1
-#define JL_CODEGEN_LOAD_LAZY 2
-JL_DLLIMPORT int jl_loader_codegen_load_mode(void) JL_NOTSAFEPOINT;
+// Loading libjulia-codegen on first use (cli/loader_lib.c and codegen-stubs.c)
+JL_DLLIMPORT int jl_loader_codegen_is_lazy(void) JL_NOTSAFEPOINT;
 JL_DLLIMPORT void *jl_loader_load_codegen(void) JL_NOTSAFEPOINT;
-JL_DLLIMPORT void jl_loader_publish_codegen(int initialized) JL_NOTSAFEPOINT;
-JL_DLLEXPORT int jl_load_codegen(const char *trigger) JL_CANSAFEPOINT;
-int jl_load_codegen_debuginfo(int wait) JL_NOTSAFEPOINT;
-int jl_codegen_debuginfo_loaded(void) JL_NOTSAFEPOINT;
+JL_DLLIMPORT void jl_loader_publish_codegen(void) JL_NOTSAFEPOINT;
+JL_DLLEXPORT void jl_load_codegen(void) JL_CANSAFEPOINT;
 void jl_init_codegen_or_defer(void) JL_CANSAFEPOINT;
 JL_DLLIMPORT void jl_decorate_llvm_module(LLVMModuleRef m) JL_NOTSAFEPOINT;
 JL_DLLIMPORT int jl_getFunctionInfo(jl_frame_t **frames, uintptr_t pointer, int skipC, int noInline) JL_NOTSAFEPOINT;
