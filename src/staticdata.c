@@ -2521,7 +2521,6 @@ static void jl_update_all_fptrs(jl_image_t *image, char *heap, const uintptr_t *
     memcpy(image->jl_small_typeof, &jl_small_typeof, sizeof(jl_small_typeof));
     // the CodeInstance of each function, kept for the debug info
     jl_code_instance_t **linfos = (jl_code_instance_t**)calloc_s(img_fvars_max * sizeof(void*));
-    uint32_t clone_idx = 0;
     for (i = 0; i < img_fvars_max; i++) {
         uintptr_t offset = offsets[i];
         if (offset != 0) {
@@ -2532,14 +2531,6 @@ static void jl_update_all_fptrs(jl_image_t *image, char *heap, const uintptr_t *
             // Check that the invoke wrapper was installed before the corresponding specptr.
             assert(specfunc ? jl_atomic_load_relaxed(&codeinst->invoke) != NULL : jl_atomic_load_relaxed(&codeinst->invoke) == NULL);
             void *fptr = fvars.ptrs[i];
-            for (; clone_idx < fvars.nclones; clone_idx++) {
-                uint32_t idx = fvars.clone_idxs[clone_idx] & jl_sysimg_val_mask;
-                if (idx < i)
-                    continue;
-                if (idx == i)
-                    fptr = fvars.clone_ptrs[clone_idx];
-                break;
-            }
             if (specfunc) {
                 uint8_t flags = jl_atomic_load_relaxed(&codeinst->flags);
                 flags |= JL_CI_FLAGS_INVOKE_MATCHES_SPECPTR | JL_CI_FLAGS_FROM_IMAGE;
