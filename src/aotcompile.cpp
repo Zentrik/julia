@@ -60,10 +60,8 @@ using namespace llvm;
 #else
 #include <semaphore.h>
 #include <fcntl.h>
-#include <cerrno>
-#include <ctime>
+#include <time.h>
 #endif
-#include <cstdio>
 
 #ifdef USE_TRACY
 #include "tracy/TracyC.h"
@@ -121,30 +119,24 @@ struct JobserverClient {
         }
         return got;
     }
-    // Wait up to `ms` milliseconds for one token; returns whether one was acquired.
-    // Unlike sleeping between tries, this wakes as soon as a token is returned.
-    bool acquire_wait(unsigned ms) {
+    // Wait up to `ms` milliseconds for one token; returns the number acquired.
+    // Blocking matters: a freed token is usually retaken within milliseconds by
+    // the next package to start, so polling can miss every one of them.
+    unsigned acquire_wait(unsigned ms) {
         if (!active())
-            return false;
+            return 0;
 #if defined(_OS_WINDOWS_)
         return WaitForSingleObject(sem, ms) == WAIT_OBJECT_0;
-#elif defined(_OS_LINUX_) || defined(_OS_FREEBSD_)
-        struct timespec ts;
-        clock_gettime(CLOCK_REALTIME, &ts);
-        ts.tv_sec += ms / 1000;
-        ts.tv_nsec += (long)(ms % 1000) * 1000000L;
-        if (ts.tv_nsec >= 1000000000L) {
-            ts.tv_sec += 1;
-            ts.tv_nsec -= 1000000000L;
-        }
-        int r;
-        while ((r = sem_timedwait(sem, &ts)) != 0 && errno == EINTR)
-            continue;
-        return r == 0;
+#elif defined(_OS_DARWIN_)
+        uv_sleep(ms); // no sem_timedwait
+        return acquire(1);
 #else
-        // no sem_timedwait (macOS): poll
-        uv_sleep(ms);
-        return sem_trywait(sem) == 0;
+        struct timespec deadline;
+        clock_gettime(CLOCK_REALTIME, &deadline);
+        uint64_t ns = deadline.tv_nsec + ms * (uint64_t)1000000;
+        deadline.tv_sec += ns / 1000000000;
+        deadline.tv_nsec = ns % 1000000000;
+        return sem_timedwait(sem, &deadline) == 0;
 #endif
     }
     void release(unsigned n) {
@@ -2097,7 +2089,7 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, Stri
     // shared queue. The partition count fixes the shard layout; the pool size
     // only controls how many compile concurrently. Without a jobserver the pool
     // is `workers` threads. With one it is elastic: it starts with the
-    // baseline thread plus whatever tokens are free, polls for tokens released
+    // baseline thread plus whatever tokens are free, waits for tokens released
     // by sibling workers while unclaimed partitions remain, and returns each
     // token as soon as its thread runs out of work.
     {
@@ -2170,25 +2162,6 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, Stri
             });
         };
 
-        // Experiment switches (pcsched): how the pool waits for tokens.
-        //   JULIA_IMAGE_TOKEN_POLL_MS  time between tries (default 100)
-        //   JULIA_IMAGE_TOKEN_BLOCK=1  block on the semaphore for that time instead of sleeping
-        //   JULIA_IMAGE_TOKEN_STATS    file that gets one line per image about the waiting
-        unsigned poll_ms = 100;
-        if (const char *e = getenv("JULIA_IMAGE_TOKEN_POLL_MS")) {
-            unsigned long v = strtoul(e, nullptr, 10);
-            if (v >= 1 && v <= 10000)
-                poll_ms = v;
-        }
-        bool block_wait = false;
-        if (const char *e = getenv("JULIA_IMAGE_TOKEN_BLOCK"))
-            block_wait = e[0] == '1';
-        uint64_t t_pool_start = jl_hrtime();
-        unsigned n_waits = 0;      // tries that found no token
-        unsigned n_late = 0;       // tokens that arrived after at least one failed try
-        uint64_t wait_ns = 0;      // time spent wanting more threads than tokens
-        uint64_t loop_end = t_pool_start;
-
         unsigned initial_pool = workers;
         if (jobserver) {
             // The orchestrator already holds this worker's baseline token (its
@@ -2202,55 +2175,29 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, Stri
 
         // Elastic scale-up: while unclaimed partitions remain, grow the pool
         // as sibling precompile workers return tokens to the budget.
-        bool waited = false;
         while (jobserver && spawned < workers) {
             unsigned claimed = next_partition.load(std::memory_order_relaxed);
             if (claimed >= threads)
                 break;
             unsigned want = std::min(threads - claimed, workers - spawned);
             unsigned got = jobserver->acquire(want);
-            if (!got) {
-                uint64_t t0 = jl_hrtime();
-                n_waits++;
-                waited = true;
-                if (block_wait)
-                    got = jobserver->acquire_wait(poll_ms) ? 1 : 0;
-                else
-                    uv_sleep(poll_ms);
-                wait_ns += jl_hrtime() - t0;
-                if (!got)
-                    continue;
-                // re-check: the partitions may all have been claimed while we waited
-                if (next_partition.load(std::memory_order_relaxed) >= threads) {
-                    jobserver->release(got);
-                    break;
+            if (!got) // time out to notice when the last partition is claimed
+                got = jobserver->acquire_wait(100);
+            if (got) {
+                {
+                    std::lock_guard<std::mutex> lock(pool_mutex);
+                    held_tokens += got;
+                    live_threads += got;
                 }
+                for (unsigned k = 0; k < got; k++)
+                    spawn_worker();
             }
-            if (waited)
-                n_late += got;
-            {
-                std::lock_guard<std::mutex> lock(pool_mutex);
-                held_tokens += got;
-                live_threads += got;
-            }
-            for (unsigned k = 0; k < got; k++)
-                spawn_worker();
         }
-        loop_end = jl_hrtime();
 
         // Wait for all of the worker threads to finish
         for (unsigned t = 0; t < spawned; t++)
             uv_thread_join(&worker_threads[t]);
         assert(held_tokens == 0 && "precompile jobserver tokens leaked");
-        if (const char *stats = getenv("JULIA_IMAGE_TOKEN_STATS")) {
-            if (FILE *f = fopen(stats, "a")) {
-                // one short line, written with a single call so that lines of several workers do not mix
-                fprintf(f, "pid=%d jobserver=%d shards=%u ceiling=%u initial=%u spawned=%u waits=%u late=%u wait_ms=%.1f scale_ms=%.1f output_ms=%.1f\n",
-                        (int)uv_os_getpid(), jobserver ? 1 : 0, threads, workers, initial_pool, spawned, n_waits, n_late,
-                        wait_ns / 1e6, (loop_end - t_pool_start) / 1e6, (jl_hrtime() - t_pool_start) / 1e6);
-                fclose(f);
-            }
-        }
     }
 
     output_timer.stopTimer();
