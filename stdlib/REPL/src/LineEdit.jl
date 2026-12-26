@@ -324,9 +324,11 @@ mutable struct PromptState <: ModeState
     # indentation of lines which do not include the prompt
     # if negative, the width of the prompt is used
     indent::Int
-    refresh_lock::Threads.SpinLock
+    refresh_lock::ReentrantLock # held by the task that blinks the prompt, see `beep`
     # this would better be Threads.Atomic{Float64}, but not supported on some platforms
     beeping::Float64
+    # what the blinking task waits on; `cancel_beep` closes it to end the blink
+    beep_timer::Union{Timer,Nothing}
     # this option is to detect when code is pasted in non-"bracketed paste mode" :
     last_newline::Float64 # register when last newline was entered
     # this option is to speed up output
@@ -447,13 +449,17 @@ function beep(s::PromptState, duration::Real=options(s).beep_duration,
                     prefix = colors[mod1(i+=1, end)]
                     s.p.prompt_prefix = prefix
                     refresh_multi_line(s, beeping=true)
-                    sleep(blink)
+                    # as `sleep(blink)`, but `cancel_beep` can end it
+                    timer = s.beep_timer = Timer(blink)
+                    s.beeping > 0.0 && Base._trywait(timer)
+                    close(timer)
                     s.beeping -= blink
                 end
                 s.p.prompt_prefix = orig_prefix
                 refresh_multi_line(s, beeping=true)
                 s.beeping = 0.0
             finally
+                s.beep_timer = nothing
                 unlock(s.refresh_lock)
             end
         end)
@@ -462,10 +468,13 @@ function beep(s::PromptState, duration::Real=options(s).beep_duration,
 end
 
 function cancel_beep(s::PromptState)
-    # wait till beeping finishes
-    while !trylock(s.refresh_lock)
+    if !trylock(s.refresh_lock)
+        # The prompt is blinking: end that now instead of waiting for it, so that the key
+        # which got us here is not held up, and wait until the prompt is restored.
         s.beeping = 0.0
-        sleep(.05)
+        timer = s.beep_timer
+        timer === nothing || close(timer)
+        lock(s.refresh_lock)
     end
     unlock(s.refresh_lock)
     nothing
@@ -3296,7 +3305,7 @@ run_interface(::Prompt) = nothing
 
 init_state(terminal, prompt::Prompt) =
     PromptState(terminal, prompt, IOBuffer(), :off, nothing, IOBuffer[], 1, InputAreaState(1, 1),
-                #=indent(spaces)=# -1, Threads.SpinLock(), 0.0, -Inf, nothing, "")
+                #=indent(spaces)=# -1, ReentrantLock(), 0.0, nothing, -Inf, nothing, "")
 
 function init_state(terminal, m::ModalInterface)
     s = MIState(m, Main, m.modes[1], false, IdDict{Any,Any}())

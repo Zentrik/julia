@@ -1251,10 +1251,10 @@ end
     old = isinteractive()
     @eval Base is_interactive = true
     try
-        LineEdit.beep(s, 100.0, 0.001, 0.005; colors=["\e[41m"], use_current=true)
-        @test s.beeping == 0.005 # capped
-        yield() # let it start, so that the wait below sees it running
-        LineEdit.cancel_beep(s)
+        LineEdit.beep(s, 100.0, 30.0, 60.0; colors=["\e[41m"], use_current=true)
+        @test s.beeping == 60.0 # capped
+        yield() # let it start, so that `cancel_beep` sees it running
+        @test (@elapsed LineEdit.cancel_beep(s)) < 15 # ends the blink instead of waiting for it
     finally
         @eval Base is_interactive = $old
     end
