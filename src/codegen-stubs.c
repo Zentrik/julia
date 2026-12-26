@@ -48,10 +48,12 @@ typedef struct _fptrs_record_t {
     size_t n;
 } fptrs_record_t;
 static fptrs_record_t *fptrs_records = NULL;
-static void (*register_fptrs_impl)(uint64_t, const jl_image_fptrs_t*, jl_code_instance_t**, size_t) = NULL;
+typedef void (*register_fptrs_t)(uint64_t, const jl_image_fptrs_t*, jl_code_instance_t**, size_t) JL_NOTSAFEPOINT;
+static register_fptrs_t register_fptrs_impl = NULL;
 // the last argument of `jl_set_debuginfo_source_paths`, globally rooted
 static jl_value_t *source_paths = NULL;
-static void (*set_source_paths_impl)(jl_value_t*) = NULL;
+typedef void (*set_source_paths_t)(jl_value_t*) JL_NOTSAFEPOINT;
+static set_source_paths_t set_source_paths_impl = NULL;
 
 static void codegen_init_locks(void) JL_NOTSAFEPOINT
 {
@@ -66,13 +68,18 @@ static void *codegen_impl(const char *name) JL_NOTSAFEPOINT
     return addr;
 }
 
+int jl_codegen_deferred(void) JL_NOTSAFEPOINT
+{
+    return jl_loader_codegen_is_lazy() && !jl_atomic_load_relaxed(&codegen_ready);
+}
+
 // Load the library and hand it what the fallbacks recorded.
 static void codegen_load_locked(void) JL_NOTSAFEPOINT
 {
     codegen_lib = jl_loader_load_codegen();
     uv_mutex_lock(&codegen_record_lock);
-    register_fptrs_impl = (void (*)(uint64_t, const jl_image_fptrs_t*, jl_code_instance_t**, size_t))codegen_impl("jl_register_fptrs_impl");
-    set_source_paths_impl = (void (*)(jl_value_t*))codegen_impl("jl_set_debuginfo_source_paths_impl");
+    register_fptrs_impl = (register_fptrs_t)codegen_impl("jl_register_fptrs_impl");
+    set_source_paths_impl = (set_source_paths_t)codegen_impl("jl_set_debuginfo_source_paths_impl");
     while (fptrs_records != NULL) {
         fptrs_record_t *rec = fptrs_records;
         fptrs_records = rec->next;
@@ -86,8 +93,8 @@ static void codegen_load_locked(void) JL_NOTSAFEPOINT
 
 // Load libjulia-codegen and initialize it, unless that was done or is not to be done on
 // first use. Before the runtime can initialize it, and on threads that the runtime does
-// not manage, this only loads it.
-JL_DLLEXPORT void jl_load_codegen(void)
+// not manage, this only loads it. The caller may be in any GC state.
+JL_DLLEXPORT void jl_load_codegen(void) JL_NO_SAFEPOINT_ANALYSIS
 {
     if (!jl_loader_codegen_is_lazy() || jl_atomic_load_acquire(&codegen_ready))
         return;
@@ -143,6 +150,11 @@ void jl_init_codegen_or_defer(void)
         jl_load_codegen();
 }
 #else
+int jl_codegen_deferred(void) JL_NOTSAFEPOINT
+{
+    return 0;
+}
+
 void jl_init_codegen_or_defer(void)
 {
     jl_init_codegen();
@@ -321,7 +333,7 @@ JL_DLLEXPORT void jl_dump_emitted_mi_name_fallback(void *s)
 {
 }
 
-JL_DLLEXPORT void jl_set_debuginfo_source_paths_fallback(jl_value_t *map)
+JL_DLLEXPORT void jl_set_debuginfo_source_paths_fallback(jl_value_t *map) JL_CANSAFEPOINT
 {
 #ifndef JL_LIBRARY_STATIC
     if (!jl_loader_codegen_is_lazy())

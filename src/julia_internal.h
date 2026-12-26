@@ -2900,6 +2900,7 @@ JL_DLLIMPORT void *jl_loader_load_codegen(void) JL_NOTSAFEPOINT;
 JL_DLLIMPORT void jl_loader_publish_codegen(void) JL_NOTSAFEPOINT;
 JL_DLLEXPORT void jl_load_codegen(void) JL_CANSAFEPOINT;
 void jl_init_codegen_or_defer(void) JL_CANSAFEPOINT;
+int jl_codegen_deferred(void) JL_NOTSAFEPOINT; // whether that is still to come
 JL_DLLIMPORT void jl_decorate_llvm_module(LLVMModuleRef m) JL_NOTSAFEPOINT;
 JL_DLLIMPORT int jl_getFunctionInfo(jl_frame_t **frames, uintptr_t pointer, int skipC, int noInline) JL_NOTSAFEPOINT;
 // n.b. this might be called from unmanaged thread:

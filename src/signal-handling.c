@@ -1216,6 +1216,8 @@ void jl_fprint_critical_error(ios_t *s, int sig, int si_code, bt_context_t *cont
     }
     if (n == 0 && context)
         jl_safe_fprintf(s, "no backtrace could be recorded from the signal context\n");
+    if (n != 0 && jl_codegen_deferred())
+        jl_safe_fprintf(s, "note: this process had not loaded LLVM, which finds the names of Julia functions; set JULIA_LOAD_CODEGEN_LIB=1 to load it at startup\n");
     jl_gc_debug_fprint_status(s);
     jl_gc_debug_fprint_critical_error(s);
 }
