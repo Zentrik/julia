@@ -51,6 +51,10 @@ Command-line option changes
   optimizes their code as if coverage were off, so that instrumenting a test suite does not change
   how its own functions are compiled.
 * `--code-coverage=@<paths>` and `--track-allocation=@<paths>` accept a list of paths ([#54698]).
+* `--trace-compile` now also reports the compilation of code that a `precompile` statement cannot
+  request, as comment lines (with the time, under `--trace-compile-timing`): methods that are compiled
+  without type inference, such as macros (`# uninferred: <signature>`), and top-level code
+  (`# top-level scope: <module> at <file>:<line>`).
 * The experimental `--trim` option has been removed. Existing trim support is still available
   via the new `Compiler.collect_and_infer_code` and `Compiler.write_image!` APIs and via JuliaC.jl
 
