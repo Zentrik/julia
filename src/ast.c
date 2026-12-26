@@ -1128,6 +1128,23 @@ static jl_value_t *jl_expand_macros(jl_value_t *expr, jl_module_t *inmodule, str
     return expr;
 }
 
+// Whether `jl-expand-macroscope` has anything to do in `expr`. It resolves the scopes that
+// expanding a macro introduces, and returns an expression without any unchanged.
+static int has_macroscope(jl_value_t *expr) JL_NOTSAFEPOINT
+{
+    if (!jl_is_expr(expr))
+        return 0;
+    jl_expr_t *e = (jl_expr_t*)expr;
+    if (e->head == jl_hygienicscope_sym || e->head == jl_escape_sym)
+        return 1;
+    for (size_t i = 0; i < jl_array_nrows(e->args); i++) {
+        jl_value_t *a = jl_array_ptr_ref(e->args, i);
+        if (a != NULL && has_macroscope(a))
+            return 1;
+    }
+    return 0;
+}
+
 JL_DLLEXPORT jl_value_t *jl_macroexpand(jl_value_t *expr, jl_module_t *inmodule, int recursive, int inplace, int expand_scope) JL_CANSAFEPOINT
 {
     JL_TIMING(LOWERING, LOWERING);
@@ -1135,7 +1152,8 @@ JL_DLLEXPORT jl_value_t *jl_macroexpand(jl_value_t *expr, jl_module_t *inmodule,
     if (!inplace)
         expr = jl_copy_ast(expr);
     expr = jl_expand_macros(expr, inmodule, NULL, !recursive, jl_atomic_load_acquire(&jl_world_counter), 0);
-    if (expand_scope)
+    // The first call into flisp loads its system image, so avoid it where it does nothing.
+    if (expand_scope && has_macroscope(expr))
         expr = jl_call_scm_on_ast("jl-expand-macroscope", expr, inmodule);
     JL_GC_POP();
     return expr;
