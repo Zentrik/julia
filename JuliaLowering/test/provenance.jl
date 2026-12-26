@@ -66,7 +66,7 @@ end
         @test length(sbt.line_starts) == 1
         sl = Base.Compiler.source_location(m.debuginfo, 1)
         @test (sl.line, sl.line_end) == (i, i)
-        @test sl.col == 1
+        @test sl.col == length("f_on_line_$i() = ") + 1    # the body, `$i`
     end
 end
 
