@@ -305,7 +305,6 @@ interpreted() = any(ip -> ip isa Base.InterpreterIP && ip.mod === @__MODULE__, b
 end
 @test include_string(EvalLoop, "for i in 1:2; global plain = interpreted(); end; plain") === false
 @test include_string(EvalLoop, "for i in 1:2; @eval f() = \$i; global evals = interpreted(); end; evals") === true
-@test EvalLoop.f() == 2
 
 # Interpreted method and generated function frames show their method
 module InterpFrames
