@@ -722,39 +722,28 @@ static void selectOptLevel(Module &M) JL_NOTSAFEPOINT {
 }
 
 #ifdef JL_USE_TPDE
-static int tpde_env_int(const char *name, int dflt) JL_NOTSAFEPOINT
+static bool env_enabled(const char *name) JL_NOTSAFEPOINT
 {
     const char *s = getenv(name);
-    return s && *s ? atoi(s) : dflt;
+    return s && *s && strcmp(s, "0") != 0;
 }
 
 int jl_tpde_enabled(void) JL_NOTSAFEPOINT
 {
-    static int enabled = []() JL_NOTSAFEPOINT {
-        const char *s = getenv("JULIA_TPDE");
-        return s && *s && strcmp(s, "0") != 0;
-    }();
+    static bool enabled = env_enabled("JULIA_TPDE");
     return enabled;
 }
 
-static _Atomic(size_t) tpde_selected{0};
 static _Atomic(size_t) tpde_compiled{0};
 static _Atomic(size_t) tpde_rejected{0};
 
 // Marks the modules that TPDE compiles, which also makes the back-end part of the object
-// cache's key. `JULIA_TPDE_LIMIT=N` stops after the first N modules, to bisect a miscompile.
+// cache's key.
 static void selectBackend(Module &M) JL_NOTSAFEPOINT
 {
-    if (!jl_tpde_enabled())
-        return;
     // TPDE emits unwind info but no debug info, so `-g2` keeps LLVM's back-end.
-    if (jl_options.debug_level > 1)
-        return;
-    static int limit = tpde_env_int("JULIA_TPDE_LIMIT", -1);
-    size_t n = jl_atomic_fetch_add_relaxed(&tpde_selected, 1);
-    if (limit >= 0 && n >= (size_t)limit)
-        return;
-    M.addModuleFlag(Module::Warning, "julia.tpde", 1);
+    if (jl_tpde_enabled() && jl_options.debug_level <= 1)
+        M.addModuleFlag(Module::Warning, "julia.tpde", 1);
 }
 #endif
 
@@ -1769,21 +1758,12 @@ namespace {
                 if (!TPDE)
                     return false;
             }
-            static const char *dumpdir = getenv("JULIA_TPDE_DUMP");
-            static int log = tpde_env_int("JULIA_TPDE_LOG", 0);
-            size_t id = jl_atomic_load_relaxed(&tpde_compiled) + jl_atomic_load_relaxed(&tpde_rejected);
-            if (dumpdir) {
-                std::error_code EC;
-                raw_fd_ostream OS((Twine(dumpdir) + "/" + Twine(id) + ".bc").str(), EC);
-                if (!EC)
-                    WriteBitcodeToFile(M, OS);
-            }
             std::vector<uint8_t> Buf;
             bool ok = false;
 #ifndef __clang_gcanalyzer__ // as above
             ok = TPDE->compile_to_elf(M, Buf);
 #endif
-            jl_atomic_fetch_add_relaxed(ok ? &tpde_compiled : &tpde_rejected, 1);
+            size_t id = jl_atomic_fetch_add_relaxed(ok ? &tpde_compiled : &tpde_rejected, 1);
             // `JULIA_TPDE_DUMP_REJECTED=<dir>` keeps each module that TPDE rejects, to find out why.
             static const char *rejdir = getenv("JULIA_TPDE_DUMP_REJECTED");
             if (!ok && rejdir) {
@@ -1792,8 +1772,6 @@ namespace {
                 if (!EC)
                     WriteBitcodeToFile(M, OS);
             }
-            if (log)
-                jl_safe_printf("tpde: %s #%zu %s\n", ok ? "compiled" : "rejected", id, M.getModuleIdentifier().c_str());
             if (ok)
                 Out.assign(Buf.begin(), Buf.end());
             return ok;
@@ -3067,16 +3045,10 @@ void JuliaOJIT::addBytes(size_t bytes)
 void JuliaOJIT::printTimers()
 {
 #ifdef JL_USE_TPDE
-    if (tpde_env_int("JULIA_TPDE_LOG", 0))
+    if (env_enabled("JULIA_TPDE_LOG"))
         jl_safe_printf("tpde: %zu modules compiled, %zu rejected\n",
                        (size_t)jl_atomic_load_relaxed(&tpde_compiled),
                        (size_t)jl_atomic_load_relaxed(&tpde_rejected));
-    if (const char *rejdir = getenv("JULIA_TPDE_DUMP_REJECTED")) {
-        std::error_code EC;
-        raw_fd_ostream OS((Twine(rejdir) + "/" + Twine((unsigned)uv_os_getpid()) + ".count").str(), EC);
-        if (!EC)
-            OS << jl_atomic_load_relaxed(&tpde_compiled) << " " << jl_atomic_load_relaxed(&tpde_rejected) << "\n";
-    }
 #endif
     for (auto &printer : PrintLLVMTimers) {
         printer();
