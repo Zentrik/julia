@@ -275,6 +275,14 @@ struct PkgLoadSpec
     end
 end
 
+# Prototype switch: JULIA_LOAD_B=1 reads the header of a cache file once.
+# It is read once per process, on first use (reset by `__init__`).
+const LOAD_HEADER_ONCE = Ref{Int}(-1)
+function load_header_once()
+    LOAD_HEADER_ONCE[] < 0 && (LOAD_HEADER_ONCE[] = get(ENV, "JULIA_LOAD_B", "") == "1")
+    return LOAD_HEADER_ONCE[] == 1
+end
+
 struct LoadingCache
     load_path::Vector{String}
     dummy_uuid::Dict{String, UUID}
@@ -2547,7 +2555,8 @@ function _tryrequire_from_serialized(pkg::PkgId, path::String, ocachepath::Union
     try
         h = read_cache_header(io)
         h === nothing && return ArgumentError("Incompatible header in cache file $path.")
-        _, _, depmodnames, _, _, _, _ = _parse_cache_header(io, path)
+        once = load_header_once()
+        _, _, depmodnames, _, _, _, _ = _parse_cache_header(io, path, once ? h : nothing; srctext = !once)
 
         if h.flags & JI_FLAG_SPLIT != 0
             ocachepath !== nothing || return ArgumentError("Expected ocachepath to be provided")
@@ -4521,7 +4530,9 @@ function read_module_list(f::IO, has_buildid_hi::Bool)
     return modules
 end
 
-function _parse_cache_header(f::IO, cachefile::AbstractString)
+# `header` is the fixed-size header, if the caller has read it already; `srctext = false`
+# leaves out the list of the files whose source text is stored (the second of the middle tuple)
+function _parse_cache_header(f::IO, cachefile::AbstractString, header::Union{Nothing, JIHeader}=nothing; srctext::Bool=true)
     flags = CacheFlags(read(f, UInt8), read(f, UInt8))
     syntax_version = read(f, UInt8)
     modules = read_module_list(f, false)
@@ -4577,19 +4588,21 @@ function _parse_cache_header(f::IO, cachefile::AbstractString)
     l = read(f, UInt32)
     clone_targets = read(f, l)
     # the source text follows the payload
-    pos = position(f)
-    h = read!(seekstart(f), Ref{JIHeader}())[]
-    srctextpos = Int64(h.payload_start + h.payload_size)
-    seek(f, pos)
+    if header === nothing
+        pos = position(f)
+        header = read!(seekstart(f), Ref{JIHeader}())[]
+        seek(f, pos)
+    end
+    srctextpos = Int64(header.payload_start + header.payload_size)
 
-    srcfiles = srctext_files(f, srctextpos, includes)
+    srcfiles = srctext ? srctext_files(f, srctextpos, includes) : Set{String}()
 
     return modules, (includes, srcfiles, requires), required_modules, srctextpos, prefs_blob, clone_targets, flags, syntax_version
 end
 
-function parse_cache_header(f::IO, cachefile::AbstractString)
+function parse_cache_header(f::IO, cachefile::AbstractString, header::Union{Nothing, JIHeader}=nothing)
     modules, (includes, srcfiles, requires), required_modules,
-        srctextpos, prefs_blob, clone_targets, flags, syntax_version = _parse_cache_header(f, cachefile)
+        srctextpos, prefs_blob, clone_targets, flags, syntax_version = _parse_cache_header(f, cachefile, header)
 
     includes_srcfiles = CacheHeaderIncludes[]
     includes_depfiles = CacheHeaderIncludes[]
@@ -4778,7 +4791,12 @@ function srctext_files(f::IO, srctextpos::Int64, includes::Vector{CacheHeaderInc
         filename = String(read(f, filenamelen))
         len = read(f, UInt64)
         push!(files, filename)
-        seek(f, position(f) + len)
+        if f isa IOStream && load_header_once()
+            # stays in the buffer when the next entry is there, and needs no `position`
+            skip(f, Int64(len))
+        else
+            seek(f, position(f) + len)
+        end
     end
     return files
 end
@@ -5285,7 +5303,8 @@ end
         # the bundled stdlibs, with and without `--check-bounds=yes`), and which one
         # is tried first depends on file modification times, so rejecting the wrong
         # one should be cheap.
-        header_start = position(io)
+        once = load_header_once()
+        header_start = once ? 0 : position(io)
         actual_flags = CacheFlags(read(io, UInt8), read(io, UInt8))
         coverage_mismatch = !match_cache_coverage(requested_flags, actual_flags)
         current_request = coverage_mismatch && is_current_coverage_request(requested_flags)
@@ -5299,10 +5318,15 @@ end
             record_reason(reasons, :flags_mismatch)
             return true
         end
-        seek(io, header_start)
+        # go back over the flags; `seek` would drop the buffer, which holds the rest of the header
+        once ? skip(io, -2) : seek(io, header_start)
         # only the source checks below need the include paths resolved against the depots
-        parse_header = stalecheck || coverage_mismatch ? parse_cache_header : _parse_cache_header
-        modules, (includes, _, requires), required_modules, srctextpos, prefs_blob, clone_targets, _, syntax_version = parse_header(io, cachefile)
+        modules, (includes, _, requires), required_modules, srctextpos, prefs_blob, clone_targets, _, syntax_version =
+            if stalecheck || coverage_mismatch
+                parse_cache_header(io, cachefile, once ? header : nothing)
+            else
+                _parse_cache_header(io, cachefile, once ? header : nothing; srctext = !once)
+            end
         if isempty(modules)
             return true # ignore empty file
         end
