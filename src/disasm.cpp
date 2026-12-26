@@ -551,6 +551,7 @@ static void jl_dump_asm_internal(
         uintptr_t Fptr, size_t Fsize, uint64_t slide,
         object::SectionRef Section,
         DIContext *di_ctx,
+        jl_code_instance_t *ci,
         raw_ostream &rstream,
         const char* asm_variant,
         const char* debuginfo,
@@ -606,7 +607,12 @@ jl_value_t *jl_dump_fptr_asm_impl(uint64_t fptr, char emit_mc, const char* asm_v
     uint64_t slide = 0;
     uint64_t symsize = 0;
     llvm::DIContext *context = NULL;
-    if (!jl_DI_for_fptr(fptr, &symsize, &slide, &Section, &context)) {
+    // JIT code needs it to give the lines of its method (see jl_absolute_line)
+    jl_code_instance_t *ci = NULL;
+    if (jl_DI_for_fptr(fptr, &symsize, &slide, &Section, &context)) {
+        ci = jl_gdblookupci((void*)fptr);
+    }
+    else {
         if (!jl_dylib_DI_for_fptr(fptr, &Section, &slide, &context,
                     false, NULL, NULL, NULL, NULL, NULL)) {
             jl_printf(JL_STDERR, "WARNING: Unable to find function pointer\n");
@@ -626,15 +632,17 @@ jl_value_t *jl_dump_fptr_asm_impl(uint64_t fptr, char emit_mc, const char* asm_v
 
     // Dump assembly code
     jl_ptls_t ptls = jl_current_task->ptls;
+    JL_GC_PUSH1(&ci);
     int8_t gc_state = jl_gc_safe_enter(ptls);
     jl_dump_asm_internal(
             fptr, symsize, slide,
-            Section, context,
+            Section, context, ci,
             stream,
             asm_variant,
             debuginfo,
             binary);
     jl_gc_safe_leave(ptls, gc_state);
+    JL_GC_POP();
 
     return jl_pchar_to_string(stream.str().data(), stream.str().size());
 }
@@ -872,6 +880,7 @@ static void jl_dump_asm_internal(
         uintptr_t Fptr, size_t Fsize, uint64_t slide,
         object::SectionRef Section,
         DIContext *di_ctx,
+        jl_code_instance_t *ci,
         raw_ostream &rstream,
         const char* asm_variant,
         const char* debuginfo,
@@ -955,6 +964,10 @@ static void jl_dump_asm_internal(
     DILineInfoTable di_lineinfo;
     if (di_ctx)
         di_lineinfo = di_ctx->getLineInfoForAddressRange(makeAddress(Section, Fptr + slide), Fsize);
+    if (ci) {
+        for (auto &info : di_lineinfo)
+            jl_absolute_line(ci, false, info.second.FileName, info.second.Line);
+    }
     if (!di_lineinfo.empty()) {
         auto cur_addr = di_lineinfo[0].first;
         auto nlineinfo = di_lineinfo.size();
@@ -1037,6 +1050,10 @@ static void jl_dump_asm_internal(
                         DILineInfoSpecifier::FunctionNameKind::ShortName);
                     DIInliningInfo dbg = di_ctx->getInliningInfoForAddress(makeAddress(Section, Index + Fptr + slide), infoSpec);
                     if (dbg.getNumberOfFrames()) {
+                        if (ci) {
+                            DILineInfo *outer = dbg.getMutableFrame(dbg.getNumberOfFrames() - 1);
+                            jl_absolute_line(ci, false, outer->FileName, outer->Line);
+                        }
                         dbgctx.emit_lineinfo(buf, dbg);
                     }
                     else {

@@ -457,6 +457,8 @@ public:
     const jl_cgparams_t *params = &jl_default_cgparams;
     bool external_linkage = false;
     bool imaging_mode = true;
+    // Give the lines of a method relative to it (see jl_absolute_line)
+    bool relative_lines = false;
     // foreign calls linked natively, by ID (owner, k); others are looked up at runtime
     // (see Compiler.LinkPolicy)
     struct foreign_link_policy_t {
@@ -501,6 +503,9 @@ jl_code_info_t *jl_get_method_ir(jl_code_instance_t *ci) JL_CANSAFEPOINT;
 void emit_always_inline(jl_codegen_output_t &out,
                         unique_function<jl_code_info_t *(jl_code_instance_t *)> get_src) JL_CANSAFEPOINT;
 void emit_llvmcall_modules(jl_codegen_output_t &out) JL_NOTSAFEPOINT;
+
+extern bool jl_jit_relative_lines;
+void jl_absolute_line(jl_code_instance_t *ci, bool abspath, std::string &file, unsigned &line) JL_NOTSAFEPOINT;
 
 enum CompilationPolicy {
     Default = 0,

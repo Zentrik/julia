@@ -541,6 +541,72 @@ end
                       "JULIA_OBJCACHE" => "0"), String) == "nothing"
 end
 
+# Code that moves to other lines or to another directory finds its objects in the cache, and
+# whoever reads their line tables sees where the code is now.
+@testset "object cache reuse of code that moved" begin
+    mktempdir() do dir
+        source = """
+            macro check(x)
+                :(\$(esc(x)) > 3 && error("too large"))
+            end
+            @noinline moved_callee(x) = Base.inferencebarrier(x)::Int
+            @noinline function moved_caller(x)
+                y = moved_callee(x)
+                y += 1
+                @check y
+                return moved_callee(y)
+            end
+            """
+        # the locations in the line table, from the disassembler and from lookups
+        script = """
+            include(ARGS[1])
+            using InteractiveUtils
+            moved_caller(1)
+            ptr = Base.method_instance(moved_caller, (Int,)).cache.specptr
+            asm = sprint(io -> code_native(io, moved_caller, (Int,); debuginfo=:source, dump_module=false))
+            foreach(m -> println(m[1]), eachmatch(r"@ (\\S+:\\d+)", asm))
+            for i in 0:40
+                _, file, line = ccall(:jl_lookup_code_address, Any, (Ptr{Cvoid}, Cint), ptr + i, 0)[end]
+                println(file, ":", line)
+            end
+            # Exiting drops queued writes. The writer works in order, so all is stored
+            # once this entry is.
+            if ccall(:jl_objcache_kv_enabled, Cint, ()) != 0
+                ccall(:jl_objcache_kv_put, Cint, (Cstring, Ptr{UInt8}, Csize_t, Ptr{UInt8}, Csize_t),
+                      "moved-test", "key", 3, "value", 5)
+                timedwait(60; pollint=0.1) do
+                    ccall(:jl_objcache_kv_get, Any, (Cstring, Ptr{UInt8}, Csize_t),
+                          "moved-test", "key", 3) !== nothing
+                end
+            end
+            """
+        # Returns the lines of `path` that the script saw, and the cache's hits and lookups
+        function run_source(path, source)
+            mkpath(dirname(path))
+            write(path, source)
+            log = tempname(dir)
+            cmd = addenv(`$(Base.julia_cmd()) --startup-file=no --color=no -e $script $path`,
+                         "JULIA_OBJCACHE" => "1", "JULIA_OBJCACHE_PATH" => joinpath(dir, "cache"),
+                         "JULIA_OBJCACHE_LOG" => log)
+            locations = [rsplit(l, ':'; limit=2) for l in eachline(cmd)]
+            lookups = isfile(log) ? filter(startswith("lookup,"), readlines(log)) : String[]
+            return Set(parse(Int, line) for (file, line) in locations if file == path),
+                count(contains(",hit,"), lookups), length(lookups)
+        end
+        original, copied = joinpath(dir, "a", "source.jl"), joinpath(dir, "b", "source.jl")
+        lines, _, n = run_source(original, source)
+        @test issubset((6, 9), lines) && issubset(lines, (0, 2, 5:9...))
+        # builds with assertions and `-g2` give the lines as they are
+        reuses = n > 0 && Base.JLOptions().debug_level <= 1 &&
+            unsafe_load(cglobal(:jl_default_cgparams, Base.CodegenParams)).debug_info_inline_scopes == 0
+        for (path, source, shift) in ((original, "# a comment\n\n" * source, 2), (copied, source, 0))
+            moved_lines, hits, n = run_source(path, source)
+            @test moved_lines == Set(l == 0 ? 0 : l + shift for l in lines)
+            @test hits == n skip=!reuses
+        end
+    end
+end
+
 # Processes that open a cache at the same time all get to use it, and exit together.
 @testset "object-cache shared by processes" begin
     mktempdir() do dir

@@ -9464,18 +9464,66 @@ static jl_datatype_t *compute_va_type(jl_value_t *sig, size_t nreq) JL_CANSAFEPO
     return (jl_datatype_t*)typ;
 }
 
+static bool is_user_module(jl_module_t *mod) JL_NOTSAFEPOINT
+{
+    return !jl_is_submodule(mod, jl_base_module) && !jl_is_submodule(mod, jl_core_module);
+}
+
 // Code that is JIT-compiled can refer to the installed sources by absolute path.
 // Images keep the recorded paths, as they may be relocated or used on another machine.
 // Only Base and Core record paths relative to `base`; a relative name in user code
 // (e.g. from `include_string`) must not be resolved to an unrelated Base file.
+// Returns the directory and the name.
+static std::pair<std::string, std::string> jit_source_path(StringRef file, bool is_user_code) JL_NOTSAFEPOINT
+{
+    if (!is_user_code || sys::path::is_absolute(file)) {
+        auto resolved = resolve_source_path(file);
+        if (!resolved.first.empty())
+            return resolved;
+    }
+    return {".", file.str()};
+}
+
 static DIFile *get_difile(jl_codectx_t &ctx, DIBuilder &dbuilder, StringRef file, bool is_user_code)
 {
-    if (!ctx.emission_context.imaging_mode && (!is_user_code || sys::path::is_absolute(file))) {
-        auto [dir, name] = resolve_source_path(file);
-        if (!dir.empty())
-            return dbuilder.createFile(name, dir);
+    if (ctx.emission_context.imaging_mode)
+        return dbuilder.createFile(file, ".");
+    auto [dir, name] = jit_source_path(file, is_user_code);
+    return dbuilder.createFile(name, dir);
+}
+
+// JIT code names the file of its method JL_METHOD_FILE, and gives the lines in that file relative
+// to the line of the method. Its object, and the key of that in the object cache, then stay the
+// same when the source moves. Whoever reads the line table finds the CodeInstance of the code
+// and gets the file and line back with `jl_absolute_line`. Line 0 (unknown) is kept.
+#define JL_METHOD_FILE "<julia method>"
+static constexpr unsigned method_line_bias = 1u << 30; // lines can be before that of the method
+bool jl_jit_relative_lines = false;
+
+static unsigned relative_line(int line, int method_line) JL_NOTSAFEPOINT
+{
+    return line == 0 ? 0 : line - method_line + method_line_bias;
+}
+
+void jl_absolute_line(jl_code_instance_t *ci, bool abspath, std::string &file, unsigned &line)
+{
+    if (ci == NULL || !StringRef(file).ends_with(JL_METHOD_FILE))
+        return;
+    jl_method_t *m = jl_get_ci_mi(ci)->def.method;
+    assert(jl_is_method(m));
+    if (line != 0)
+        line = line - method_line_bias + m->line;
+    file = jl_symbol_name(m->file);
+    if (file.empty())
+        file = "<missing>";
+    if (abspath) {
+        auto [dir, name] = jit_source_path(file, is_user_module(m->module));
+        SmallString<256> path;
+        if (!sys::path::is_absolute(name))
+            path = dir;
+        sys::path::append(path, name);
+        file = std::string(path);
     }
-    return dbuilder.createFile(file, ".");
 }
 
 // Compile to LLVM IR, using a specialized signature if applicable.
@@ -9845,11 +9893,7 @@ static jl_llvm_functions_t
 
     ctx.f = f;
 
-    auto in_user_mod = [] (jl_module_t *mod) {
-        return (!jl_is_submodule(mod, jl_base_module) &&
-                !jl_is_submodule(mod, jl_core_module));
-    };
-    bool mod_is_user_mod = in_user_mod(ctx.module);
+    bool mod_is_user_mod = is_user_module(ctx.module);
 
     // Step 4b. determine debug info signature and other type info for locals
     DICompileUnit::DebugEmissionKind emissionKind = (DICompileUnit::DebugEmissionKind) ctx.params->debug_info_kind;
@@ -9862,8 +9906,13 @@ static jl_llvm_functions_t
     DIFile *topfile = NULL;
     DISubprogram *SP = NULL;
     DebugLoc noDbg, topdebugloc;
+    // Inline scopes and the variables of `-g2` name lines of their own.
+    const bool relative_lines = out.relative_lines && !ctx.params->debug_info_inline_scopes &&
+        ctx.params->debug_info_level <= 1 && jl_is_method(ctx.linfo->def.method);
     if (debug_enabled) {
-        topfile = get_difile(ctx, dbuilder, ctx.file, mod_is_user_mod);
+        topfile = relative_lines ? dbuilder.createFile(JL_METHOD_FILE, ".") :
+            get_difile(ctx, dbuilder, ctx.file, mod_is_user_mod);
+        unsigned topline = relative_lines ? relative_line(toplineno, toplineno) : toplineno;
         DISubroutineType *subrty;
         if (ctx.emission_context.params->debug_info_level <= 1)
             subrty = debugcache.jl_di_func_null_sig;
@@ -9875,16 +9924,16 @@ static jl_llvm_functions_t
                                      ,dbgFuncName      // Name
                                      ,f->getName()     // LinkageName
                                      ,topfile          // File
-                                     ,toplineno        // LineNo
+                                     ,topline          // LineNo
                                      ,subrty           // Ty
-                                     ,toplineno        // ScopeLine
+                                     ,topline          // ScopeLine
                                      ,DINode::FlagZero // Flags
                                      ,DISubprogram::SPFlagDefinition | DISubprogram::SPFlagOptimized // SPFlags
                                      ,nullptr          // Template Parameters
                                      ,nullptr          // Template Declaration
                                      ,nullptr          // ThrownTypes
                                      );
-        topdebugloc = DILocation::get(ctx.builder.getContext(), toplineno, 0, SP, NULL);
+        topdebugloc = DILocation::get(ctx.builder.getContext(), topline, 0, SP, NULL);
         f->setSubprogram(SP);
         if (ctx.emission_context.params->debug_info_level >= 2) {
             const bool AlwaysPreserve = true;
@@ -10351,7 +10400,7 @@ static jl_llvm_functions_t
             return mod_is_user_mod && jl_isabspath(file.data());
         if (modu == ctx.module)
             return mod_is_user_mod;
-        return in_user_mod(modu);
+        return is_user_module(modu);
     };
     struct DebugLineTable {
         DebugLoc loc;
@@ -10422,7 +10471,9 @@ static jl_llvm_functions_t
                             if (info.file != ctx.file)
                                 scope = dbuilder.createLexicalBlockFile(SP, get_difile(ctx, dbuilder, info.file, info.is_user_code));
                             unsigned col = outerpc <= UINT16_MAX ? (unsigned)outerpc : 0;
-                            info.loc = DILocation::get(ctx.builder.getContext(), info.line, col, scope, NULL);
+                            unsigned line = relative_lines && info.file == ctx.file ?
+                                relative_line(info.line, toplineno) : info.line;
+                            info.loc = DILocation::get(ctx.builder.getContext(), line, col, scope, NULL);
                         }
                         else {
                             info.loc = new_lineinfo.front().loc;
@@ -11378,6 +11429,7 @@ void emit_always_inline(jl_codegen_output_t &out,
     // map after emitting everything necessary for inlining.
     auto orig_ci_funcs = out.ci_funcs;
     bool safepoint_on_entry = out.safepoint_on_entry;
+    bool relative_lines = out.relative_lines;
     while (true) {
         for (auto &[call, target] : out.call_targets) {
             auto [ci, api] = call;
@@ -11387,12 +11439,15 @@ void emit_always_inline(jl_codegen_output_t &out,
         if (queue.empty()) {
             out.ci_funcs = std::move(orig_ci_funcs);
             out.safepoint_on_entry = safepoint_on_entry;
+            out.relative_lines = relative_lines;
             return;
         }
 
         jl_code_info_t *src = nullptr;
         // codegen may contain safepoints (such as jl_subtype calls)
         out.safepoint_on_entry = false;
+        // nor would anyone find the CodeInstance of a copy that is here for inlining only
+        out.relative_lines = false;
         JL_GC_PUSH1(&src);
         for (auto &[ci, api] : queue) {
             // Emitting code may insert into call_targets and invalidate
@@ -11861,6 +11916,8 @@ extern "C" void jl_init_llvm(void)
     }
 #endif
 #endif
+    // those read the line tables without knowing the CodeInstances
+    jl_jit_relative_lines = !jit_listener;
     if (jit_listener && !jl_generating_output())
         jl_default_cgparams.debug_info_inline_scopes = 1;
 
