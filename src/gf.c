@@ -4419,7 +4419,7 @@ static int jl_should_interpret_macro(jl_method_t *def, jl_method_instance_t *uns
         return 0;
     if (def->source == NULL || def->source == jl_nothing)
         return 0;
-    // an explicit `--compile` or `@compiler_options compile` setting takes precedence,
+    // `--compile=no|all|min` and any `@compiler_options compile` setting take precedence,
     // and the interpreter does not attribute allocations to lines
     if (jl_options.compile_enabled != JL_OPTIONS_COMPILE_DEFAULT ||
         jl_get_module_compile(def->module) != -1 ||
