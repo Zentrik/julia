@@ -380,6 +380,13 @@ STATIC_INLINE void gc_setmark_buf(jl_ptls_t ptls, void *o, uint8_t mark_mode, si
     }
 }
 
+// Extra heap growth that is allowed while packages are being loaded (see
+// `jl_gc_set_load_allowance`): the amount asked for, and the part of it that
+// `gc_heap_stats.heap_target` currently includes. Keeping it in the target leaves
+// `maybe_collect` as it is.
+static uint64_t gc_load_allowance = 0;
+static uint64_t gc_load_allowance_applied = 0;
+
 STATIC_INLINE void maybe_collect(jl_ptls_t ptls) JL_CANSAFEPOINT
 {
     if (jl_atomic_load_relaxed(&gc_heap_stats.heap_size) >= jl_atomic_load_relaxed(&gc_heap_stats.heap_target) || (GC_DEBUG_ENV_ENABLED && jl_gc_debug_check_other())) {
@@ -4016,6 +4023,14 @@ static int _jl_gc_collect(jl_ptls_t ptls, jl_gc_collection_t collection) JL_NOTS
             target_heap = default_collect_interval;
             reason = " min heap";
         }
+        // a load in progress keeps its allowance, as far as the memory limit permits
+        uint64_t allowance = gc_load_allowance;
+        if (target_heap >= user_max)
+            allowance = 0;
+        else if (allowance > user_max - target_heap)
+            allowance = user_max - target_heap;
+        gc_load_allowance_applied = allowance;
+        target_heap += allowance;
         jl_atomic_store_relaxed(&gc_heap_stats.heap_target, target_heap);
     }
     else {
@@ -5013,6 +5028,32 @@ JL_DLLEXPORT int jl_gc_enable_auto_full_collection(int on)
 JL_DLLEXPORT int jl_gc_auto_full_collection_is_enabled(void)
 {
     return !gc_disable_auto_full_sweep;
+}
+
+// Let the heap grow `allowance` bytes beyond the target of the heuristics until this is
+// called again with 0, which ends the allowance and collects if the heap is over its target
+// by then. Package loading uses it: most of what a load allocates stays reachable, so
+// collections during a load mark a lot and free little. The caller serializes the calls
+// (package loading holds its lock); there is no safepoint before `maybe_collect`, so no
+// collection runs between the updates.
+JL_DLLEXPORT void jl_gc_set_load_allowance(uint64_t allowance)
+{
+    jl_ptls_t ptls = jl_current_task->ptls;
+    if (jl_options.heap_target_increment != 0 || jl_options.hard_heap_limit != 0)
+        allowance = 0; // the user bounds the growth of the heap
+    uint64_t target = jl_atomic_load_relaxed(&gc_heap_stats.heap_target) - gc_load_allowance_applied;
+    uint64_t user_max = max_total_memory * 0.8;
+    uint64_t applied = allowance;
+    if (target >= user_max)
+        applied = 0;
+    else if (applied > user_max - target)
+        applied = user_max - target;
+    int ending = allowance < gc_load_allowance;
+    gc_load_allowance = allowance;
+    gc_load_allowance_applied = applied;
+    jl_atomic_store_relaxed(&gc_heap_stats.heap_target, target + applied);
+    if (ending)
+        maybe_collect(ptls);
 }
 
 #ifdef __cplusplus
