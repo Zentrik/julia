@@ -4347,17 +4347,18 @@ void export_jl_sysimg_globals(void)
 void export_jl_sysimg_globals(void)
 {
     // Use jl_dlsym to reference "jl_"#name from the jl_libjulia_handle instead
-    // of directly making a symbol from it which will have problems with cpp
+    // of directly making a symbol from it which will have problems with cpp.
+    // libjulia defines all of these, so skip the slow check for that (search_deps = 1).
 #define XX(name, type) do { \
         type *ptr; \
-        jl_dlsym(jl_libjulia_handle, "jl_" #name, (void**)&ptr, 1, 0); \
+        jl_dlsym(jl_libjulia_handle, "jl_" #name, (void**)&ptr, 1, 1); \
         *ptr = jl_##name; \
     } while (0);
     JL_EXPORTED_DATA_POINTERS(XX)
 #undef XX
 #define YY(name, type) do { \
         type *ptr; \
-        jl_dlsym(jl_libjulia_handle, "jl_" #name, (void**)&ptr, 1, 0); \
+        jl_dlsym(jl_libjulia_handle, "jl_" #name, (void**)&ptr, 1, 1); \
         *ptr = jl_##name; \
     } while (0);
     JL_CONST_GLOBAL_VARS(YY)
