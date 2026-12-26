@@ -299,6 +299,14 @@ let code = """
     @test occursin("InterpreterIP in top-level CodeInfo for Main.A", bt_str)
 end
 
+# A top-level loop is compiled, unless it evaluates code with `@eval`
+module EvalLoop
+interpreted() = any(ip -> ip isa Base.InterpreterIP && ip.mod === @__MODULE__, backtrace())
+end
+@test include_string(EvalLoop, "for i in 1:2; global plain = interpreted(); end; plain") === false
+@test include_string(EvalLoop, "for i in 1:2; @eval f() = \$i; global evals = interpreted(); end; evals") === true
+@test EvalLoop.f() == 2
+
 # Interpreted method and generated function frames show their method
 module InterpFrames
 Base.Experimental.@compiler_options compile=min infer=false

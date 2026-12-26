@@ -377,6 +377,15 @@ JL_DLLEXPORT jl_module_t *jl_base_relative_to(jl_module_t *m)
     return jl_top_module;
 }
 
+// The function that JuliaLowering's `@eval` expands to a call of. Lowering puts the function
+// itself into the code, and passes it the quoted code as a `SyntaxTree`.
+static int is_at_eval_hook(jl_value_t *f) JL_NOTSAFEPOINT
+{
+    jl_typename_t *tn = ((jl_datatype_t*)jl_typeof(f))->name;
+    return strcmp(jl_symbol_name(tn->singletonname), "at_eval_hook") == 0 &&
+           strcmp(jl_symbol_name(tn->module->name), "JuliaLowering") == 0;
+}
+
 static void expr_attributes(jl_value_t *v, jl_array_t *body, int *has_ccall, int *has_defs, int *needs_resolve) JL_CANSAFEPOINT
 {
     if (!jl_is_expr(v))
@@ -427,6 +436,10 @@ static void expr_attributes(jl_value_t *v, jl_array_t *body, int *has_ccall, int
         }
         else if (jl_is_quotenode(f)) {
             called = jl_quotenode_value(f);
+        }
+        else if (is_at_eval_hook(f)) {
+            // JuliaLowering's `@eval` leaves no `copyast` to detect, unlike flisp's (see above)
+            *has_defs = 1;
         }
         if (called != NULL) {
             if (jl_is_intrinsic(called) && jl_unbox_int32(called) == (int)llvmcall) {
