@@ -100,8 +100,6 @@ precompile(Tuple{typeof(Base.HashArrayMappedTries.next), Base.HashArrayMappedTri
 
 # The system image has inferred but not compiled these, since every caller there inlines them. A package
 # image does not store code for them then, so the workload in REPL's precompile.jl cannot cover them.
-precompile(Tuple{typeof(Base.mapfoldl_impl), typeof(Base.identity), typeof(Base.merge), Base._InitialValue, Array{StyledStrings.Face, 1}})
-precompile(Tuple{typeof(StyledStrings._mergedface), StyledStrings.Face})
 precompile(Tuple{typeof(Base.print), Base.IOContext{Base.TTY}, String})
 precompile(Tuple{typeof(Base.println), Base.IOContext{Base.TTY}})
 precompile(Tuple{typeof(Base.getindex), Base.RefValue{Any}})
