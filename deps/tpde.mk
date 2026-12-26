@@ -5,12 +5,9 @@
 # the clang that `install-clang` provides serves as both.
 include $(SRCDIR)/tpde.version
 
-ifeq ($(ARCH),x86_64)
-TPDE_TARGET := x86_64
-else ifeq ($(ARCH),aarch64)
-TPDE_TARGET := aarch64
-else
-$(error USE_TPDE=1 is only supported on x86_64 and aarch64)
+# tpde-swiftcc.patch, which nearly all of Julia's functions need, only covers x86-64
+ifneq ($(OS)-$(ARCH),Linux-x86_64)
+$(error USE_TPDE=1 is only supported on x86_64 Linux)
 endif
 
 TPDE_SRCDIR := $(SRCCACHE)/tpde-$(TPDE_SHA1)
@@ -23,7 +20,7 @@ TPDE_CMAKE_OPTS := -DCMAKE_BUILD_TYPE=Release
 TPDE_CMAKE_OPTS += -DCMAKE_C_COMPILER="$(TPDE_CC)" -DCMAKE_CXX_COMPILER="$(TPDE_CXX)"
 TPDE_CMAKE_OPTS += -DCMAKE_PROGRAM_PATH="$(TPDE_CLANG_DIR)"
 TPDE_CMAKE_OPTS += -DLLVM_DIR="$(build_libdir)/cmake/llvm"
-TPDE_CMAKE_OPTS += -DTPDE_TARGETS=$(TPDE_TARGET)
+TPDE_CMAKE_OPTS += -DTPDE_TARGETS=x86_64
 TPDE_CMAKE_OPTS += -DTPDE_INCLUDE_TESTS=OFF -DTPDE_LOGGING=OFF -DTPDE_ENABLE_LLVM_PLUGIN=OFF
 
 # The repository's submodules are needed, so this is a git checkout rather than a tarball.
