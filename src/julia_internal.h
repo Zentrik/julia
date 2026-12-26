@@ -958,6 +958,9 @@ void jl_exit_with_parent(pid_t parent) JL_NOTSAFEPOINT;
 void jl_install_thread_signal_handler(jl_ptls_t ptls) JL_NOTSAFEPOINT;
 JL_DLLEXPORT void jl_wakeup_thread_from_foreign(int16_t tid) JL_NOTSAFEPOINT;
 JL_DLLEXPORT void jl_membarrier(void) JL_NOTSAFEPOINT;
+#if !defined(_OS_WINDOWS_) && !defined(_OS_DARWIN_)
+void jl_init_membarrier(void) JL_NOTSAFEPOINT;
+#endif
 extern _Atomic(int) jl_sigint_dispatch_pending;
 extern _Atomic(int) jl_exit_thread0_pending;
 #ifndef _OS_WINDOWS_

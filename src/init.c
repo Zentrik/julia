@@ -743,6 +743,9 @@ JL_DLLEXPORT void jl_init_(jl_image_buf_t sysimage)
     init_global_mutexes();
     jl_precompile_toplevel_module = NULL;
     ios_set_io_wait_func = jl_set_io_wait;
+#if !defined(_OS_WINDOWS_) && !defined(_OS_DARWIN_)
+    jl_init_membarrier(); // before the first thread starts
+#endif
     jl_io_loop = uv_default_loop(); // this loop will handle internal events (spawning process etc.),
                                     // best to call this first, since it also initializes libuv
     jl_init_uv();

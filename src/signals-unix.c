@@ -1902,7 +1902,9 @@ enum membarrier_cmd {
 #  endif
 #endif
 
-static enum membarrier_implementation jl_init_membarrier(void) JL_NOTSAFEPOINT {
+// Called before the first thread starts: Linux registers a process that has a single
+// thread at once, but waits for an RCU grace period (about 20 ms) if there are more.
+void jl_init_membarrier(void) JL_NOTSAFEPOINT {
 #ifdef HAVE_MEMBARRIER_SYSCALL
     int ret = membarrier(MEMBARRIER_CMD_QUERY, 0, 0);
     int needed = MEMBARRIER_CMD_PRIVATE_EXPEDITED | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED;
@@ -1911,7 +1913,7 @@ static enum membarrier_implementation jl_init_membarrier(void) JL_NOTSAFEPOINT {
         if (membarrier(MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0) == 0) {
             // working
             jl_atomic_store_relaxed(&membarrier_impl, MEMBARRIER_IMPLEMENTATION_SYS_MEMBARRIER);
-            return MEMBARRIER_IMPLEMENTATION_SYS_MEMBARRIER;
+            return;
         }
     }
 #endif
@@ -1919,20 +1921,15 @@ static enum membarrier_implementation jl_init_membarrier(void) JL_NOTSAFEPOINT {
 #if !defined(_CPU_AARCH64_) && !defined(_CPU_ARM_) && !defined(_CPU_RISCV64_)
     if (jl_init_mprotect_membarrier()) {
         jl_atomic_store_relaxed(&membarrier_impl, MEMBARRIER_IMPLEMENTATION_MPROTECT);
-        return MEMBARRIER_IMPLEMENTATION_MPROTECT;
+        return;
     }
 #endif
     // Fall back to thread suspension (sound but slow)
     jl_atomic_store_relaxed(&membarrier_impl, MEMBARRIER_IMPLEMENTATION_THREAD_SUSPEND);
-    return MEMBARRIER_IMPLEMENTATION_THREAD_SUSPEND;
 }
 
 JL_DLLEXPORT void jl_membarrier(void) JL_NOTSAFEPOINT {
-    enum membarrier_implementation impl = jl_atomic_load_relaxed(&membarrier_impl);
-    if (impl == MEMBARRIER_IMPLEMENTATION_UNKNOWN) {
-        impl = jl_init_membarrier();
-    }
-    switch (impl) {
+    switch (jl_atomic_load_relaxed(&membarrier_impl)) {
 #ifdef HAVE_MEMBARRIER_SYSCALL
     case MEMBARRIER_IMPLEMENTATION_SYS_MEMBARRIER: {
         int ret = membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0);
