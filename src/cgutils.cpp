@@ -638,7 +638,7 @@ static Constant *julia_pgv(jl_codegen_output_t &params, Module *M, const char *c
     StringRef localname;
     std::string gvname;
     if (!gv) {
-        gvname = params.make_name(cname);
+        gvname = params.make_name(cname, params.name_key((jl_value_t*)addr));
         localname = StringRef(gvname);
     }
     else {

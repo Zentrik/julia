@@ -386,16 +386,29 @@ private:
     Module &M;
 
     jl_name_counter_t names;
+    // For `stable_names`: the names given so far, and the function being emitted with how many
+    // values without a key of their own it was the first to refer to
+    StringSet<> used_names;
+    uint32_t function_key = 0;
+    uint32_t function_values = 0;
 
 public:
     LLVMContext &get_context() JL_NOTSAFEPOINT { return M.getContext(); }
     Module &get_module() JL_NOTSAFEPOINT { return M; }
 
     StringRef strip_linux(StringRef name) JL_NOTSAFEPOINT;
-    std::string make_name(jl_symbol_prefix_t type, jl_invoke_api_t api,
-                          StringRef orig_name) JL_NOTSAFEPOINT;
-    std::string make_name(StringRef prefix, StringRef orig_name) JL_NOTSAFEPOINT;
-    std::string make_name(StringRef orig_name) JL_NOTSAFEPOINT;
+    // Number a name. The number is `key` if there is one and it is free (see `stable_names`),
+    // and counts the uses of the name otherwise.
+    std::string make_name(jl_symbol_prefix_t type, jl_invoke_api_t api, StringRef orig_name,
+                          std::optional<uint32_t> key) JL_NOTSAFEPOINT;
+    std::string make_name(StringRef prefix, StringRef orig_name,
+                          std::optional<uint32_t> key = std::nullopt) JL_NOTSAFEPOINT;
+    std::string make_name(StringRef orig_name,
+                          std::optional<uint32_t> key = std::nullopt) JL_NOTSAFEPOINT;
+    // The keys of what a name stands for, or nothing without `stable_names`
+    std::optional<uint32_t> name_key(jl_value_t *v) JL_NOTSAFEPOINT;
+    std::optional<uint32_t> name_key(Constant *val) JL_NOTSAFEPOINT;
+    void begin_function(jl_method_instance_t *mi) JL_NOTSAFEPOINT;
 
     StringRef get_call_target(jl_code_instance_t *ci, bool specsig, bool always_inline) JL_CANSAFEPOINT;
 
@@ -457,6 +470,10 @@ public:
     const jl_cgparams_t *params = &jl_default_cgparams;
     bool external_linkage = false;
     bool imaging_mode = true;
+    // Number names by a hash of what they stand for, so that the names in the code of a
+    // function stay the same when other code of the image changes. Otherwise, they are
+    // numbered in the order that they are made in.
+    bool stable_names = false;
     // foreign calls linked natively, by ID (owner, k); others are looked up at runtime
     // (see Compiler.LinkPolicy)
     struct foreign_link_policy_t {

@@ -7,6 +7,7 @@
 #include <string>
 
 #include "llvm/IR/Mangler.h"
+#include <llvm/Support/xxhash.h>
 #include <llvm/ADT/BitmaskEnum.h>
 #include <llvm/ADT/Statistic.h>
 #include <llvm/ADT/StringMap.h>
@@ -209,9 +210,9 @@ StringRef jl_codegen_output_t::strip_linux(StringRef name)
 }
 
 std::string jl_codegen_output_t::make_name(jl_symbol_prefix_t type, jl_invoke_api_t api,
-                                           StringRef orig_name)
+                                           StringRef orig_name, std::optional<uint32_t> key)
 {
-    return make_name(jl_symbol_prefix(type, api), orig_name);
+    return make_name(jl_symbol_prefix(type, api), orig_name, key);
 }
 
 static std::atomic<size_t> global_name_counter;
@@ -227,18 +228,75 @@ static std::string make_name_unique(Ts... args) JL_NOTSAFEPOINT
     return name;
 }
 
-std::string jl_codegen_output_t::make_name(StringRef prefix, StringRef orig_name)
+std::string jl_codegen_output_t::make_name(StringRef prefix, StringRef orig_name,
+                                           std::optional<uint32_t> key)
 {
-    if (params->unique_names)
-        return make_name_unique(prefix, strip_linux(orig_name), "_");
-    return names(prefix, strip_linux(orig_name), "_");
+    return make_name((prefix + strip_linux(orig_name) + "_").str(), key);
 }
 
-std::string jl_codegen_output_t::make_name(StringRef orig_name)
+std::string jl_codegen_output_t::make_name(StringRef orig_name, std::optional<uint32_t> key)
 {
+    orig_name = strip_linux(orig_name);
     if (params->unique_names)
-        return make_name_unique(strip_linux(orig_name));
-    return names(strip_linux(orig_name));
+        return make_name_unique(orig_name);
+    if (!stable_names)
+        return names(orig_name);
+    std::string name;
+    do {
+        name = key ? (orig_name + Twine((*key)++)).str() : names(orig_name);
+    } while (!used_names.insert(name).second);
+    return name;
+}
+
+// Whether a value prints the same in every process, and as its contents
+static bool prints_stably(jl_value_t *v) JL_NOTSAFEPOINT
+{
+    if (jl_is_type(v) || jl_is_typevar(v) || jl_is_symbol(v) || jl_is_string(v) ||
+        jl_is_module(v) || jl_is_method(v) || jl_is_method_instance(v) ||
+        jl_is_globalref(v) || jl_is_binding(v))
+        return true;
+    // numbers, but not pointers or structs that could hold one
+    jl_datatype_t *t = (jl_datatype_t*)jl_typeof(v);
+    return jl_is_primitivetype((jl_value_t*)t) && !jl_is_cpointer_type((jl_value_t*)t);
+}
+
+std::optional<uint32_t> jl_codegen_output_t::name_key(jl_value_t *v)
+{
+    if (!stable_names)
+        return std::nullopt;
+    if (jl_is_code_instance(v))
+        v = (jl_value_t*)jl_get_ci_mi((jl_code_instance_t*)v);
+    else if (jl_is_datatype_singleton((jl_datatype_t*)jl_typeof(v)))
+        v = jl_typeof(v); // some of these print an address
+    if (!prints_stably(v)) {
+        // by its place in the function that uses it first
+        uint32_t place[] = {function_key, function_values++};
+        return (uint32_t)xxh3_64bits(ArrayRef((const uint8_t*)place, sizeof(place)));
+    }
+    ios_t s;
+    ios_mem(&s, 0);
+    jl_static_show((JL_STREAM*)&s, v);
+    uint32_t key = (uint32_t)xxh3_64bits(ArrayRef((const uint8_t*)s.buf, (size_t)s.size));
+    ios_close(&s);
+    return key;
+}
+
+std::optional<uint32_t> jl_codegen_output_t::name_key(Constant *val)
+{
+    if (!stable_names)
+        return std::nullopt;
+    std::string s;
+    raw_string_ostream os(s);
+    val->print(os);
+    return (uint32_t)xxh3_64bits(s);
+}
+
+void jl_codegen_output_t::begin_function(jl_method_instance_t *mi)
+{
+    if (!stable_names)
+        return;
+    function_key = *name_key((jl_value_t*)mi);
+    function_values = 0;
 }
 
 // TODO: Don't repeat so much work in this and `emit_call_specfun_other`
@@ -254,7 +312,7 @@ StringRef jl_codegen_output_t::get_call_target(jl_code_instance_t *ci, bool spec
         return it->second.decl->getName();
     }
     std::string protoname = make_name(JL_SYMBOL_SPECPTR_PROTO, api,
-                                      name_from_method_instance(jl_get_ci_mi(ci)));
+                                      name_from_method_instance(jl_get_ci_mi(ci)), name_key((jl_value_t*)ci));
     jl_codegen_call_target_t &target = call_targets[{ci, api}];
     target.external_linkage = !always_inline;
     target.private_linkage = always_inline;

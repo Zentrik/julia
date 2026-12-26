@@ -2701,6 +2701,49 @@ precompile_test_harness("Test flags") do load_path
     end
 end
 
+precompile_test_harness("Names in image code do not depend on other code") do load_path
+    # The names that each function refers to, by the name of the function
+    function references(extra)
+        write(joinpath(load_path, "StableNames.jl"),
+              """
+              module StableNames
+              const cache = Dict{Symbol,Any}()
+              @noinline f(x) = string(x, :a, "b", 1.5)
+              @noinline g(x) = (cache[:g] = Any[x, 0x01]; f(x) * f(1))
+              precompile(g, (Int,))
+              precompile(g, (Float64,))
+              $extra
+              end
+              """)
+        asm = joinpath(load_path, "asm")
+        Base.compilecache(Base.PkgId("StableNames"); flags=`--output-asm $asm`)
+        refs = Dict{String,Set{String}}()
+        current = nothing
+        for line in eachline(asm)
+            label = match(r"^\"?(_?(?:julia|jfptr|japi1)_\S+?)\"?:", line)
+            if label !== nothing
+                current = refs[label[1]] = Set{String}()
+            elseif contains(line, "Lfunc_end")
+                current = nothing
+            elseif current !== nothing && !contains(line, r"^\s*\.(file|loc)\s") # has paths
+                for m in eachmatch(r"[^\s\",()\[\]@]*[_#]\d+", line)
+                    occursin(r"^\.?L[A-Z]", m.match) || push!(current, m.match) # local labels
+                end
+            end
+        end
+        return refs
+    end
+    before = references("")
+    after = references("""
+        @noinline new(x) = (cache[:new] = Any[x, "new", 2.5]; f(x) * f(0x02))
+        precompile(new, (Int,))
+        precompile(f, (Int8,))
+        """)
+    @test any(contains("julia_g_"), keys(before))
+    @test length(after) > length(before)
+    @test all(((name, refs),) -> get(after, name, nothing) == refs, before)
+end
+
 if Base.get_bool_env("CI", false) && (Sys.ARCH === :x86_64 || Sys.ARCH === :aarch64)
     @testset "Multiversioning" begin # This test isn't the most robust because it relies on being in CI,
         pkg = Base.identify_package("Test")  # but we need better target reflection to make a better one.
