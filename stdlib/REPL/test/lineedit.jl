@@ -1263,6 +1263,25 @@ end
     out = String(take!(term.out_stream))
     @test occursin("\e[41m", out)
     @test endswith(first(out, findlast('>', out)), "\e[0K\e[1m\e[1mtest>") # the last redraw restored the prefix
+
+    # a redraw during the blink, as for a key press, ends the blink instead of waiting for it
+    @eval Base is_interactive = true
+    try
+        LineEdit.beep(s, 30.0, 30.0, 30.0; colors=["\e[41m"], use_current=true)
+        yield() # let it start
+        @test prompt.prompt_prefix == "\e[41m"
+        @test s.beep_timer isa Timer
+        @test (@elapsed LineEdit.refresh_line(s)) < 15
+    finally
+        @eval Base is_interactive = $old
+    end
+    @test s.beeping <= 0.0
+    @test s.beep_timer === nothing
+    @test prompt.prompt_prefix == "\e[1m"
+    @test trylock(s.refresh_lock) # the blinking task is done
+    unlock(s.refresh_lock)
+    out = String(take!(term.out_stream))
+    @test endswith(first(out, findlast('>', out)), "\e[0K\e[1m\e[1mtest>")
 end
 
 @testset "Hints at the terminal edge" begin
