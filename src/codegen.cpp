@@ -9478,6 +9478,129 @@ static DIFile *get_difile(jl_codectx_t &ctx, DIBuilder &dbuilder, StringRef file
     return dbuilder.createFile(file, ".");
 }
 
+// The line table of method code that the JIT compiles can number the lines of the
+// method instead of naming them (`stmt_lines` in `emit_function`), so that the module,
+// and with it the key of its object in the cache, stays the same when the source moves
+// to other lines or to another directory. A reader of such a table knows the
+// CodeInstance and gets the names back from its debuginfo with `jl_stmt_line_source`.
+// - A file is "<julia statements>" for the file of the method, and that name followed
+//   by the index of a statement for the file of the outermost frame of that statement.
+// - A line is 0 for line 0, 1 for the line of the method, and for any other line 1 + the
+//   index of a statement that has this line in its outermost frame.
+// Equal lines get equal numbers, and only line 0 gets the number 0, so LLVM merges
+// and drops locations exactly as it does with the lines themselves.
+bool jl_jit_stmt_lines = false;
+
+// The file and line of the outermost frame of statement `pc`, as `update_lineinfo` in
+// `emit_function` finds them, and `func`, the code that this frame belongs to.
+static bool stmt_outer_frame(jl_debuginfo_t *debuginfo, size_t pc, jl_value_t *&func,
+                             StringRef &file, ssize_t &line) JL_NOTSAFEPOINT
+{
+    struct jl_codeloc_t lineidx;
+    while (1) {
+        if (!jl_is_symbol(debuginfo->def))
+            func = debuginfo->def;
+        lineidx = jl_uncompress1_codeloc(debuginfo, pc);
+        if (lineidx.loc < 0 || (lineidx.loc == 0 && lineidx.to == 0))
+            return false;
+        if (pc == 0 || !jl_is_debuginfo(debuginfo->linetable))
+            break;
+        debuginfo = (jl_debuginfo_t*)debuginfo->linetable;
+        pc = lineidx.loc;
+    }
+    file = jl_cdi_file(debuginfo);
+    line = lineidx.loc;
+    if (pc > 0 && jl_is_string(debuginfo->linetable))
+        line = std::max(0, jl_cdi_firstxy(debuginfo, pc).first);
+    if (file.empty())
+        file = "<missing>";
+    return true;
+}
+
+// Replace the file name and line that were read from a line table of `ci` which numbers
+// its lines by what a table that names them holds there. `abspath` says that the name
+// was read together with its directory. Returns false, and changes nothing, if `file`
+// is not a name that such a table uses.
+bool jl_stmt_line_source(jl_code_instance_t *ci, unsigned stmt_line, bool abspath,
+                         std::string &file, unsigned &line)
+{
+    if (!jl_jit_stmt_lines || ci == NULL)
+        return false;
+    StringRef marker = file;
+    if (abspath)
+        marker.consume_front("./");
+    size_t file_pc = 0;
+    if (!marker.consume_front(JL_STMT_LINES_FILE) ||
+        (!marker.empty() && marker.getAsInteger(10, file_pc)))
+        return false;
+    jl_method_instance_t *mi = jl_get_ci_mi(ci);
+    jl_debuginfo_t *debuginfo = jl_atomic_load_relaxed(&ci->debuginfo);
+    if (!jl_is_method(mi->def.method) || debuginfo == NULL)
+        return false;
+    jl_method_t *m = mi->def.method;
+    auto in_user_mod = [] (jl_module_t *mod) JL_NOTSAFEPOINT {
+        return (!jl_is_submodule(mod, jl_base_module) &&
+                !jl_is_submodule(mod, jl_core_module));
+    };
+    bool is_user_code = in_user_mod(m->module);
+    StringRef srcfile = jl_symbol_name(m->file);
+    if (srcfile.empty())
+        srcfile = "<missing>";
+    ssize_t srcline = stmt_line == 1 ? m->line : 0;
+    jl_value_t *func = (jl_value_t*)mi;
+    if (stmt_line > 1) {
+        StringRef linefile;
+        if (!stmt_outer_frame(debuginfo, stmt_line - 1, func, linefile, srcline))
+            return false;
+    }
+    if (file_pc != 0) {
+        ssize_t fileline;
+        func = (jl_value_t*)mi;
+        if (!stmt_outer_frame(debuginfo, file_pc, func, srcfile, fileline))
+            return false;
+        jl_module_t *modu = func ? jl_debuginfo_module1(func) : NULL;
+        if (modu == NULL)
+            is_user_code = is_user_code && jl_isabspath(srcfile.data());
+        else if (modu != m->module)
+            is_user_code = in_user_mod(modu);
+    }
+    // the name and directory that `get_difile` gives this file
+    std::string dir = ".", name = srcfile.str();
+    if (!is_user_code || sys::path::is_absolute(srcfile)) {
+        auto resolved = resolve_source_path(srcfile);
+        if (!resolved.first.empty()) {
+            dir = std::move(resolved.first);
+            name = std::move(resolved.second);
+        }
+    }
+    // What a line table of DWARF 5 makes of them, where "." is the directory of the
+    // compile unit (MCDwarfLineTableHeader::tryGetFile writes it,
+    // DWARFDebugLine::Prologue::getFileNameByIndex reads it).
+    StringRef Directory = dir, FileName = name;
+    if (Directory == ".")
+        Directory = "";
+    if (Directory.empty()) {
+        StringRef base = sys::path::filename(FileName);
+        if (!base.empty()) {
+            Directory = sys::path::parent_path(FileName);
+            if (!Directory.empty())
+                FileName = base;
+        }
+    }
+    if (!abspath || sys::path::is_absolute(FileName)) {
+        file = FileName.str();
+    }
+    else {
+        SmallString<256> path;
+        if (!sys::path::is_absolute(Directory))
+            path = ".";
+        sys::path::append(path, Directory, FileName);
+        file = std::string(path);
+    }
+    line = (unsigned)srcline;
+    return true;
+}
+
 // Compile to LLVM IR, using a specialized signature if applicable.
 static jl_llvm_functions_t
     emit_function(
@@ -9862,8 +9985,30 @@ static jl_llvm_functions_t
     DIFile *topfile = NULL;
     DISubprogram *SP = NULL;
     DebugLoc noDbg, topdebugloc;
+    // toplevel code has no CodeInstance for a backtrace to rebuild its frames from
+    const bool inline_scopes = ctx.params->debug_info_inline_scopes || !jl_is_method(ctx.linfo->def.method);
+    // Number the lines instead of naming them (see jl_stmt_line_source), if whoever
+    // reads the line table will know this CodeInstance and find this debuginfo in it.
+    const bool stmt_lines = debug_enabled && !inline_scopes && out.stmt_lines &&
+        ctx.params->debug_info_level <= 1 && codeinst != NULL &&
+        jl_atomic_load_relaxed(&codeinst->debuginfo) == src->debuginfo;
+    DenseMap<uint64_t, unsigned> stmt_line_ids; // line => statement that stands for it
+    DenseMap<DIFile*, DIFile*> stmt_files; // file => the name that stands for it
+    auto stmt_line = [&] (ssize_t line, size_t pc) JL_NOTSAFEPOINT {
+        if (!stmt_lines)
+            return (unsigned)line;
+        if ((unsigned)line == 0)
+            return 0u;
+        if ((unsigned)line == (unsigned)toplineno)
+            return 1u;
+        return 1 + stmt_line_ids.try_emplace((unsigned)line, (unsigned)pc).first->second;
+    };
     if (debug_enabled) {
-        topfile = get_difile(ctx, dbuilder, ctx.file, mod_is_user_mod);
+        if (stmt_lines)
+            topfile = dbuilder.createFile(JL_STMT_LINES_FILE, ".");
+        else
+            topfile = get_difile(ctx, dbuilder, ctx.file, mod_is_user_mod);
+        unsigned topline = stmt_line(toplineno, 0);
         DISubroutineType *subrty;
         if (ctx.emission_context.params->debug_info_level <= 1)
             subrty = debugcache.jl_di_func_null_sig;
@@ -9875,16 +10020,16 @@ static jl_llvm_functions_t
                                      ,dbgFuncName      // Name
                                      ,f->getName()     // LinkageName
                                      ,topfile          // File
-                                     ,toplineno        // LineNo
+                                     ,topline          // LineNo
                                      ,subrty           // Ty
-                                     ,toplineno        // ScopeLine
+                                     ,topline          // ScopeLine
                                      ,DINode::FlagZero // Flags
                                      ,DISubprogram::SPFlagDefinition | DISubprogram::SPFlagOptimized // SPFlags
                                      ,nullptr          // Template Parameters
                                      ,nullptr          // Template Declaration
                                      ,nullptr          // ThrownTypes
                                      );
-        topdebugloc = DILocation::get(ctx.builder.getContext(), toplineno, 0, SP, NULL);
+        topdebugloc = DILocation::get(ctx.builder.getContext(), topline, 0, SP, NULL);
         f->setSubprogram(SP);
         if (ctx.emission_context.params->debug_info_level >= 2) {
             const bool AlwaysPreserve = true;
@@ -10376,8 +10521,6 @@ static jl_llvm_functions_t
     topinfo.loc = topdebugloc;
     topinfo.edgeid = 0;
     SmallVector<DebugLineTable, 0> prev_lineinfo, new_lineinfo;
-    // toplevel code has no CodeInstance for a backtrace to rebuild its frames from
-    const bool inline_scopes = ctx.params->debug_info_inline_scopes || !jl_is_method(ctx.linfo->def.method);
     auto update_lineinfo = [&](size_t outerpc) {
         std::function<bool(jl_debuginfo_t *, jl_value_t *, size_t, size_t, bool)>
             append_lineinfo = [&](jl_debuginfo_t *debuginfo, jl_value_t *func, size_t to,
@@ -10419,10 +10562,18 @@ static jl_llvm_functions_t
                     if (debug_enabled && !inline_scopes) {
                         if (new_lineinfo.empty()) {
                             DIScope *scope = SP;
-                            if (info.file != ctx.file)
-                                scope = dbuilder.createLexicalBlockFile(SP, get_difile(ctx, dbuilder, info.file, info.is_user_code));
+                            if (info.file != ctx.file) {
+                                DIFile *difile = get_difile(ctx, dbuilder, info.file, info.is_user_code);
+                                if (stmt_lines) {
+                                    DIFile *&stmt_file = stmt_files[difile];
+                                    if (stmt_file == NULL)
+                                        stmt_file = dbuilder.createFile(JL_STMT_LINES_FILE + std::to_string(outerpc), ".");
+                                    difile = stmt_file;
+                                }
+                                scope = dbuilder.createLexicalBlockFile(SP, difile);
+                            }
                             unsigned col = outerpc <= UINT16_MAX ? (unsigned)outerpc : 0;
-                            info.loc = DILocation::get(ctx.builder.getContext(), info.line, col, scope, NULL);
+                            info.loc = DILocation::get(ctx.builder.getContext(), stmt_line(info.line, outerpc), col, scope, NULL);
                         }
                         else {
                             info.loc = new_lineinfo.front().loc;
@@ -11378,6 +11529,7 @@ void emit_always_inline(jl_codegen_output_t &out,
     // map after emitting everything necessary for inlining.
     auto orig_ci_funcs = out.ci_funcs;
     bool safepoint_on_entry = out.safepoint_on_entry;
+    bool stmt_lines = out.stmt_lines;
     while (true) {
         for (auto &[call, target] : out.call_targets) {
             auto [ci, api] = call;
@@ -11387,12 +11539,15 @@ void emit_always_inline(jl_codegen_output_t &out,
         if (queue.empty()) {
             out.ci_funcs = std::move(orig_ci_funcs);
             out.safepoint_on_entry = safepoint_on_entry;
+            out.stmt_lines = stmt_lines;
             return;
         }
 
         jl_code_info_t *src = nullptr;
         // codegen may contain safepoints (such as jl_subtype calls)
         out.safepoint_on_entry = false;
+        // nobody finds the CodeInstance of a copy that is here for inlining only
+        out.stmt_lines = false;
         JL_GC_PUSH1(&src);
         for (auto &[ci, api] : queue) {
             // Emitting code may insert into call_targets and invalidate
@@ -11863,6 +12018,11 @@ extern "C" void jl_init_llvm(void)
 #endif
     if (jit_listener && !jl_generating_output())
         jl_default_cgparams.debug_info_inline_scopes = 1;
+    // A debugger or profiler that listens to the JIT reads the line tables without the
+    // CodeInstances, so it needs the names of the files and the lines in them.
+    // JULIA_OBJLINES=0 keeps them for everyone.
+    const char *objlines = getenv("JULIA_OBJLINES");
+    jl_jit_stmt_lines = !jit_listener && !(objlines && !atoi(objlines));
 
     cl::PrintOptionValues();
 }

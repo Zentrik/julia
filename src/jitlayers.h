@@ -457,6 +457,9 @@ public:
     const jl_cgparams_t *params = &jl_default_cgparams;
     bool external_linkage = false;
     bool imaging_mode = true;
+    // Number the lines of method code instead of naming their file and line (see
+    // jl_stmt_line_source). Only for code whose CodeInstances the JIT remembers.
+    bool stmt_lines = false;
     // foreign calls linked natively, by ID (owner, k); others are looked up at runtime
     // (see Compiler.LinkPolicy)
     struct foreign_link_policy_t {
@@ -501,6 +504,13 @@ jl_code_info_t *jl_get_method_ir(jl_code_instance_t *ci) JL_CANSAFEPOINT;
 void emit_always_inline(jl_codegen_output_t &out,
                         unique_function<jl_code_info_t *(jl_code_instance_t *)> get_src) JL_CANSAFEPOINT;
 void emit_llvmcall_modules(jl_codegen_output_t &out) JL_NOTSAFEPOINT;
+
+// Whether the JIT emits its method code with `stmt_lines`
+extern bool jl_jit_stmt_lines;
+// The file that a line table made with `stmt_lines` names instead of the source files
+#define JL_STMT_LINES_FILE "<julia statements>"
+bool jl_stmt_line_source(jl_code_instance_t *ci, unsigned stmt_line, bool abspath,
+                         std::string &file, unsigned &line) JL_NOTSAFEPOINT;
 
 enum CompilationPolicy {
     Default = 0,

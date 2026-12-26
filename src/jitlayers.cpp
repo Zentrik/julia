@@ -531,6 +531,7 @@ jl_emit_codeinsts_to_jit_impl(jl_code_instance_t **codeinsts, jl_code_info_t **s
     jl_codegen_output_t out{*mod};
     out.get_context().setDiscardValueNames(true);
     out.imaging_mode = false;
+    out.stmt_lines = jl_jit_stmt_lines;
     JL_GC_PUSH1(&out.temporary_roots);
 
     for (int i = 0; i < len; ++i) {

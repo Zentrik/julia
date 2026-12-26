@@ -610,7 +610,12 @@ static int lookup_pointer(
         if (!frame->func_name)
             frame->fromC = 1;
 
-        frame->line = info.Line;
+        std::string file_name(info.FileName);
+        unsigned line = info.Line;
+        // the JIT may number the lines of method code instead of naming them
+        if (!inlined_frame && frame->ci)
+            jl_stmt_line_source(frame->ci, info.Line, true, file_name, line);
+        frame->line = line;
         if (fromC) {
             frame->pc = info.Column;
         }
@@ -622,7 +627,6 @@ static int lookup_pointer(
             assert((frame0->pc == 0 || frame0->pc == (int)info.Column) && "conflicting pcs");
             frame0->pc = info.Column;
         }
-        std::string file_name(info.FileName);
 
         if (file_name == "<invalid>")
             frame->file_name = NULL;
