@@ -31,6 +31,16 @@ end
 # are not actually materialized as call instructions.
 strip_debug_calls(ir) = replace(ir, r"call void @llvm\.dbg\.declare.*\n" => "", r"call void @llvm\.dbg\.value.*\n" => "")
 
+# Inline assembly in a function makes the asm printer set up an assembly parser for it, so the
+# thread pointer that nearly every function reads must not need any.
+@testset "Thread pointer without inline assembly" begin
+    if Sys.islinux() && Sys.ARCH === :x86_64
+        ir = get_llvm(x -> Ref{Any}(x), Tuple{Int})
+        @test occursin("@llvm.thread.pointer", ir)
+        @test !occursin(" asm ", ir)
+    end
+end
+
 # Inline debug scopes follow CodegenParams, whose default retains them even
 # when Julia's internal codegen parameters disable them for image generation.
 @inline inner_scope(x) = x + 1
