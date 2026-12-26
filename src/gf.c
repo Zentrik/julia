@@ -4161,10 +4161,18 @@ static void write_statement(JL_STREAM *s, ios_t *buf) JL_CANSAFEPOINT
     ios_close(buf);
 }
 
-static void record_precompile_statement(jl_method_instance_t *mi, double compilation_time, int is_recompile) JL_CANSAFEPOINT
+// the caller must hold precomp_statement_out_lock
+static JL_STREAM *precompile_statement_stream(int force_stderr) JL_CANSAFEPOINT
 {
     static ios_t f_precompile;
     static JL_STREAM* s_precompile = NULL;
+    if (s_precompile == NULL)
+        s_precompile = open_statement_stream(&f_precompile, jl_options.trace_compile, force_stderr, "precompile");
+    return s_precompile;
+}
+
+static void record_precompile_statement(jl_method_instance_t *mi, double compilation_time, int is_recompile) JL_CANSAFEPOINT
+{
     jl_method_t *def = mi->def.method;
     uint8_t force_trace_compile = jl_atomic_load_relaxed(&jl_force_trace_compile_timing_enabled);
     if (force_trace_compile == 0 && jl_options.trace_compile == NULL)
@@ -4175,8 +4183,7 @@ static void record_precompile_statement(jl_method_instance_t *mi, double compila
         return; // OpaqueClosure methods cannot be looked up by their types, so are incompatible with `precompile(...)`
 
     JL_LOCK(&precomp_statement_out_lock);
-    if (s_precompile == NULL)
-        s_precompile = open_statement_stream(&f_precompile, jl_options.trace_compile, force_trace_compile, "precompile");
+    JL_STREAM *s_precompile = precompile_statement_stream(force_trace_compile);
     if (!jl_has_free_typevars(mi->specTypes)) {
         ios_t buf;
         ios_mem(&buf, 0);
@@ -4196,6 +4203,40 @@ static void record_precompile_statement(jl_method_instance_t *mi, double compila
         jl_printf((JL_STREAM*)&buf, "\n");
         write_statement(s_precompile, &buf);
     }
+    JL_UNLOCK(&precomp_statement_out_lock);
+}
+
+// Compilation that no `precompile` statement can ask for is traced as a comment, so that
+// the trace remains a list of statements that can be run: a method that is compiled from
+// its uninferred source (`mi` is its unspecialized instance), as every macro is, and
+// top-level code (`mi` is the instance of a thunk).
+static void record_compile_comment(jl_method_instance_t *mi, double compilation_time) JL_CANSAFEPOINT
+{
+    uint8_t force_trace_compile = jl_atomic_load_relaxed(&jl_force_trace_compile_timing_enabled);
+    if (force_trace_compile == 0 && jl_options.trace_compile == NULL)
+        return;
+
+    JL_LOCK(&precomp_statement_out_lock);
+    JL_STREAM *s_precompile = precompile_statement_stream(force_trace_compile);
+    ios_t buf;
+    ios_mem(&buf, 0);
+    if (force_trace_compile || jl_options.trace_compile_timing)
+        jl_printf((JL_STREAM*)&buf, "#= %6.1f ms =# ", compilation_time / 1e6);
+    if (jl_is_method(mi->def.method)) {
+        jl_printf((JL_STREAM*)&buf, "# uninferred: ");
+        jl_static_show((JL_STREAM*)&buf, mi->specTypes);
+    }
+    else {
+        jl_printf((JL_STREAM*)&buf, "# top-level scope: ");
+        jl_static_show((JL_STREAM*)&buf, (jl_value_t*)mi->def.module);
+        jl_printf((JL_STREAM*)&buf, " at ");
+        // the location that jl_eval_thunk has set for this thunk
+        for (const char *c = jl_atomic_load_relaxed(&jl_filename); *c; c++)
+            ios_putc(*c == '\n' || *c == '\r' ? ' ' : *c, &buf); // the comment must stay on one line
+        jl_printf((JL_STREAM*)&buf, ":%d", jl_atomic_load_relaxed(&jl_lineno));
+    }
+    jl_printf((JL_STREAM*)&buf, "\n");
+    write_statement(s_precompile, &buf);
     JL_UNLOCK(&precomp_statement_out_lock);
 }
 
@@ -4607,6 +4648,9 @@ static jl_code_instance_t *jl_compile_method_very_internal(jl_method_instance_t 
                             jl_throw(jl_new_struct(jl_missingcodeerror_type, (jl_value_t*)mi));
                         }
                         jl_generate_fptr_for_unspecialized(codeinst);
+                        // (jl_invoke_oneshot records the compilation of top-level code)
+                        if (jl_is_method(def))
+                            record_compile_comment(unspec, jl_hrtime() - compilation_start);
                     }
                 }
                 if (need_copy_to_mi_cache(mi->sparam_vals, unspec, cause)) {
@@ -5062,7 +5106,8 @@ jl_value_t *jl_invoke_fromdispatch(jl_value_t *F, jl_value_t **args, uint32_t na
 // Used by jl_eval_thunk to invoke top-level thunks.  They will be
 // garbage-collectable as soon as they are invoked, so their ORC symbols must be
 // unregistered before we enter invoke, which may never return.
-jl_value_t *jl_invoke_oneshot(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_method_instance_t *mfunc)
+// `compilation_start` is when the caller began to compile the thunk (it may have inferred it).
+jl_value_t *jl_invoke_oneshot(jl_value_t *F, jl_value_t **args, uint32_t nargs, jl_method_instance_t *mfunc, uint64_t compilation_start)
 {
     size_t world = jl_current_task->world_age;
 
@@ -5078,6 +5123,7 @@ jl_value_t *jl_invoke_oneshot(jl_value_t *F, jl_value_t **args, uint32_t nargs, 
     jl_callptr_t invoke;
     void *specptr;
     jl_read_codeinst_invoke(codeinst, &specsigflags, &invoke, &specptr, 1);
+    record_compile_comment(mfunc, jl_hrtime() - compilation_start);
     jl_jit_unregister_ci(codeinst);
 #ifdef _OS_WINDOWS_
     SetLastError(last_error);
