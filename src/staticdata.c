@@ -3907,6 +3907,28 @@ static char *jl_image_mmap_at(uintptr_t addr, size_t size, int fd, size_t offset
 }
 #endif
 
+#ifdef MADV_POPULATE_WRITE
+// Startup stores a code pointer into each CodeInstance with native code, and the writer
+// puts those at the front of the heap (see write_pass).  Copy these pages of the mapping
+// with one call instead of one page fault each.
+static void jl_image_prefault_native_front(const jl_image_buf_t *image) JL_NOTSAFEPOINT
+{
+    const jl_ji_header_t *h = image->header;
+    const uintptr_t *offsets = (const uintptr_t*)(image->loader + (h->fptrs.offset - h->heap_size));
+    uintptr_t last = 0;
+    for (size_t i = 0; i < h->fptrs.size / sizeof(uintptr_t); i++) {
+        if (offsets[i] > last)
+            last = offsets[i];
+    }
+    if (last == 0)
+        return;
+    uintptr_t page_size = jl_getpagesize();
+    uintptr_t start = (uintptr_t)image->heap & ~(page_size - 1);
+    uintptr_t end = (uintptr_t)image->heap + last + sizeof(jl_code_instance_t);
+    madvise((void*)start, LLT_ALIGN(end - start, page_size), MADV_POPULATE_WRITE); // best effort
+}
+#endif
+
 // Read and verify the .ji header.  If map is set, mmap the heap section: at the
 // preferred base address if possible, else in the package image range if this
 // is a package image.  Returns 1 on success.
@@ -3965,6 +3987,10 @@ static int jl_image_read_ji(ios_t *s, jl_image_buf_t *image, int map) JL_NOTSAFE
     image->header = (const jl_ji_header_t*)buf;
     if (map)
         image->loader = buf + h.payload_start;
+#ifdef MADV_POPULATE_WRITE
+    if (map && !(h.flags & JI_FLAG_INCREMENTAL))
+        jl_image_prefault_native_front(image);
+#endif
     return 1;
 }
 
