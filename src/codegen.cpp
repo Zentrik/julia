@@ -8449,7 +8449,7 @@ std::string emit_abi_converter(jl_codegen_output_t &out, jl_abi_t from_abi, jl_c
             emit_specsig_to_specsig(M, gf_thunk_name, from_abi.sigt, from_abi.rt, from_abi.is_opaque_closure, out,
                     target, mi->specTypes, codeinst->rettype, &targetspec, nullptr);
         else
-            gen_invoke_wrapper(mi, abi, codeinst->rettype, from_abi.rt, targetspec, -1, from_abi.is_opaque_closure, gf_thunk_name, M, out);
+            gen_invoke_wrapper(mi, abi, codeinst->rettype, from_abi.rt, &targetspec, -1, from_abi.is_opaque_closure, gf_thunk_name, M, out);
     }
     else {
         if (from_abi.specsig)
@@ -9126,13 +9126,22 @@ const char *jl_generate_ccallable(jl_codegen_output_t &out, jl_value_t *nameval,
 
 // generate a julia-callable function that calls f (AKA lam)
 // if is_opaque_closure, then generate the OC invoke, rather than a real invoke
-static void gen_invoke_wrapper(jl_method_instance_t *lam, jl_value_t *abi, jl_value_t *jlretty, jl_value_t *declrt, jl_returninfo_t &f, int retarg, bool is_opaque_closure, StringRef funcName,
+// The wrapper that calls a specsig function with the arguments of a `jl_callptr_t`.
+// If `f` is NULL, the wrapper calls the `specptr` of the CodeInstance it is called with (its
+// fourth argument) instead of one function, so that it can be the `invoke` of every
+// CodeInstance whose specsig function is called the same way (see `jl_shared_invoke_key`).
+static void gen_invoke_wrapper(jl_method_instance_t *lam, jl_value_t *abi, jl_value_t *jlretty, jl_value_t *declrt, jl_returninfo_t *f, int retarg, bool is_opaque_closure, StringRef funcName,
         Module *M, jl_codegen_output_t &out)
 {
     ++GeneratedInvokeWrappers;
-    Function *w = Function::Create(get_func_sig(M->getContext()), GlobalVariable::ExternalLinkage, funcName, M);
+    bool shared = f == nullptr;
+    Function *w = Function::Create(shared ? JuliaType::get_jlfuncparams_ty(M->getContext()) : get_func_sig(M->getContext()),
+                                   GlobalVariable::ExternalLinkage, funcName, M);
     jl_init_function(w, out);
-    jl_name_jlfunc_args(out, w);
+    if (shared)
+        jl_name_jlfuncparams_args(out, w);
+    else
+        jl_name_jlfunc_args(out, w);
     w->setAttributes(AttributeList::get(M->getContext(), {get_func_attrs(M->getContext()), w->getAttributes()}));
     w->addFnAttr(Attribute::OptimizeNone);
     w->addFnAttr(Attribute::NoInline);
@@ -9140,7 +9149,7 @@ static void gen_invoke_wrapper(jl_method_instance_t *lam, jl_value_t *abi, jl_va
     Value *funcArg = &*AI++;
     Value *argArray = &*AI++;
     Value *argCount = &*AI++; (void)argCount; // unused
-    //Value *mfunc = &*AI++; (void)mfunc; // unused
+    Value *codeinstArg = shared ? &*AI++ : nullptr;
     assert(AI == w->arg_end());
 
     jl_codectx_t ctx(out);
@@ -9153,6 +9162,16 @@ static void gen_invoke_wrapper(jl_method_instance_t *lam, jl_value_t *abi, jl_va
     DebugLoc noDbg;
     ctx.builder.SetCurrentDebugLocation(noDbg);
     allocate_gc_frame(ctx, b0);
+
+    jl_returninfo_t shared_info;
+    if (shared) {
+        // `specptr` was stored before the `invoke` that the caller read to get here
+        Value *specptr = ctx.builder.CreateAlignedLoad(ctx.builder.getPtrTy(),
+                emit_ptrgep(ctx, decay_derived(ctx, codeinstArg), offsetof(jl_code_instance_t, specptr)),
+                Align(sizeof(void*)));
+        shared_info = get_specsig_function(out, M, specptr, "", abi, jlretty, is_opaque_closure);
+        f = &shared_info;
+    }
 
     size_t nargs = jl_nparams(abi);
     SmallVector<jl_cgval_t, 0> argv(nargs);
@@ -9177,7 +9196,7 @@ static void gen_invoke_wrapper(jl_method_instance_t *lam, jl_value_t *abi, jl_va
         }
         argv[i] = mark_julia_type(ctx, theArg, true, ty);
     }
-    jl_cgval_t retval = emit_call_specfun_other(ctx, is_opaque_closure, abi, jlretty, f, argv, nargs);
+    jl_cgval_t retval = emit_call_specfun_other(ctx, is_opaque_closure, abi, jlretty, *f, argv, nargs);
     if (declrt != jlretty) {
         emit_typecheck(ctx, retval, declrt, "cfunction");
         retval = update_julia_type(ctx, retval, declrt);
@@ -9200,6 +9219,62 @@ static void gen_invoke_wrapper(jl_method_instance_t *lam, jl_value_t *abi, jl_va
        ctx.topalloca->eraseFromParent();
        ctx.topalloca = nullptr;
     }
+}
+
+// Stands for the return type `Union{}` in a `jl_shared_invoke_key`. No other return type is
+// given as this type: it is returned boxed, and those are all given as `Any`.
+#define shared_invoke_noreturn ((jl_value_t*)jl_module_type)
+
+// The invoke wrapper of a specsig function depends only on how each argument and the return
+// value are passed, not on the function. This gives that as a tuple type, which is the same
+// object for every `abi` and `jlrettype` that need the same wrapper: its first parameter stands
+// for the return type and the others for the arguments, with `Any` for everything that is
+// passed boxed and `Nothing` for arguments that are not passed at all (as in
+// `get_specsig_function`). Returns NULL if there is no such type; the result is rooted.
+jl_value_t *jl_shared_invoke_key(jl_codegen_output_t &out, jl_value_t *abi, jl_value_t *jlrettype)
+{
+    size_t nargs = jl_nparams(abi);
+    SmallVector<jl_value_t*, 8> key(nargs + 1);
+    jl_value_t *rt = jlrettype;
+    if (rt == (jl_value_t*)jl_bottom_type)
+        rt = shared_invoke_noreturn; // `Union{}` cannot be a parameter of a tuple type
+    else if (jl_is_structtype(rt) && jl_is_datatype_singleton((jl_datatype_t*)rt))
+        ; // the wrapper returns the instance
+    else if (!jl_is_uniontype(rt) && deserves_retbox(rt))
+        rt = (jl_value_t*)jl_any_type;
+    else if (jl_has_free_typevars(rt))
+        return nullptr;
+    key[0] = rt;
+    for (size_t i = 0; i < nargs; i++) {
+        jl_value_t *jt = jl_tparam(abi, i);
+        if (jl_is_vararg(jt))
+            return nullptr;
+        if (is_uniquerep_Type(jt))
+            jt = (jl_value_t*)jl_nothing_type;
+        else if (deserves_argbox(jt))
+            jt = (jl_value_t*)jl_any_type;
+        else if (type_is_ghost(_julia_type_to_llvm(&out, out.get_context(), jt, nullptr, /*noboxing*/false)))
+            jt = (jl_value_t*)jl_nothing_type;
+        key[i + 1] = jt;
+    }
+    jl_value_t *keyt = (jl_value_t*)jl_apply_tuple_type_v(key.data(), key.size());
+    JL_GC_PUSH1(&keyt);
+    keyt = jl_as_global_root(keyt, 1);
+    JL_GC_POP();
+    return keyt;
+}
+
+// The invoke wrapper for every CodeInstance whose `jl_shared_invoke_key` is `key` and whose
+// function returns argument `retarg` (or -1), named `name`.
+void emit_shared_invoke_wrapper(jl_codegen_output_t &out, jl_value_t *key, int retarg, StringRef name)
+{
+    jl_value_t *rt = jl_tparam0(key);
+    if (rt == shared_invoke_noreturn)
+        rt = (jl_value_t*)jl_bottom_type;
+    jl_value_t *abi = (jl_value_t*)jl_apply_tuple_type_v(jl_svec_data(((jl_datatype_t*)key)->parameters) + 1, jl_nparams(key) - 1);
+    JL_GC_PUSH1(&abi);
+    gen_invoke_wrapper(nullptr, abi, rt, rt, nullptr, retarg, false, name, &out.get_module(), out);
+    JL_GC_POP();
 }
 
 jl_returninfo_t get_specsig_function(jl_codegen_output_t &out, Module *M, Value *fval, StringRef name, jl_value_t *sig, jl_value_t *jlrettype, bool is_opaque_closure,
@@ -9771,11 +9846,22 @@ static jl_llvm_functions_t
         }();
 
         declarations.invoke_api = JL_INVOKE_SPECSIG;
-        auto invoke_name = out.make_name(JL_SYMBOL_INVOKE_DEF, JL_INVOKE_SPECSIG, ctx.name);
-        gen_invoke_wrapper(lam, abi, jlrettype, jlrettype, returninfo, retarg,
-                           ctx.is_opaque_closure, invoke_name, M,
-                           ctx.emission_context);
-        declarations.invoke = M->getFunction(invoke_name);
+        jl_value_t *shared_key = nullptr;
+        // An opaque closure's `invoke` is also called without a CodeInstance (see `jl_new_opaque_closure`)
+        if (out.shared_invoke_wrappers && codeinst && !ctx.is_opaque_closure)
+            shared_key = jl_shared_invoke_key(out, abi, jlrettype);
+        if (shared_key) {
+            // No wrapper here: the JIT gives this CodeInstance one that it shares with every
+            // function that is called the same way
+            out.shared_invokes[codeinst] = {shared_key, retarg};
+        }
+        else {
+            auto invoke_name = out.make_name(JL_SYMBOL_INVOKE_DEF, JL_INVOKE_SPECSIG, ctx.name);
+            gen_invoke_wrapper(lam, abi, jlrettype, jlrettype, &returninfo, retarg,
+                               ctx.is_opaque_closure, invoke_name, M,
+                               ctx.emission_context);
+            declarations.invoke = M->getFunction(invoke_name);
+        }
         // TODO: add attributes: maybe_mark_argument_dereferenceable(Arg, argType)
         // TODO: add attributes: dereferenceable<sizeof(void*) * nreq>
         // TODO: (if needsparams) add attributes: dereferenceable<sizeof(void*) * length(sp)>, readonly, nocapture

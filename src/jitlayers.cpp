@@ -10,6 +10,7 @@
 #include <llvm/ADT/BitmaskEnum.h>
 #include <llvm/ADT/Statistic.h>
 #include <llvm/ADT/StringMap.h>
+#include <llvm/Support/Format.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/Analysis/TargetTransformInfo.h>
 #include <llvm/ExecutionEngine/Orc/CompileUtils.h>
@@ -420,20 +421,25 @@ static jl_mutex_t jitlock;
 //     However, this guarantee relies on Julia releasing all TSC locks before causing any materialization units to be dispatched
 //     as materialization may need to acquire TSC locks.
 
+// `shared_invoke`: addrs.invoke is a wrapper that calls the specptr of the CodeInstance it is
+// called with (see jl_get_shared_invoke)
 static void jl_publish_compiled_ci(jl_code_instance_t *ci,
-                                   const jl_codeinst_funcs_t<void *> &addrs) JL_NOTSAFEPOINT
+                                   const jl_codeinst_funcs_t<void *> &addrs,
+                                   bool shared_invoke) JL_NOTSAFEPOINT
 {
     void *spec = addrs.specptr;
     jl_callptr_t invoke = addrs.invoke_api == JL_INVOKE_SPECSIG ?
                               (jl_callptr_t)addrs.invoke :
                               jl_invoke_api_callptr(addrs.invoke_api);
+    assert(invoke);
 
     void *prev = nullptr;
     if (jl_atomic_cmpswap_acqrel(&ci->specptr.fptr, &prev, spec)) {
         // only set specsig and invoke if we were the first to set specptr
         // Clear compilation state bits, then set SPECPTR_SPECIALIZED if needed
         if (addrs.invoke_api == JL_INVOKE_SPECSIG)
-            jl_atomic_fetch_or_relaxed(&ci->flags, JL_CI_FLAGS_SPECPTR_SPECIALIZED);
+            jl_atomic_fetch_or_relaxed(&ci->flags, JL_CI_FLAGS_SPECPTR_SPECIALIZED |
+                                                       (shared_invoke ? JL_CI_FLAGS_SHARED_INVOKE : 0));
         // we might overwrite invokeptr here; that's ok, anybody who relied on the identity
         // of invokeptr either assumes that specptr was null, doesn't care about specptr, or
         // will wait until flags has 0b10 set before reloading invoke
@@ -516,6 +522,72 @@ static void emit_deferred_trampolines(jl_codegen_output_t &out) JL_CANSAFEPOINT
     }
 }
 
+// EXPERIMENT SWITCH, not part of the change: JULIA_JITFIXED_OFF=invoke (or all) turns it off.
+static bool jitfixed_invoke_on() JL_NOTSAFEPOINT
+{
+    static const bool On = [] {
+        const char *Off = getenv("JULIA_JITFIXED_OFF");
+        return !(Off && (strstr(Off, "invoke") || strstr(Off, "all")));
+    }();
+    return On;
+}
+
+// The invoke wrapper of the specsig functions whose jl_shared_invoke_key is `key` and that
+// return argument `retarg` (or -1). An invoke wrapper costs as much to compile as a small
+// function does, and the same few are needed again and again: this one is compiled when the
+// first function needs it, and is the `invoke` of every such function from then on. It
+// finds the function to call in the CodeInstance that it is called with.
+static void *jl_get_shared_invoke(jl_value_t *key, int retarg) JL_CANSAFEPOINT
+{
+    static std::mutex Lock;
+    static DenseMap<std::pair<jl_value_t *, int>, void *> Wrappers;
+    static StringMap<unsigned> NameUses;
+    std::string name;
+    {
+        std::lock_guard<std::mutex> Guard(Lock);
+        auto It = Wrappers.find({key, retarg});
+        if (It != Wrappers.end())
+            return It->second;
+    }
+    {
+        // Named after the key alone, so that the object cache of a later session has it
+        ios_t printed;
+        ios_mem(&printed, 0);
+        jl_static_show((JL_STREAM *)&printed, key);
+        uint64_t hash = memhash(printed.buf, printed.size);
+        ios_close(&printed);
+        raw_string_ostream(name) << JL_SYM_INVOKE_SPECSIG "shared_" << format_hex_no_prefix(hash, 16)
+                                 << "_r" << (retarg + 1);
+        // Two keys can print alike (types of the same name), and two threads can get here
+        // for one key
+        std::lock_guard<std::mutex> Guard(Lock);
+        if (unsigned n = NameUses[name]++)
+            raw_string_ostream(name) << "_" << n;
+    }
+    auto ctx = std::make_unique<LLVMContext>();
+    auto mod = jl_create_llvm_module("jlinvoke", *ctx, jl_ExecutionEngine->getDataLayout(),
+                                     jl_ExecutionEngine->getTargetTriple());
+    jl_codegen_output_t out{*mod};
+    out.temporary_roots = jl_alloc_array_1d(jl_array_any_type, 0);
+    JL_GC_PUSH1(&out.temporary_roots);
+    ctx->setDiscardValueNames(true);
+    out.imaging_mode = 0;
+    emit_shared_invoke_wrapper(out, key, retarg, name);
+    auto &ES = jl_ExecutionEngine->getExecutionSession();
+    auto emitted = out.finish(std::move(ctx), std::move(mod), *ES.getSymbolStringPool());
+    out.temporary_roots = nullptr;
+    out.temporary_roots_set.clear();
+    JL_GC_POP();
+    jl_ExecutionEngine->addOutput(std::move(emitted));
+    void *addr = (void *)jl_ExecutionEngine->getFunctionAddress(name);
+    if (!addr) {
+        jl_safe_printf("Internal error: failed to compile the invoke wrapper %s\n", name.c_str());
+        abort();
+    }
+    std::lock_guard<std::mutex> Guard(Lock);
+    return Wrappers.insert({{key, retarg}, addr}).first->second;
+}
+
 extern "C" JL_DLLEXPORT_CODEGEN void
 jl_emit_codeinsts_to_jit_impl(jl_code_instance_t **codeinsts, jl_code_info_t **srcs, int len)
 {
@@ -531,6 +603,7 @@ jl_emit_codeinsts_to_jit_impl(jl_code_instance_t **codeinsts, jl_code_info_t **s
     jl_codegen_output_t out{*mod};
     out.get_context().setDiscardValueNames(true);
     out.imaging_mode = false;
+    out.shared_invoke_wrappers = jitfixed_invoke_on();
     JL_GC_PUSH1(&out.temporary_roots);
 
     for (int i = 0; i < len; ++i) {
@@ -570,9 +643,23 @@ jl_emit_codeinsts_to_jit_impl(jl_code_instance_t **codeinsts, jl_code_info_t **s
 
     emit_llvmcall_modules(out);
 
+    // The invoke wrappers that are not in this module (see shared_invoke_wrappers). They are
+    // found, or compiled, before the module is added: nothing can publish its functions
+    // before that.
+    SmallVector<std::pair<jl_code_instance_t *, void *>, 0> shared_invokes;
+    for (auto &[ci, funcs] : out.ci_funcs) {
+        if (funcs.invoke_api == JL_INVOKE_SPECSIG && !funcs.invoke) {
+            JL_GC_PROMISE_ROOTED(ci); // by the caller, as one of `codeinsts`
+            auto &shared = out.shared_invokes.find(ci)->second;
+            shared_invokes.push_back({ci, jl_get_shared_invoke(shared.first, shared.second)});
+        }
+    }
+
     auto &ES = jl_ExecutionEngine->getExecutionSession();
     jl_emitted_output_t emitted =
         out.finish(std::move(ctx), std::move(mod), *ES.getSymbolStringPool());
+    for (auto &[ci, invoke] : shared_invokes)
+        emitted.linker_info->shared_invokes[ci] = invoke;
     jl_ExecutionEngine->addOutput(std::move(emitted));
 }
 
@@ -1096,8 +1183,12 @@ public:
             jl_callptr_t Expected = NULL;
             CISymbolPtr Unique{};
             if (jl_atomic_cmpswap_relaxed(&CI->invoke, &Expected,
-                                          jl_fptr_wait_for_compiled_addr))
+                                          jl_fptr_wait_for_compiled_addr)) {
                 Unique = JIT.makeUniqueCIName(CI, Funcs);
+                auto Shared = Out.linker_info->shared_invokes.find(CI);
+                if (Shared != Out.linker_info->shared_invokes.end())
+                    JIT.setSharedInvoke(CI, Shared->second);
+            }
             if (Unique.invoke)
                 Syms[Unique.invoke] = JITSymbolFlags::Callable | JITSymbolFlags::Exported;
             if (Unique.specptr)
@@ -2430,11 +2521,15 @@ void JuliaOJIT::publishCIs(ArrayRef<jl_code_instance_t *> CIs, bool Wait)
             jl_codeinst_funcs_t<void *> Addrs{};
             const auto &S = CISymbols.at(CIs[i]);
             Addrs.invoke_api = S.invoke_api;
+            // A specsig function without an invoke symbol has a shared wrapper
+            bool SharedInvoke = !S.invoke && S.invoke_api == JL_INVOKE_SPECSIG;
             if (S.invoke)
                 Addrs.invoke = (void *)Syms.at(S.invoke).getAddress().getValue();
+            else if (SharedInvoke)
+                Addrs.invoke = SharedInvokes.lookup(CIs[i]);
             if (S.specptr)
                 Addrs.specptr = (void *)Syms.at(S.specptr).getAddress().getValue();
-            jl_publish_compiled_ci(CI, Addrs);
+            jl_publish_compiled_ci(CI, Addrs, SharedInvoke);
         }
         if (P)
             P->set_value();
@@ -2460,6 +2555,7 @@ void JuliaOJIT::unregisterCI(jl_code_instance_t *CI)
 {
     std::unique_lock Lock{LinkerMutex};
     CISymbols.erase(CI);
+    SharedInvokes.erase(CI);
     std::unique_lock StubsLock{DeferredStubsMutex};
     DeferredStubs.erase(CI);
 }

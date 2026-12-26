@@ -4370,6 +4370,13 @@ static jl_code_instance_t *copy_to_mi_cache(jl_method_instance_t *mi JL_PROPAGAT
             // specsig ABI from the wrong specTypes). Adopt only the boxed-ABI
             // invoke wrapper, which is self-contained (it ignores its
             // CodeInstance argument).
+            if (specsigflags & JL_CI_FLAGS_SHARED_INVOKE) {
+                // Except a wrapper that is shared by many functions: it calls the specptr of
+                // the CodeInstance it is given, which would be `codeinst` here. Get a
+                // wrapper that calls codeinst2's function alone.
+                jl_abi_t abi = {jl_get_ci_mi(codeinst2)->specTypes, codeinst2->rettype, 0, 0};
+                invoke = (jl_callptr_t)jl_jit_abi_converter(jl_current_task, abi, codeinst2);
+            }
             fptr = NULL;
         }
         if (fptr != NULL) {
