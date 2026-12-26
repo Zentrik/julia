@@ -311,10 +311,8 @@ static GlobalVariable *emit_plt_thunk(
         irbuilder.CreateUnreachable();
     }
     else {
-        // Not `musttail`: the frame of this thunk does no harm, TPDE rejects a module with
-        // such a call, and LLVM does not support it on every platform (e.g. #44107).
-        if (!attrs.hasAttrSomewhere(Attribute::ByVal))
-            ret->setTailCallKind(CallInst::TCK_Tail);
+        // Not `musttail`, which TPDE and some of LLVM's targets do not support (#44107).
+        ret->setTailCall();
         if (functype->getReturnType() == getVoidTy(irbuilder.getContext())) {
             irbuilder.CreateRetVoid();
         }
@@ -334,8 +332,7 @@ static Value *emit_plt(
         CallingConv::ID cc, const native_sym_arg_t &symarg) JL_CANSAFEPOINT
 {
     ++PLT;
-    // Don't do this for vararg functions so that the tail call is only
-    // an optimization and is not required to function correctly.
+    // Don't do this for vararg functions: passing on their arguments takes a `musttail` call.
     assert(!functype->isVarArg());
     GlobalVariable *libptrgv;
     GlobalVariable *llvmgv;
