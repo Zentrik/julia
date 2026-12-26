@@ -38,7 +38,6 @@ static int block_pg_cnt = DEFAULT_BLOCK_PG_ALLOC;
 //                             in with a single madvise(MADV_POPULATE_WRITE)
 // JULIA_GC_PREFAULT_RAMP=1    start with batches of 2 pages and double them up to N
 // JULIA_GC_HUGEPAGES=1        align pool blocks to the huge page size and madvise(MADV_HUGEPAGE) them
-// JULIA_GC_REUSE_FREED=1      prefer pages released with MADV_FREE to never-used pages
 // JULIA_GC_PAGESTATS=FILE     append the address of every block and, at exit, counters to FILE
 // JULIA_GC_PAGESTATS_TOUCH=1  (with PAGESTATS) write to every page that may fault when it is
 //                             handed out, and time that: the cost of first touch, measured in place
@@ -53,7 +52,6 @@ static int gc_prefault_ramp;
 static _Atomic(int) gc_prefault_cur;
 static _Atomic(int) gc_populate_unsupported;
 static int gc_pool_hugepages;
-static int gc_reuse_freed;
 static const char *gc_pagestats_file;
 static int gc_pagestats_touch;
 static struct {
@@ -202,8 +200,6 @@ void jl_gc_init_page(void)
     jl_atomic_store_relaxed(&gc_prefault_cur, 2);
     if ((s = getenv("JULIA_GC_HUGEPAGES")) != NULL)
         gc_pool_hugepages = atoi(s) != 0;
-    if ((s = getenv("JULIA_GC_REUSE_FREED")) != NULL)
-        gc_reuse_freed = atoi(s) != 0;
     if ((s = getenv("JULIA_GC_PAGESTATS")) != NULL && s[0] != 0) {
         gc_pagestats_file = strdup(s);
         if ((s = getenv("JULIA_GC_PAGESTATS_TOUCH")) != NULL)
@@ -319,20 +315,6 @@ NOINLINE jl_gc_pagemeta_t *jl_gc_alloc_page(void) JL_NOTSAFEPOINT
         GC_PAGESTAT_ADD(from_lazily, 1);
         return meta;
     }
-
-#ifdef GC_PAGES_PROTO
-    // A page released with `MADV_FREE` keeps its memory until the kernel needs it, so
-    // writing to it again usually costs nothing, unlike the first write to a new page.
-    if (gc_reuse_freed) {
-        meta = pop_lf_back(&global_page_pool_freed);
-        if (meta != NULL) {
-            jl_atomic_fetch_add_relaxed(&gc_heap_stats.bytes_resident, GC_PAGE_SZ);
-            gc_alloc_map_set(meta->data, GC_PAGE_ALLOCATED);
-            GC_PAGESTAT_ADD(from_freed, 1);
-            goto exit;
-        }
-    }
-#endif
 
     // try to get page from `pool_clean`
 #ifdef GC_PAGES_PROTO
