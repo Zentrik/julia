@@ -1566,7 +1566,7 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
             stderr=io)
         lines = split(String(take!(io)), '\n')
         prefix = isempty(timing.exec) ? r"^" : r"^#= +[0-9.]+ ms =# "
-        @test count(startswith(prefix * r"# uninferred: Tuple\{typeof\(Main\.var\"@traced_macro\"\), LineNumberNode, Module, Any\}$"), lines) == 1
+        @test count(startswith(prefix * r"# uninferred: Tuple\{Main\.var\"#@traced_macro\", LineNumberNode, Module, Any\}$"), lines) == 1
         @test count(startswith(prefix * r"# top-level scope: Main at .+:\d+$"), lines) == 1
         # a trace can still be run as a list of precompile statements
         @test !any(l -> occursin("precompile(", l) && (occursin("# uninferred", l) || occursin("# top-level", l)), lines)
