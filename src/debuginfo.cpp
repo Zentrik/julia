@@ -22,6 +22,10 @@
 #include <llvm/Object/ELFObjectFile.h>
 #include <llvm-Compression.h>
 #include <llvm/Support/Compression.h>
+#include <llvm/Config/llvm-config.h>
+#if LLVM_ENABLE_ZSTD
+#include <zstd.h>
+#endif
 
 using namespace llvm;
 
@@ -50,6 +54,47 @@ namespace {
 // JIT objects are small, and for small inputs zstd's level 5 uses a slow match
 // finder; level 3, zstd's own default, avoids most of that for a little more memory.
 constexpr int JIT_OBJ_ZSTD_LEVEL = 3;
+
+#if LLVM_ENABLE_ZSTD
+// EXPERIMENT SWITCH, not part of the change: JULIA_JITFIXED_OFF=zstd (or all) turns it off.
+static bool jitfixed_zstd_on() JL_NOTSAFEPOINT
+{
+    static const bool On = [] {
+        const char *Off = getenv("JULIA_JITFIXED_OFF");
+        return !(Off && (strstr(Off, "zstd") || strstr(Off, "all")));
+    }();
+    return On;
+}
+
+// Compress the copy of a JIT object that the registry keeps. Making a zstd compression
+// context costs about as much as compressing one small object with it (it allocates and
+// clears its tables, and probes the CPU), so one context is kept and used for every object.
+static bool compressJITObject(ArrayRef<uint8_t> Input, SmallVectorImpl<uint8_t> &Packed) JL_NOTSAFEPOINT
+{
+    static std::mutex Lock;
+    static ZSTD_CCtx *Cctx = nullptr;
+    std::lock_guard<std::mutex> Guard(Lock);
+    if (!Cctx) {
+        Cctx = ZSTD_createCCtx();
+        // the level stays set on the context for every later ZSTD_compress2
+        if (!Cctx || ZSTD_isError(ZSTD_CCtx_setParameter(Cctx, ZSTD_c_compressionLevel, JIT_OBJ_ZSTD_LEVEL))) {
+            ZSTD_freeCCtx(Cctx);
+            Cctx = nullptr;
+            return false;
+        }
+    }
+    size_t Bound = ZSTD_compressBound(Input.size());
+    Packed.resize_for_overwrite(Bound);
+    size_t Size = ZSTD_compress2(Cctx, Packed.data(), Bound, Input.data(), Input.size());
+    if (ZSTD_isError(Size)) {
+        ZSTD_CCtx_reset(Cctx, ZSTD_reset_session_only);
+        Packed.clear();
+        return false;
+    }
+    Packed.truncate(Size);
+    return true;
+}
+#endif
 
 struct debug_link_info {
     StringRef filename;
@@ -414,8 +459,12 @@ void JITDebugInfoRegistry::registerJITObject(
     else if (compression::zlib::isAvailable())
         F = compression::Format::Zlib;
     if (F) {
-        if (*F == compression::Format::Zstd)
-            compression::compress(compression::Params(*F, JIT_OBJ_ZSTD_LEVEL), unpacked, packed);
+        if (*F == compression::Format::Zstd) {
+#if LLVM_ENABLE_ZSTD
+            if (!(jitfixed_zstd_on() && compressJITObject(unpacked, packed)))
+#endif
+                compression::compress(compression::Params(*F, JIT_OBJ_ZSTD_LEVEL), unpacked, packed);
+        }
         else
             compression::compress(*F, unpacked, packed);
     }
