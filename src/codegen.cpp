@@ -9834,6 +9834,15 @@ static jl_llvm_functions_t
         FnAttrs.addAttribute("julia-optimization-level", optLevelStrings[optlevel]);
     }
 
+    // Uninferred code is all dynamic calls on boxed values, and a very large top-level
+    // thunk is mostly straight-line code that runs once: optimizing either costs more
+    // than it saves. `optnone` also selects LLVM's fast instruction selector.
+    if (!jl_is_array(src->ssavaluetypes) ||
+        (jl_atomic_load_relaxed(&lam->flags) & JL_MI_FLAGS_MASK_BIG_THUNK)) {
+        FnAttrs.addAttribute(Attribute::OptimizeNone);
+        FnAttrs.addAttribute(Attribute::NoInline);
+    }
+
     // A function whose own IPO effects are reset_safe (the same condition
     // under which call sites to it may carry the julia.reset_safe tag) can
     // execute inside a caller's still-published compiled reset region. Mark

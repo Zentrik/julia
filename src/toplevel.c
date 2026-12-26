@@ -534,11 +534,18 @@ JL_DLLEXPORT jl_code_instance_t *jl_new_codeinst_for_uninferred(jl_method_instan
     return ci;
 }
 
+// A top-level thunk lowered to more statements than this is compiled without optimization
+#define JL_BIG_THUNK_STMTS 1000
+
 JL_DLLEXPORT jl_method_instance_t *jl_method_instance_for_thunk(jl_code_info_t *src, jl_module_t *module) JL_CANSAFEPOINT
 {
     jl_method_instance_t *mi = jl_new_method_instance_uninit();
     mi->specTypes = (jl_value_t*)jl_emptytuple_type;
     mi->def.module = module;
+    // Decide by the size before inlining (inference reuses `src`): a short loop over
+    // inlined array code is worth optimizing.
+    if (jl_array_nrows(src->code) > JL_BIG_THUNK_STMTS)
+        jl_atomic_store_relaxed(&mi->flags, JL_MI_FLAGS_MASK_BIG_THUNK);
     JL_GC_PUSH1(&mi);
 
     jl_code_instance_t *ci = jl_new_codeinst_for_uninferred(mi, src);

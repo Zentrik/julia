@@ -1656,3 +1656,18 @@ end
     @test unsafe_load(p) === 11
     Libc.free(p)
 end
+
+# A top-level thunk this large is compiled without optimization (JL_BIG_THUNK_STMTS in toplevel.c),
+# which must still expand atomic modifications.
+let pad = [:(s += $i) for i in 1:1500]
+    ex = quote
+        let r = $(ARefxy(0, 0)), s = 0
+            for i in 1:10
+                @atomic r.x += i
+                $(pad...)
+            end
+            (s, @atomic r.x)
+        end
+    end
+    @test Core.eval(@__MODULE__, ex) === (10 * sum(1:1500), 55)
+end
