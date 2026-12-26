@@ -45,46 +45,34 @@ end
 # Backtrace utility functions
 const BacktraceVector = AbstractVector{<:Union{Ptr{Nothing},Base.InterpreterIP}}
 
-# The frames of the elements of one backtrace, for the searches below. A lookup is expensive
-# and the searches return to elements that they have visited, so each element is looked up
-# once. Only its Julia frames are needed: a frame of C code comes back without the file and
-# function names (which none of the searches matches), so that the debug info of its
-# library is not loaded.
-const FrameCache = Dict{Union{Ptr{Nothing},Base.InterpreterIP},Vector{StackTraces.StackFrame}}
+# The functions below take the frames of each element of a backtrace, see `scrub_backtrace`.
+const BacktraceFrames = AbstractVector{StackTraces.StackTrace}
 
-function lookup_frames(cache::FrameCache, ip)
-    frames = get(cache, ip, nothing)
-    frames === nothing && (frames = cache[ip] = StackTraces.lookup(ip, true))
-    return frames
-end
-
-function ip_has_file_and_func(ip, file, funcs, cache::FrameCache=FrameCache())
-    return any(fr -> (in_file(fr, file) && fr.func in funcs), lookup_frames(cache, ip))
-end
-ip_in_file(ip, file, cache::FrameCache) = any(fr -> in_file(fr, file), lookup_frames(cache, ip))
+has_file_and_func(frames, file, funcs) = any(fr -> (in_file(fr, file) && fr.func in funcs), frames)
+has_file(frames, file) = any(fr -> in_file(fr, file), frames)
 in_file(frame, file) = string(frame.file) == file
 
-function test_location(bt::BacktraceVector, file_ts, file_t, cache::FrameCache=FrameCache())
+function test_location(trace::BacktraceFrames, file_ts, file_t)
     if (isnothing(file_ts) || isnothing(file_t))
-        return macrocall_location(bt, something(file_ts, @__FILE__), cache)
+        return macrocall_location(trace, something(file_ts, @__FILE__))
     else
-        return test_callsite(bt, file_ts, file_t, cache)
+        return test_callsite(trace, file_ts, file_t)
     end
 end
 
-function test_callsite(bt::BacktraceVector, file_ts, file_t, cache::FrameCache=FrameCache())
+function test_callsite(trace::BacktraceFrames, file_ts, file_t)
     # We retrieve locations from lower to higher stack elements.
     # The order will always be <internal functions> -> `@test` -> `@testset`.
-    internal = @something(macrocall_location(bt, @__FILE__, cache), return nothing)
-    test = @something(findnext(ip -> ip_in_file(ip, file_t, cache), bt, internal), return nothing)
-    testset = test - 1 + @something(testset_location(@view(bt[test:end]), file_ts, cache), return nothing)
+    internal = @something(macrocall_location(trace, @__FILE__), return nothing)
+    test = @something(findnext(frames -> has_file(frames, file_t), trace, internal), return nothing)
+    testset = test - 1 + @something(testset_location(@view(trace[test:end]), file_ts), return nothing)
 
     # If stacktrace locations differ, include frames until the `@testset` appears.
     test != testset && return testset
     # `@test` and `@testset` occurred at the same stacktrace location.
     # This may happen if `@test` occurred directly in scope of the testset,
     # or if `@test` occurred in a function that has been inlined in the testset.
-    frames = lookup_frames(cache, bt[testset])
+    frames = trace[testset]
     outer_frame = findfirst(frame -> in_file(frame, file_ts) && frame.func == Symbol("macro expansion"), frames)
     # The `@test` call occurred directly in scope of a `@testset`.
     # The __source__ from `@test` will be printed in the test message upon failure.
@@ -95,23 +83,25 @@ function test_callsite(bt::BacktraceVector, file_ts, file_t, cache::FrameCache=F
     return testset
 end
 
-macrocall_location(bt::BacktraceVector, file, cache::FrameCache=FrameCache()) =
-    findfirst(ip -> ip_has_file_and_func(ip, file, (Symbol("macro expansion"),), cache), bt)
+macrocall_location(trace::BacktraceFrames, file) =
+    findfirst(frames -> has_file_and_func(frames, file, (Symbol("macro expansion"),)), trace)
 
-testset_location(bt::BacktraceVector, file_ts, cache::FrameCache=FrameCache()) =
-    @something(macrocall_location(bt, file_ts, cache),
-               findfirst(ip -> ip_in_file(ip, file_ts, cache), bt),
+testset_location(trace::BacktraceFrames, file_ts) =
+    @something(macrocall_location(trace, file_ts),
+               findfirst(frames -> has_file(frames, file_ts), trace),
                return nothing)
 
 function scrub_backtrace(bt::BacktraceVector, file_ts, file_t)
-    cache = FrameCache()
-    do_test_ind = findfirst(ip -> ip_has_file_and_func(ip, @__FILE__, (:do_test, :do_test_throws), cache), bt)
+    # Looking up an element is expensive, so do it once. The searches only match Julia frames.
+    trace = StackTraces.StackTrace[StackTraces.lookup(ip, true) for ip in bt]
+    do_test_ind = findfirst(frames -> has_file_and_func(frames, @__FILE__, (:do_test, :do_test_throws)), trace)
     if do_test_ind !== nothing && length(bt) > do_test_ind
         bt = bt[do_test_ind + 1:end]
+        trace = trace[do_test_ind + 1:end]
     end
-    stop_at = test_location(bt, file_ts, file_t, cache)
+    stop_at = test_location(trace, file_ts, file_t)
     if isnothing(stop_at)
-        driver = findlast(ip -> any(Base.is_driver_entry, lookup_frames(cache, ip)), bt)
+        driver = findlast(frames -> any(Base.is_driver_entry, frames), trace)
         isnothing(driver) || (stop_at = driver - 1)
     end
     !isnothing(stop_at) && !isempty(bt) && return bt[1:stop_at]
