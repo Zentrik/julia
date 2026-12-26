@@ -88,9 +88,9 @@ Instruction *LowerPTLS::emit_pgcstack_tp(Value *offset, Instruction *insertBefor
         auto tp = InlineAsm::get(FunctionType::get(PointerType::get(builder.getContext(), 0), {offset->getType()}, false),
                                  asm_str, "=&r,r,~{dirflag},~{fpsr},~{flags}", false);
         tls = builder.CreateCall(tp, {offset}, "pgcstack");
-    } else if (TargetTriple.getArch() == Triple::x86_64) {
-        // Not inline assembly, for which the asm printer sets up an assembly parser: for a
-        // small function, that costs more than emitting the function does.
+    } else if (TargetTriple.isX86()) {
+        // Avoid inline assembly here: the asm printer sets up an assembly parser for every
+        // function that contains any, and LLVM can't fold it into the load below.
         tls = builder.CreateIntrinsic(Intrinsic::thread_pointer, {builder.getPtrTy()}, {}, {}, "thread_ptr");
         tls = builder.CreateInBoundsGEP(Type::getInt8Ty(builder.getContext()), tls, {offset}, "tls_ppgcstack");
     } else {
@@ -110,8 +110,6 @@ Instruction *LowerPTLS::emit_pgcstack_tp(Value *offset, Instruction *insertBefor
             asm_str = "mrc p15, 0, $0, c13, c0, 3";
         } else if (TargetTriple.isRISCV()) {
             asm_str = "mv $0, tp";
-        } else if (TargetTriple.getArch() == Triple::x86) {
-            asm_str = "movl %gs:0, $0";
         } else {
             llvm_unreachable("Cannot emit thread pointer for this architecture.");
         }
