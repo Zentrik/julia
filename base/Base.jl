@@ -636,6 +636,7 @@ function __init__()
     empty!(session_build_locks)
     atexit(release_cachefile_locks)
     empty!(checksums_valid)
+    LOAD_KEEP_CACHE[] = -1 # read the environment of this process
     for mod in loaded_modules_order
         push!(get!(Vector{Module}, loaded_precompiles, PkgId(mod)), mod)
     end

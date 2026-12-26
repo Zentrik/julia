@@ -275,6 +275,14 @@ struct PkgLoadSpec
     end
 end
 
+# Prototype switch: JULIA_LOAD_K=1 keeps the loading cache of the outer `require` in a nested one.
+# It is read once per process, on first use (reset by `__init__`).
+const LOAD_KEEP_CACHE = Ref{Int}(-1)
+function load_keep_cache()
+    LOAD_KEEP_CACHE[] < 0 && (LOAD_KEEP_CACHE[] = get(ENV, "JULIA_LOAD_K", "") == "1")
+    return LOAD_KEEP_CACHE[] == 1
+end
+
 struct LoadingCache
     load_path::Vector{String}
     dummy_uuid::Dict{String, UUID}
@@ -3138,7 +3146,10 @@ function __require(into::Module, mod::Symbol)
         end
         return _require_prelocked(uuidkey)
     end
-    LOADING_CACHE[] = LoadingCache()
+    # a nested call (from an `__init__` or from a package that is loaded from source) uses
+    # the cache of the outer call, and leaves it in place for the rest of that call
+    set_cache = !load_keep_cache() || loading_cache() === nothing
+    set_cache && (LOADING_CACHE[] = LoadingCache())
     try
         uuidkey_env = identify_package_env(into, String(mod))
         # Core.println("require($(PkgId(into)), $mod) -> $uuidkey_env")
@@ -3175,7 +3186,7 @@ function __require(into::Module, mod::Symbol)
         end
         return _require_prelocked(uuidkey, env)
     finally
-        LOADING_CACHE[] = nothing
+        set_cache && (LOADING_CACHE[] = nothing)
     end
     end
 end
