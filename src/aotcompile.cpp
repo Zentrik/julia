@@ -2530,25 +2530,23 @@ void early_image_code_t::finish(bool cancel)
     jobserver.close();
 }
 
-// How many statements to compile at a time for the image of this process while it still runs,
-// or 0 to compile the whole image at the end
-extern "C" JL_DLLEXPORT_CODEGEN int jl_early_image_shard_size_impl(void)
+static bool can_compile_image_early(void)
 {
-    static int size = [] {
-        const char *env = getenv("JULIA_IMAGE_EARLY");
-        int size = env ? atoi(env) : 0;
-        if (size <= 0)
-            return 0;
-        if (!jl_options.incremental || !jl_options.outputo || jl_options.outputbc ||
-            jl_options.outputunoptbc || jl_options.outputasm || jl_options.strip_ir ||
-            jl_image_coverage_config() != 0 || compute_image_thread_count() < 2)
-            return 0;
-        jl_clone_targets_t targets = jl_get_llvm_clone_targets(jl_options.cpu_target);
-        bool single = targets.nspecs == 1;
-        jl_free_clone_targets(&targets);
-        return single ? size : 0;
-    }();
-    return size;
+    if (!jl_options.incremental || !jl_options.outputo || jl_options.outputbc ||
+        jl_options.outputunoptbc || jl_options.outputasm || jl_options.strip_ir ||
+        jl_image_coverage_config() != 0 || compute_image_thread_count() < 2)
+        return false;
+    jl_clone_targets_t targets = jl_get_llvm_clone_targets(jl_options.cpu_target);
+    bool single = targets.nspecs == 1;
+    jl_free_clone_targets(&targets);
+    return single;
+}
+
+// Whether this process writes a package image whose code can be compiled while it still runs
+extern "C" JL_DLLEXPORT_CODEGEN int jl_can_compile_image_early_impl(void)
+{
+    static bool can = can_compile_image_early();
+    return can;
 }
 
 // Start to compile `codeinfos` (as for jl_create_native) for the package image that this process

@@ -2647,8 +2647,9 @@ end
 function typeinf_ext_toplevel(mi::MethodInstance, world::UInt, source_mode::UInt8)
     interp = NativeInterpreter(world)
     ci = typeinf_ext_toplevel(interp, mi, source_mode)
-    shard_size = ccall(:jl_early_image_shard_size, Cint, ())
-    iszero(shard_size) || compile_image_code_early!(EARLY_IMAGE_CODE, Int(shard_size))
+    if ccall(:jl_can_compile_image_early, Cint, ()) != 0
+        compile_image_code_early!(EARLY_IMAGE_CODE)
+    end
     return ci
 end
 
@@ -2664,10 +2665,13 @@ end
 const EARLY_IMAGE_CODE = EarlyImageCode(false, RefValue{Csize_t}(0), CompilationQueue(; interp = nothing),
                                         IdSet{CodeInstance}(), Any[], 0)
 
+# Smaller shards are ready sooner, but more calls between them go through slots
+const EARLY_SHARD_SIZE = 6000
+
 # Do for the code inferred since the last call what `collect_and_infer_code` does for all code
-# at the end, and compile it on other threads, in shards of `shard_size` statements. At the end,
-# the image uses what it needs of this and compiles only the rest.
-function compile_image_code_early!(early::EarlyImageCode, shard_size::Int)
+# at the end, and compile it on other threads, in shards of `EARLY_SHARD_SIZE` statements. At
+# the end, the image uses what it needs of this and compiles only the rest.
+function compile_image_code_early!(early::EarlyImageCode)
     (@atomicswap early.busy = true) && return nothing # called from below, or from another thread
     new_used = ccall(:jl_compute_new_used_ci_since, Any, (Ptr{Csize_t}, Csize_t), early.seen, 100)
     if new_used !== nothing
@@ -2691,7 +2695,7 @@ function compile_image_code_early!(early::EarlyImageCode, shard_size::Int)
             src = codeinfos[i]
             src isa CodeInfo || continue
             early.size += length(src.code)
-            if early.size >= shard_size
+            if early.size >= EARLY_SHARD_SIZE
                 ccall(:jl_compile_image_code_early, Cvoid, (Any,), codeinfos[1:i])
                 deleteat!(codeinfos, 1:i)
                 early.size = i = 0

@@ -7291,8 +7291,9 @@ precompile_test_harness("early image code") do load_path
         plus(x::Cint) = x + Cint(COUNT[] * 0 + 1)
         call_c() = ccall(@cfunction(plus, Cint, (Cint,)), Cint, (Cint,), 41)
         call_c()
-        # Every loop is compiled after the previous ones, and calls what they compiled
-        for i in 1:20
+        # Every loop is compiled after the previous ones, and calls what they compiled. Together
+        # they are enough for several shards.
+        for i in 1:100
             f, g = Symbol(:f, i), Symbol(:f, i - 1)
             @eval begin
                 @noinline function \$f(x::Item, y; kw = \$i)
@@ -7311,24 +7312,20 @@ precompile_test_harness("early image code") do load_path
         end
         # the code of `outer` that was compiled above is not valid any more
         @noinline inner(x::Int) = -x
-        run() = (f20(Item(3), [1, 2]), f20(Item(1.5), (1.0, 2.0); kw = 2), outer(1), call_c())
+        run() = (f100(Item(3), [1, 2]), f100(Item(1.5), (1.0, 2.0); kw = 2), outer(1), call_c())
         const EXPECTED = run()
         end
         """)
-    results = map(("0", "1", "200")) do size
-        withenv("JULIA_IMAGE_EARLY" => size, "JULIA_IMAGE_THREADS" => "3") do
-            Base.compilecache(Base.PkgId(dep))
-            Base.compilecache(Base.PkgId(pkg))
-        end
-        script = """
-            pushfirst!(LOAD_PATH, $(repr(load_path))); pushfirst!(DEPOT_PATH, $(repr(first(DEPOT_PATH))))
-            using $pkg
-            $pkg.run() === $pkg.EXPECTED || error("wrong result")
-            print($pkg.EXPECTED)
-            """
-        readchomp(`$(Base.julia_cmd()) --startup-file=no --compiled-modules=strict -e $script`)
+    withenv("JULIA_IMAGE_THREADS" => "3") do
+        Base.compilecache(Base.PkgId(dep))
+        Base.compilecache(Base.PkgId(pkg))
     end
-    @test allequal(results)
+    script = """
+        pushfirst!(LOAD_PATH, $(repr(load_path))); pushfirst!(DEPOT_PATH, $(repr(first(DEPOT_PATH))))
+        using $pkg
+        print($pkg.run() === $pkg.EXPECTED)
+        """
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no --compiled-modules=strict -e $script`) == "true"
 end
 
 finish_precompile_test!()

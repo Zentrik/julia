@@ -557,7 +557,7 @@
     YY(jl_objcache_prune) \
     YY(jl_objcache_compact) \
     YY(jl_create_native) \
-    YY(jl_early_image_shard_size) \
+    YY(jl_can_compile_image_early) \
     YY(jl_compile_image_code_early) \
     YY(jl_dump_compiles) \
     YY(jl_dump_emitted_mi_name) \
