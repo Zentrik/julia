@@ -275,6 +275,16 @@ struct PkgLoadSpec
     end
 end
 
+# Prototype switch: JULIA_LOAD_H=1 remembers the answers of `entry_point_and_project_file`.
+# It is read once per process, on first use (reset by `__init__`).
+const LOAD_MEMOIZE_ENTRY_POINTS = Ref{Int}(-1)
+function load_memoize_entry_points()
+    LOAD_MEMOIZE_ENTRY_POINTS[] < 0 && (LOAD_MEMOIZE_ENTRY_POINTS[] = get(ENV, "JULIA_LOAD_H", "") == "1")
+    return LOAD_MEMOIZE_ENTRY_POINTS[] == 1
+end
+
+const EntryPointAndProjectFile = Union{Tuple{Nothing,Nothing},Tuple{String,Nothing},Tuple{String,String}}
+
 struct LoadingCache
     load_path::Vector{String}
     dummy_uuid::Dict{String, UUID}
@@ -284,6 +294,7 @@ struct LoadingCache
     identified_where::Dict{Tuple{PkgId, String}, Union{Nothing, Tuple{PkgId, String}}}
     identified::Dict{String, Union{Nothing, Tuple{PkgId, String}}}
     located::Dict{Tuple{PkgId, Union{String, Nothing}}, Union{Tuple{PkgLoadSpec, String}, Nothing}}
+    entry_points::Dict{Tuple{String, String}, EntryPointAndProjectFile}
 end
 const LOADING_CACHE = Ref{Union{LoadingCache, Nothing}}(nothing) # n.b.: all access to and through this are protected by require_lock
 LoadingCache() = LoadingCache(
@@ -294,7 +305,8 @@ LoadingCache() = LoadingCache(
     Set{String}(),
     Dict{Tuple{PkgId, String}, Union{Nothing, Tuple{PkgId, String}}}(),
     Dict{String, Union{Nothing, Tuple{PkgId, String}}}(),
-    Dict{Tuple{PkgId, Union{String, Nothing}}, Union{Tuple{PkgLoadSpec, String}, Nothing}}()
+    Dict{Tuple{PkgId, Union{String, Nothing}}, Union{Tuple{PkgLoadSpec, String}, Nothing}}(),
+    Dict{Tuple{String, String}, EntryPointAndProjectFile}()
 )
 # a precompile session's cache, seen by its own tasks only; also protected by require_lock
 const SESSION_LOADING_CACHE = ScopedValues.ScopedValue{Union{LoadingCache, Nothing}}(nothing)
@@ -1155,7 +1167,19 @@ end
 
 # given a project directory (implicit env from LOAD_PATH) and a name,
 # find an entry point for `name`, and see if it has an associated project file
-function entry_point_and_project_file(dir::String, name::String)::Union{Tuple{Nothing,Nothing},Tuple{String,Nothing},Tuple{String,String}}
+function entry_point_and_project_file(dir::String, name::String)::EntryPointAndProjectFile
+    load_memoize_entry_points() || return _entry_point_and_project_file(dir, name)
+    @lock require_lock begin
+    cache = loading_cache()
+    cache === nothing && return _entry_point_and_project_file(dir, name)
+    # An implicit environment is asked about the same package once per name that the
+    # package may load, and every answer costs two to five `stat` calls.
+    return get!(cache.entry_points, (dir, name)) do
+        _entry_point_and_project_file(dir, name)
+    end
+    end
+end
+function _entry_point_and_project_file(dir::String, name::String)::EntryPointAndProjectFile
     dir_name = joinpath(dir, name)
     path, project_file = entry_point_and_project_file_inside(dir_name, name)
     path === nothing || return path, project_file
