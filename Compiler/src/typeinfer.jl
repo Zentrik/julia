@@ -2224,6 +2224,10 @@ struct CompilationQueue
     CompilationQueue(queue::CompilationQueue;
         interp::Union{AbstractInterpreter,Nothing}
     ) = new(empty!(queue.tocompile), empty!(queue.inspected), interp)
+
+    # Continue with `queue`, skipping what it has inspected already
+    CompilationQueue(queue::CompilationQueue, interp::AbstractInterpreter) =
+        new(queue.tocompile, queue.inspected, interp)
 end
 
 Base.push!(queue::CompilationQueue, item) = push!(queue.tocompile, item)
@@ -2642,7 +2646,64 @@ end
 # This is a bridge for the C code calling `jl_typeinf_func()` on a single Method match
 function typeinf_ext_toplevel(mi::MethodInstance, world::UInt, source_mode::UInt8)
     interp = NativeInterpreter(world)
-    return typeinf_ext_toplevel(interp, mi, source_mode)
+    ci = typeinf_ext_toplevel(interp, mi, source_mode)
+    if ccall(:jl_can_compile_image_early, Cint, ()) != 0
+        compile_image_code_early!(EARLY_IMAGE_CODE)
+    end
+    return ci
+end
+
+# The code of a package image that is compiled while the package is still being loaded
+mutable struct EarlyImageCode
+    @atomic busy::Bool
+    const seen::RefValue{Csize_t}  # how much of the inferred code was looked at
+    queue::CompilationQueue
+    const emitted::IdSet{CodeInstance}
+    const codeinfos::Vector{Any}   # code that is not enough for a shard yet
+    size::Int                      # number of statements in `codeinfos`
+end
+const EARLY_IMAGE_CODE = EarlyImageCode(false, RefValue{Csize_t}(0), CompilationQueue(; interp = nothing),
+                                        IdSet{CodeInstance}(), Any[], 0)
+
+# Smaller shards are ready sooner, but more calls between them go through slots
+const EARLY_SHARD_SIZE = 6000
+
+# Do for the code inferred since the last call what `collect_and_infer_code` does for all code
+# at the end, and compile it on other threads, in shards of `EARLY_SHARD_SIZE` statements. At
+# the end, the image uses what it needs of this and compiles only the rest.
+function compile_image_code_early!(early::EarlyImageCode)
+    (@atomicswap early.busy = true) && return nothing # called from below, or from another thread
+    new_used = ccall(:jl_compute_new_used_ci_since, Any, (Ptr{Csize_t}, Csize_t), early.seen, 100)
+    if new_used !== nothing
+        world = get_world_counter()
+        worklist = Any[]
+        for ci in new_used::Vector{Any}
+            if ci isa CodeInstance && ci.owner === nothing && ci.max_world === typemax(UInt)
+                enqueue_specialization!(false, worklist, get_ci_mi(ci))
+            end
+        end
+        early.queue = queue = CompilationQueue(early.queue, NativeInterpreter(world; codegen = IdDict{CodeInstance,CodeInfo}()))
+        for mi in worklist
+            mi = process_method_instance_for_compilation(mi, world)
+            mi === nothing || push!(queue, mi)
+        end
+        codeinfos = early.codeinfos
+        i = length(codeinfos)
+        compile!(codeinfos, queue; external_linkage = true, early.emitted)
+        while i < length(codeinfos)
+            i += 1
+            src = codeinfos[i]
+            src isa CodeInfo || continue
+            early.size += length(src.code)
+            if early.size >= EARLY_SHARD_SIZE
+                ccall(:jl_compile_image_code_early, Cvoid, (Any,), codeinfos[1:i])
+                deleteat!(codeinfos, 1:i)
+                early.size = i = 0
+            end
+        end
+    end
+    @atomic early.busy = false
+    return nothing
 end
 
 function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
