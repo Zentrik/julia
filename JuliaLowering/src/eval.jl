@@ -250,18 +250,13 @@ struct SourceByteTable
     end
 end
 function SourceByteTable(sf::SourceCode, spans::Vector{Tuple{Int32, Int32}})
-    # Trim all newlines outside SBT's range
-    line_starts = map(ls->Int32(ls+sf.byte_offset), sf.line_starts)
-    first_line = sf.first_line
-    while length(line_starts) >= 2 && line_starts[2] <= spans[1][1]
-        popfirst!(line_starts)
-        first_line += 1
-    end
-    max_byte = maximum(maximum, spans)
-    while !isempty(line_starts) && max_byte < line_starts[end]
-        pop!(line_starts)
-    end
-    SourceByteTable(Symbol(sf.filename), first_line, spans, line_starts)
+    # Keep only the line starts in SBT's range. The file may have many more, and
+    # this runs for every lowered statement, so don't copy or scan them all.
+    offset = sf.byte_offset
+    lo = searchsortedlast(sf.line_starts, spans[1][1] - offset)
+    hi = searchsortedlast(sf.line_starts, maximum(maximum, spans) - offset)
+    line_starts = Int32[ls + offset for ls in @view sf.line_starts[lo:hi]]
+    SourceByteTable(Symbol(sf.filename), sf.first_line + lo - 1, spans, line_starts)
 end
 
 function _take32(io::IOBuffer, n::Integer)
