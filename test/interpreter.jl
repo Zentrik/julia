@@ -53,3 +53,70 @@ let code = """
     """
     @test read(`$(Base.julia_cmd()) --startup-file=no --compile=min -e $code`, String) == "ok"
 end
+
+# Calls of a macro expander that has no code yet run in the interpreter, unless its body or
+# the user asks for the compiler
+let code = """
+    const interp = unsafe_load(cglobal(:jl_fptr_interpret_call_addr, Ptr{Cvoid}))
+    isinterpreted(f) = only(methods(f)).unspecialized.cache.invoke === interp
+    ex(m, args...) = macroexpand(Main, Expr(:macrocall, m, LineNumberNode(1, :none), args...))
+    macro plain(x)
+        return esc(x)
+    end
+    macro loop(n)
+        s = 0
+        for i in 1:n
+            try
+                isodd(i) && error("odd")
+                s += i
+            catch
+                s += 1
+            end
+        end
+        return s
+    end
+    macro vararg(xs...)
+        return Expr(:tuple, map(esc, xs)...)
+    end
+    macro ccalls(x)
+        ccall(:jl_gc_safepoint, Cvoid, ())
+        return x
+    end
+    macro forced(x)
+        Base.Experimental.@force_compile
+        return x
+    end
+    macro hinted(x)
+        return x
+    end
+    var"@sparam"(::LineNumberNode, ::Module, ::T) where {T} = QuoteNode(T)
+    macro fails(x)
+        error("no expansion")
+    end
+    @assert ex(Symbol("@plain"), 1) === 1 && isinterpreted(var"@plain")
+    @assert ex(Symbol("@loop"), 100) === 2550 + 50 && isinterpreted(var"@loop")
+    @assert ex(Symbol("@vararg"), 1, 2) == :((1, 2)) && isinterpreted(var"@vararg")
+    @assert ex(Symbol("@sparam"), 1) == QuoteNode(Int) && isinterpreted(var"@sparam")
+    @assert ex(Symbol("@sparam"), :a) == QuoteNode(Symbol)
+    @assert ex(Symbol("@ccalls"), 1) === 1 && !isinterpreted(var"@ccalls")
+    @assert ex(Symbol("@forced"), 1) === 1 && !isinterpreted(var"@forced")
+    # `precompile` still makes native code, which later calls use
+    @assert precompile(var"@hinted", (LineNumberNode, Module, Int))
+    @assert ex(Symbol("@hinted"), 1) === 1 && !isinterpreted(var"@hinted")
+    # the expander's frame is in the backtrace
+    frames = try
+        ex(Symbol("@fails"), 1)
+    catch
+        stacktrace(catch_backtrace())
+    end
+    @assert any(fr -> fr.func === Symbol("@fails") && !fr.from_c, frames)
+    # redefinition
+    @eval macro plain(x)
+        return 2
+    end
+    @assert ex(Symbol("@plain"), 1) === 2
+    print("ok")
+    """
+    cmd = `$(Base.julia_cmd()) --startup-file=no --compile=yes --track-allocation=none`
+    @test read(`$cmd -e $code`, String) == "ok"
+end

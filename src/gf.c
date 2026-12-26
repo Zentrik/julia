@@ -4410,6 +4410,29 @@ static jl_value_t *normalize_to_cacheable_sig(jl_method_instance_t *mi JL_PROPAG
     return mi2->specTypes;
 }
 
+// Whether to interpret the calls of a method that has no code yet, although compilation is
+// enabled. This is so for macro expanders, which mostly run a few times per process, on small
+// inputs: compiling the unspecialized code of one takes longer than all of its calls.
+static int jl_should_interpret_macro(jl_method_t *def, jl_method_instance_t *unspec, size_t world) JL_CANSAFEPOINT
+{
+    if (!jl_is_method(def) || !jl_method_is_macro(def))
+        return 0;
+    if (def->source == NULL || def->source == jl_nothing)
+        return 0;
+    // an explicit `--compile` or `@compiler_options compile` setting takes precedence,
+    // and the interpreter does not attribute allocations to lines
+    if (jl_options.compile_enabled != JL_OPTIONS_COMPILE_DEFAULT ||
+        jl_get_module_compile(def->module) != -1 ||
+        jl_options.malloc_log != JL_LOG_NONE)
+        return 0;
+    jl_code_info_t *src = jl_code_for_interpreter(unspec, world);
+    // the method only holds `src` until another thread publishes its own copy
+    JL_GC_PUSH1(&src);
+    int interpretable = !jl_code_requires_compiler(src, 1);
+    JL_GC_POP();
+    return interpretable;
+}
+
 static jl_code_instance_t *jl_compile_method_very_internal(jl_method_instance_t *mi JL_PROPAGATES_ROOT, size_t world,
     jl_value_t *F, jl_value_t **args, uint32_t nargs,
     enum internal_compilation_triggers cause) JL_CANSAFEPOINT
@@ -4606,7 +4629,13 @@ static jl_code_instance_t *jl_compile_method_very_internal(jl_method_instance_t 
                             jl_typeinf_timing_end(inference_start, is_recompile);
                             jl_throw(jl_new_struct(jl_missingcodeerror_type, (jl_value_t*)mi));
                         }
-                        jl_generate_fptr_for_unspecialized(codeinst);
+                        // without a call to run (`precompile`, `code_native`), the request
+                        // is for native code
+                        int is_call = cause != TRIGGER_FOREIGN || F != NULL;
+                        if (is_call && jl_should_interpret_macro(def, unspec, world))
+                            jl_atomic_cmpswap(&codeinst->invoke, &ucache_invoke, jl_fptr_interpret_call);
+                        else
+                            jl_generate_fptr_for_unspecialized(codeinst);
                     }
                 }
                 if (need_copy_to_mi_cache(mi->sparam_vals, unspec, cause)) {
