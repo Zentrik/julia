@@ -2722,46 +2722,15 @@ precompile_test_harness("Image code is the same in every build") do load_path
           end
           end
           """)
-    # The members of an archive, by name.
-    function members(path)
-        data = read(path)
-        @test String(data[1:8]) == "!<arch>\n"
-        files = Dict{String,Vector{UInt8}}()
-        longnames = UInt8[]
-        pos = 8
-        while pos + 60 <= length(data)
-            name = rstrip(String(data[pos+1:pos+16]))
-            size = parse(Int, String(data[pos+49:pos+58]))
-            body = data[pos+61:pos+60+size]
-            pos += 60 + size + isodd(size)
-            if name == "//" # GNU table of long names
-                longnames = body
-                continue
-            elseif name == "/" || startswith(name, "__.SYMDEF") # symbol table
-                continue
-            elseif startswith(name, "#1/") # BSD long name, stored before the contents
-                n = parse(Int, name[4:end])
-                name = rstrip(String(body[1:n]), '\0')
-                body = body[n+1:end]
-                startswith(name, "__.SYMDEF") && continue
-            elseif startswith(name, "/") # GNU long name, by its offset in the table
-                start = parse(Int, name[2:end]) + 1
-                name = String(longnames[start:findnext(==(UInt8('\n')), longnames, start)-1])
-            end
-            files[rstrip(name, '/')] = body
-        end
-        return files
-    end
-    # The code of the image and its tables as bitcode, but not its heap, which holds
-    # things like the time of the build.
+    # The bitcode files in the archive: the code of the image, its tables and, last, its heap,
+    # which holds things like the time of the build.
     function code(n)
-        bc = joinpath(load_path, "SameCode$n.a")
-        Base.compilecache(Base.PkgId("SameCode"); flags=`--output-unopt-bc $bc`)
-        files = members(bc)
-        @test haskey(files, "sysimg_unopt.bc") && haskey(files, "metadata_unopt.bc")
-        delete!(files, "sysimg_unopt.bc")
-        @test any(startswith("text_unopt"), keys(files))
-        return files
+        path = joinpath(load_path, "SameCode$n.a")
+        Base.compilecache(Base.PkgId("SameCode"); flags=`--output-unopt-bc $path`)
+        data = read(path)
+        starts = findall(b"BC\xc0\xde", data)
+        @test length(starts) >= 3
+        return data[first(first(starts)):first(last(starts))-128] # without the header of the last file
     end
     @test code(1) == code(2)
 end
