@@ -19,6 +19,7 @@
 #include <llvm/IR/Verifier.h>
 
 #include <llvm/IR/InlineAsm.h>
+#include <llvm/IR/Intrinsics.h>
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 
 #include "julia.h"
@@ -71,6 +72,16 @@ void LowerPTLS::set_pgcstack_attrs(CallInst *pgcstack) const
     pgcstack->addFnAttr(Attribute::NoUnwind);
 }
 
+// EXPERIMENT SWITCH, not part of the change: JULIA_JITFIXED_OFF=tls (or all) turns it off.
+static bool jitfixed_tls_on()
+{
+    static const bool On = [] {
+        const char *Off = getenv("JULIA_JITFIXED_OFF");
+        return !(Off && (strstr(Off, "tls") || strstr(Off, "all")));
+    }();
+    return On;
+}
+
 Instruction *LowerPTLS::emit_pgcstack_tp(Value *offset, Instruction *insertBefore) const
 {
     IRBuilder<> builder(insertBefore);
@@ -87,6 +98,14 @@ Instruction *LowerPTLS::emit_pgcstack_tp(Value *offset, Instruction *insertBefor
         auto tp = InlineAsm::get(FunctionType::get(PointerType::get(builder.getContext(), 0), {offset->getType()}, false),
                                  asm_str, "=&r,r,~{dirflag},~{fpsr},~{flags}", false);
         tls = builder.CreateCall(tp, {offset}, "pgcstack");
+    } else if (TargetTriple.getArch() == Triple::x86_64 && TargetTriple.isOSBinFormatELF() && jitfixed_tls_on()) {
+        // The same instruction as the `movq %fs:0, $0` below, without inline assembly: for
+        // every function that contains some, the asm printer sets up an assembly parser,
+        // which costs more than emitting a small function does.
+        Type *T_ptr = PointerType::get(builder.getContext(), 0);
+        Function *tp = Intrinsic::getOrInsertDeclaration(M, Intrinsic::thread_pointer, ArrayRef<Type*>(T_ptr));
+        tls = builder.CreateCall(tp, {}, "thread_ptr");
+        tls = builder.CreateInBoundsGEP(Type::getInt8Ty(builder.getContext()), tls, {offset}, "tls_ppgcstack");
     } else {
         // AArch64/ARM doesn't seem to have this issue.
         // (Possibly because there are many more registers and the offset is
