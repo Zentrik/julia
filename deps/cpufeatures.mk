@@ -8,7 +8,13 @@ CPUFEATURES_CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -fno-exceptions -fno-rtti $
 CPUFEATURES_MFLAGS  := CC="$(CC)" CXX="$(CXX)" CFLAGS="$(CFLAGS) $(CPUFEATURES_CFLAGS)" CXXFLAGS="$(CXXFLAGS) $(CPUFEATURES_CXXFLAGS)" AR="$(AR)" ARCH=$(ARCH)
 CPUFEATURES_BUILDDIR := $(BUILDDIR)/$(CPUFEATURES_SRC_DIR)
 
-$(CPUFEATURES_BUILDDIR)/build-compiled: $(CPUFEATURES_BUILDDIR)/source-extracted
+# Read each CPUID leaf once: 70 CPUID instructions per process start take 0.4 ms in a virtual machine
+$(CPUFEATURES_BUILDDIR)/cpufeatures-cpuid-once.patch-applied: $(CPUFEATURES_BUILDDIR)/source-extracted
+	cd $(dir $@) && \
+		patch -p1 -f < $(SRCDIR)/patches/cpufeatures-cpuid-once.patch
+	echo 1 > $@
+
+$(CPUFEATURES_BUILDDIR)/build-compiled: $(CPUFEATURES_BUILDDIR)/cpufeatures-cpuid-once.patch-applied
 	$(MAKE) -C $(dir $<) $(CPUFEATURES_MFLAGS) lib
 	echo 1 > $@
 
