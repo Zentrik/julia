@@ -60,6 +60,7 @@ using namespace llvm;
 #else
 #include <semaphore.h>
 #include <fcntl.h>
+#include <time.h>
 #endif
 
 #ifdef USE_TRACY
@@ -117,6 +118,26 @@ struct JobserverClient {
 #endif
         }
         return got;
+    }
+    // Wait up to `ms` milliseconds for one token; returns the number acquired.
+    // Blocking matters: a freed token is usually retaken within milliseconds by
+    // the next package to start, so polling can miss every one of them.
+    unsigned acquire_wait(unsigned ms) {
+        if (!active())
+            return 0;
+#if defined(_OS_WINDOWS_)
+        return WaitForSingleObject(sem, ms) == WAIT_OBJECT_0;
+#elif defined(_OS_DARWIN_)
+        uv_sleep(ms); // no sem_timedwait
+        return acquire(1);
+#else
+        struct timespec deadline;
+        clock_gettime(CLOCK_REALTIME, &deadline);
+        uint64_t ns = deadline.tv_nsec + ms * (uint64_t)1000000;
+        deadline.tv_sec += ns / 1000000000;
+        deadline.tv_nsec = ns % 1000000000;
+        return sem_timedwait(sem, &deadline) == 0;
+#endif
     }
     void release(unsigned n) {
         if (!active())
@@ -2068,7 +2089,7 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, Stri
     // shared queue. The partition count fixes the shard layout; the pool size
     // only controls how many compile concurrently. Without a jobserver the pool
     // is `workers` threads. With one it is elastic: it starts with the
-    // baseline thread plus whatever tokens are free, polls for tokens released
+    // baseline thread plus whatever tokens are free, waits for tokens released
     // by sibling workers while unclaimed partitions remain, and returns each
     // token as soon as its thread runs out of work.
     {
@@ -2160,6 +2181,8 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, Stri
                 break;
             unsigned want = std::min(threads - claimed, workers - spawned);
             unsigned got = jobserver->acquire(want);
+            if (!got) // time out to notice when the last partition is claimed
+                got = jobserver->acquire_wait(100);
             if (got) {
                 {
                     std::lock_guard<std::mutex> lock(pool_mutex);
@@ -2168,9 +2191,6 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, Stri
                 }
                 for (unsigned k = 0; k < got; k++)
                     spawn_worker();
-            }
-            else {
-                uv_sleep(100);
             }
         }
 
