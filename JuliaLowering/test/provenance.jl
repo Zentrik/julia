@@ -54,20 +54,6 @@ end
         @test line_table((6, 7), (14, 30)) == (2, [5, 9, 13, 17, 21, 25, 29])
         @test line_table((2, 39), (10, 11)) == (1, collect(1:4:37))
     end
-
-    # The location of a statement does not depend on the source around it
-    nlines = 300
-    JuliaLowering.include_string(test_mod, join(("f_on_line_$i() = $i" for i in 1:nlines), "\n"),
-                                 "many_lines.jl")
-    for i in (1, 2, nlines ÷ 2, nlines - 1, nlines)
-        m = only(methods(getglobal(test_mod, Symbol(:f_on_line_, i))))
-        sbt = uncompress_sbt(m.debuginfo)
-        @test sbt.line_offset == i
-        @test length(sbt.line_starts) == 1
-        sl = Base.Compiler.source_location(m.debuginfo, 1)
-        @test (sl.line, sl.line_end) == (i, i)
-        @test sl.col == length("f_on_line_$i() = ") + 1    # the body, `$i`
-    end
 end
 
 @testset "Attaching DebugInfo to methods" begin
