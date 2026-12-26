@@ -157,8 +157,7 @@ function repl_workload()
         orig_stdin = stdin
         orig_stdout = stdout
         orig_stderr = stderr
-        # Most sessions run in a color terminal, where the REPL styles the input and what it
-        # prints. Ask for that here, as `TERM` is empty and this process may have `--color=no`.
+        # Most sessions run in a color terminal, but `TERM` is empty here
         orig_have_color = Base.have_color
         Base.have_color = true
         repltask = @task try
@@ -227,13 +226,11 @@ let
             precompile(Tuple{typeof(Base.setindex!), Base.Dict{Any, Any}, Any, Char})
             precompile(Tuple{typeof(Base.setindex!), Base.Dict{Any, Any}, Any, Int})
             precompile(Tuple{typeof(Base.delete!), Base.Set{Any}, String})
-            # The prompt of the Pkg mode before Pkg is loaded: the workload cannot enter it,
-            # as that loads Pkg.
+            # The prompt of the Pkg mode, which the workload can't enter without loading Pkg
             precompile(Tuple{typeof(REPL.Pkg_promptf)})
             precompile(Tuple{typeof(REPL.projname), String})
             precompile(Tuple{typeof(REPL.safe_realpath), String})
-            # The blink of the prompt for a key that does nothing, which `LineEdit.beep` skips
-            # in the workload as it is not interactive.
+            # `LineEdit.beep`, which does nothing in the workload as it is not interactive
             precompile(Tuple{typeof(Core.kwcall), @NamedTuple{beeping::Bool}, typeof(REPL.LineEdit.refresh_multi_line), REPL.Terminals.TTYTerminal, REPL.LineEdit.PromptState})
         finally
             ccall(:jl_tag_newly_inferred_disable, Cvoid, ())
