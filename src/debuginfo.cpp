@@ -515,37 +515,24 @@ done:
     return std::make_pair(strdup(name), false);
 }
 
-namespace {
-// A lookup of the function's name in the symbol table of its object file, to be done
-// only if the debug info has no name for the address: the first lookup in an object reads
-// its whole symbol table.
-struct deferred_symbol_name_t {
-    object::SectionRef Section;
-    std::map<uintptr_t, StringRef, std::greater<size_t>> *symbolmap;
-    uint64_t slide;
-    bool inimage;
-    bool untrusted_dladdr;
-};
-}  // anonymous namespace
-
-static void get_function_name_and_base(llvm::object::SectionRef Section, std::map<uintptr_t, StringRef, std::greater<size_t>> *symbolmap,
-                                       size_t pointer, uint64_t slide, bool inimage,
-                                       void **saddr, char **name, bool untrusted_dladdr) JL_NOTSAFEPOINT;
-
 // *frames is a one element array containing whatever we could come up
 // with for the current frame. here we'll try to expand it using debug info
 // func_name and file_name are either NULL or malloc'd pointers
 static int lookup_pointer(
         object::SectionRef Section, DIContext *context,
         jl_frame_t **frames, size_t pointer, uint64_t slide,
-        bool demangle, bool noInline, const deferred_symbol_name_t *symname=nullptr) JL_NOTSAFEPOINT
+        bool demangle, bool noInline) JL_NOTSAFEPOINT
 {
     // This function is not allowed to reference any TLS variables
     // since it can be called from an unmanaged thread on OSX.
     if (!context || !Section.getObject()) {
-        if (symname)
-            get_function_name_and_base(symname->Section, symname->symbolmap, pointer, symname->slide, symname->inimage,
-                                       nullptr, &(*frames)[0].func_name, symname->untrusted_dladdr);
+        if (!(*frames)[0].func_name) {
+            // The debug info names nearly every function, so `jl_getDylibFunctionInfo` leaves
+            // the name to here: the first lookup in an object file reads its whole symbol table.
+            uint64_t symslide;
+            jl_dylib_DI_for_fptr(pointer, &Section, &symslide, &context, false, nullptr,
+                                 nullptr, nullptr, &(*frames)[0].func_name, nullptr);
+        }
         if (demangle) {
             char *oldname = (*frames)[0].func_name;
             if (oldname != NULL) {
@@ -570,7 +557,7 @@ static int lookup_pointer(
     // DWARFContext/DWARFUnit update some internal tables during these queries, so
     // a lock is needed.
     if (!jl_lock_profile_wr())
-        return lookup_pointer(object::SectionRef(), NULL, frames, pointer, slide, demangle, noInline, symname);
+        return lookup_pointer(object::SectionRef(), NULL, frames, pointer, slide, demangle, noInline);
     auto inlineInfo = context->getInliningInfoForAddress(makeAddress(Section, pointer + slide), infoSpec);
     jl_unlock_profile_wr();
 
@@ -578,7 +565,7 @@ static int lookup_pointer(
     int n_frames = inlineInfo.getNumberOfFrames();
     if (n_frames == 0) {
         // no line number info available in the context, return without the context
-        return lookup_pointer(object::SectionRef(), NULL, frames, pointer, slide, demangle, noInline, symname);
+        return lookup_pointer(object::SectionRef(), NULL, frames, pointer, slide, demangle, noInline);
     }
     if (noInline)
         n_frames = 1;
@@ -1127,11 +1114,8 @@ static object::SectionRef getModuleSectionForAddress(const object::ObjectFile *o
 }
 
 
-// If `symname` is given, the name is not looked up in the symbol table here: `*symname` is
-// set to what `lookup_pointer` needs to do that later.
-static bool dylib_DI_for_fptr(size_t pointer, object::SectionRef *Section, uint64_t *slide, llvm::DIContext **context,
-    bool onlyImage, bool *isImage, uint64_t *_fbase, void **saddr, char **name, char **filename,
-    deferred_symbol_name_t *symname) JL_NOTSAFEPOINT
+bool jl_dylib_DI_for_fptr(size_t pointer, object::SectionRef *Section, uint64_t *slide, llvm::DIContext **context,
+    bool onlyImage, bool *isImage, uint64_t *_fbase, void **saddr, char **name, char **filename) JL_NOTSAFEPOINT
 {
     *Section = object::SectionRef();
     *context = NULL;
@@ -1248,18 +1232,8 @@ static bool dylib_DI_for_fptr(size_t pointer, object::SectionRef *Section, uint6
     // Assume we only need base address for sysimg for now
     if (!inimage || 0 == image_info.fptrs.nptrs)
         saddr = nullptr;
-    if (symname) {
-        *symname = {*Section, entry.symbolmap, entry.slide, inimage, untrusted_dladdr};
-        name = nullptr;
-    }
     get_function_name_and_base(*Section, entry.symbolmap, pointer, entry.slide, inimage, saddr, name, untrusted_dladdr);
     return true;
-}
-
-bool jl_dylib_DI_for_fptr(size_t pointer, object::SectionRef *Section, uint64_t *slide, llvm::DIContext **context,
-    bool onlyImage, bool *isImage, uint64_t *_fbase, void **saddr, char **name, char **filename) JL_NOTSAFEPOINT
-{
-    return dylib_DI_for_fptr(pointer, Section, slide, context, onlyImage, isImage, _fbase, saddr, name, filename, nullptr);
 }
 
 // *name and *filename should be either NULL or malloc'd pointer
@@ -1292,22 +1266,21 @@ static int jl_getDylibFunctionInfo(jl_frame_t **frames, size_t pointer, int skip
     bool isImage;
     void *saddr;
     uint64_t fbase;
-    deferred_symbol_name_t symname{};
-    if (!dylib_DI_for_fptr(pointer, &Section, &slide, &context, skipC, &isImage, &fbase, &saddr, &frame0->func_name, &frame0->file_name, &symname)) {
+    if (!jl_dylib_DI_for_fptr(pointer, &Section, &slide, &context, skipC, &isImage, &fbase, &saddr, nullptr, &frame0->file_name)) {
         frame0->fromC = 1;
         return 1;
     }
     frame0->fromC = !isImage;
     if (isImage && saddr) {
         frame0->ci = getJITDebugRegistry().lookup_image_cinst(fbase, saddr);
-        // A jlcall wrapper has no debug info, so its name would come from the symbol table.
-        // It counts as a C frame: a caller that skips those does not need the name.
+        // A jlcall wrapper has no debug info and counts as a C frame, so a caller that skips
+        // those does not need its name.
         if (skipC && frame0->ci && saddr == (void*)jl_atomic_load_relaxed(&frame0->ci->invoke)) {
             frame0->fromC = 1;
             return 1;
         }
     }
-    return lookup_pointer(Section, context, frames, pointer, slide, isImage, noInline, &symname);
+    return lookup_pointer(Section, context, frames, pointer, slide, isImage, noInline);
 }
 
 int jl_DI_for_fptr(uint64_t fptr, uint64_t *symsize, uint64_t *slide,
