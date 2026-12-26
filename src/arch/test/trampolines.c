@@ -39,6 +39,26 @@ extern int jl_printf(void *, const char *, ...);
 extern void jl_gc_collect(void);
 extern int jl_exit(int);
 
+#if defined(__linux__) && defined(__x86_64__)
+// Loading libjulia-codegen on first use: until then, the slot of a function
+// that needs it holds `<name>_lazy`, which gets to `jl_codegen_lazy_resolve`
+// (cli/loader_lib.c) with the address of the slot. The call must go on to what
+// that returns as if nothing happened in between.
+#define HAVE_LAZY_RESOLVER 1
+extern void jl_dump_function_ir_lazy(void);
+extern void jl_dump_method_asm_lazy(void);
+extern void jl_get_llvmf_defn_lazy(void);
+extern void jl_get_llvm_function_lazy(void);
+extern void jl_get_llvm_module_lazy(void);
+extern int64_t jl_dump_function_ir(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
+                                   int64_t, int64_t, int64_t, int64_t);
+extern double jl_dump_method_asm(double, double, double, double, double, double,
+                                 double, double, double, double, float, int32_t);
+extern big_t jl_get_llvmf_defn(big_t, int8_t, int16_t);
+extern int jl_get_llvm_function(void *, const char *, ...);
+extern void jl_get_llvm_module(void);
+#endif
+
 // in another shared library (trampolines_other_lib.c)
 extern int other_lib_target(int);
 // The caller's own data, read after calling into the other library: the call
@@ -81,6 +101,40 @@ static __attribute__((noinline)) int target_varargs(void *p, const char *fmt, ..
     return p == (void*)fmt && strcmp(fmt, "%d %f %ld") == 0 && i == 7 && d == 2.5 && l == 1L << 30;
 }
 
+#ifdef HAVE_LAZY_RESOLVER
+static void *volatile lazy_target;
+static void **volatile lazy_slot;
+static volatile int lazy_calls;
+static volatile int lazy_aligned = 1;
+
+// Loading the library may leave anything in the registers that a call may change.
+static __attribute__((noinline)) void clobber_registers(void)
+{
+    __asm__ volatile (
+        "mov $-1,%%rax\n\tmov %%rax,%%rcx\n\tmov %%rax,%%rdx\n\tmov %%rax,%%rsi\n\t"
+        "mov %%rax,%%rdi\n\tmov %%rax,%%r8\n\tmov %%rax,%%r9\n\tmov %%rax,%%r10\n\t"
+        "mov %%rax,%%r11\n\t"
+        "movq %%rax,%%xmm0\n\tmovq %%rax,%%xmm1\n\tmovq %%rax,%%xmm2\n\tmovq %%rax,%%xmm3\n\t"
+        "movq %%rax,%%xmm4\n\tmovq %%rax,%%xmm5\n\tmovq %%rax,%%xmm6\n\tmovq %%rax,%%xmm7\n\t"
+        "movq %%rax,%%xmm8\n\tmovq %%rax,%%xmm9\n\tmovq %%rax,%%xmm10\n\tmovq %%rax,%%xmm11\n\t"
+        "movq %%rax,%%xmm12\n\tmovq %%rax,%%xmm13\n\tmovq %%rax,%%xmm14\n\tmovq %%rax,%%xmm15"
+        ::: "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11",
+            "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7",
+            "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15", "memory");
+}
+
+// stands in for the loader's, which loads the library and patches the slots
+__attribute__((visibility("hidden"))) void *jl_codegen_lazy_resolve(void **slot)
+{
+    lazy_aligned &= STACK_ALIGNED_AT_ENTRY();
+    lazy_calls++;
+    lazy_slot = slot;
+    void *target = lazy_target;
+    clobber_registers();
+    return target;
+}
+#endif
+
 static __attribute__((noinline)) void target_backtrace(void)
 {
     caller_ip = RETURN_IP();
@@ -104,6 +158,8 @@ static __attribute__((noinline)) void call_backtrace(void)
 static step_fn_t tramp_fn;
 static step_chain_t callers, callers_lu;
 static int step_bad;
+// whether the code sampled has a frame of its own for part of its instructions
+static int step_own_frame;
 
 static __attribute__((noinline)) void step_target(void)
 {
@@ -158,9 +214,10 @@ static void step_sample_trampoline(ucontext_t *uc, step_fn_t *fn)
 #endif
 #ifdef HAVE_FP_BACKTRACE
     // the trampoline keeps the caller's frame pointer: from it, the walk
-    // finds the caller's callers
+    // finds the caller's callers (and the caller too, from a frame of its own)
     step_fp_unwind(uc, &fp);
-    ok &= step_fp_chain_ok(&fp, &callers) && fp.n > 0 && step_chain_has(&callers, 1, fp.ips[0]);
+    ok &= step_fp_chain_ok(&fp, &callers) && fp.n > 0 &&
+          (step_chain_has(&callers, 1, fp.ips[0]) || (step_own_frame && step_chain_has(&callers, 0, fp.ips[0])));
 #endif
     if (!ok && step_bad++ < 8) {
         fprintf(stderr, "  unwinding from %s+%#lx:\n", fn->name, (unsigned long)(UC_PC(uc) - fn->lo));
@@ -202,6 +259,49 @@ static void step_trampoline(void)
     if (step_bad)
         fprintf(stderr, "  (%d of %d instructions sampled)\n", step_bad, tramp_fn.samples);
 }
+
+#ifdef HAVE_LAZY_RESOLVER
+static __attribute__((noinline)) void step_run_lazy(void)
+{
+    if (callers.n == 1) {
+        step_pause();
+        capture_callers();
+        step_resume();
+    }
+    jl_get_llvm_module();
+    __asm__ volatile ("" ::: "memory"); // keep the call out of tail position
+}
+
+// The same from every instruction on the way through the resolver, which has a
+// frame of its own while it calls `jl_codegen_lazy_resolve`.
+static void step_lazy_resolver(void)
+{
+    step_fn_t fns[3], run_fn;
+    if (!step_find_function(&fns[0], "jl_get_llvm_module") ||
+        !step_find_function(&fns[1], "jl_get_llvm_module_lazy") ||
+        !step_find_function(&fns[2], "jl_codegen_lazy_resolver") ||
+        !step_find_function(&run_fn, "step_run_lazy")) {
+        archtest_failures++;
+        return;
+    }
+    memset(&callers, 0, sizeof(callers));
+    memset(&callers_lu, 0, sizeof(callers_lu));
+    step_chain_add_return_into(&callers, &run_fn);
+    step_chain_add_return_into(&callers_lu, &run_fn);
+    step_bad = 0;
+    step_own_frame = 1;
+    jl_get_llvm_module_addr = (void*)jl_get_llvm_module_lazy;
+    lazy_target = (void*)step_target;
+    int calls = lazy_calls;
+    step_functions(fns, 3, step_run_lazy, step_sample_trampoline);
+    step_own_frame = 0;
+    CHECK(lazy_calls == calls + 1);
+    CHECK(fns[0].samples > 0 && fns[1].samples > 0 && fns[2].samples > 30);
+    CHECK(step_bad == 0);
+    if (step_bad)
+        fprintf(stderr, "  (%d of %d instructions sampled)\n", step_bad, fns[0].samples + fns[1].samples + fns[2].samples);
+}
+#endif
 #endif
 
 int main(void)
@@ -234,8 +334,50 @@ int main(void)
 #ifdef HAVE_FP_BACKTRACE
     CHECK(backtrace_index(&fp_bt, direct_caller_ip) >= 0);
 #endif
+#ifdef HAVE_LAZY_RESOLVER
+    // a slot that holds its lazy stub: every call asks the resolver, as long as
+    // that does not patch the slot
+    jl_dump_function_ir_addr = (void*)jl_dump_function_ir_lazy;
+    jl_dump_method_asm_addr = (void*)jl_dump_method_asm_lazy;
+    jl_get_llvmf_defn_addr = (void*)jl_get_llvmf_defn_lazy;
+    jl_get_llvm_function_addr = (void*)jl_get_llvm_function_lazy;
+    jl_get_llvm_module_addr = (void*)jl_get_llvm_module_lazy;
+    aligned = 0;
+    lazy_target = (void*)target_ints;
+    CHECK(jl_dump_function_ir(1, 2, 3, 4, 5, 6, 7, 8, 9, 10) == 385);
+    CHECK(lazy_slot == &jl_dump_function_ir_addr);
+    CHECK(aligned);
+    lazy_target = (void*)target_floats;
+    CHECK(jl_dump_method_asm(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0.5f, -1) == 385 + 5.5 - 12);
+    CHECK(lazy_slot == &jl_dump_method_asm_addr);
+    lazy_target = (void*)target_struct;
+    r = jl_get_llvmf_defn(x, -3, 300);
+    CHECK(r.a == 1 && r.b == 303 && r.c == 2 && r.d == 1);
+    lazy_target = (void*)target_varargs;
+    CHECK(jl_get_llvm_function((void*)fmt, fmt, 7, 2.5, 1L << 30));
+    CHECK(lazy_slot == &jl_get_llvm_function_addr);
+    CHECK(lazy_calls == 4);
+    // once the slot is patched, calls do not get to the resolver
+    jl_dump_function_ir_addr = (void*)target_ints;
+    CHECK(jl_dump_function_ir(1, 2, 3, 4, 5, 6, 7, 8, 9, 10) == 385);
+    CHECK(lazy_calls == 4);
+    // the target still returns straight to the caller
+    lazy_target = (void*)target_backtrace;
+    backtrace_fn = jl_get_llvm_module;
+    call_backtrace();
+    CHECK(lazy_calls == 5);
+    CHECK(lazy_aligned);
+    CHECK(caller_ip == direct_caller_ip);
+    CHECK(backtrace_index(&bt, direct_caller_ip) >= 0);
+#ifdef HAVE_FP_BACKTRACE
+    CHECK(backtrace_index(&fp_bt, direct_caller_ip) >= 0);
+#endif
+#endif
 #ifdef HAVE_ARCHSTEP
     step_trampoline();
+#ifdef HAVE_LAZY_RESOLVER
+    step_lazy_resolver();
+#endif
 #endif
     ARCHTEST_DONE("trampolines");
 }

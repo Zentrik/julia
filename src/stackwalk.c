@@ -11,6 +11,10 @@
 #include "threading.h"
 #include "julia_assert.h"
 
+#ifndef _OS_WINDOWS_
+#include <dlfcn.h>
+#endif
+
 // define `jl_unw_get` as a macro, since (like setjmp)
 // returning from the callee function will invalidate the context
 #ifdef _OS_WINDOWS_
@@ -1032,6 +1036,8 @@ JL_DLLEXPORT jl_value_t *jl_lookup_code_address(void *ip, int skipC) JL_CANSAFEP
     jl_task_t *ct = jl_current_task;
     jl_frame_t *frames = NULL;
     int8_t gc_state = jl_gc_safe_enter(ct->ptls);
+    // the lookup is in libjulia-codegen, which may not be loaded yet
+    jl_load_codegen_debuginfo(1);
     int n = jl_getFunctionInfo(&frames, (uintptr_t)ip, skipC, 0);
     jl_gc_safe_leave(ct->ptls, gc_state);
     jl_value_t *rs = (jl_value_t*)jl_alloc_svec(n);
@@ -1082,6 +1088,28 @@ static void jl_safe_fprint_codeloc(ios_t *s, const char* func_name, const char* 
 
 static void jl_fprint_debugloc(ios_t *s, jl_debuginfo_t *debuginfo, jl_value_t *func, size_t ip, int inlined) JL_NOTSAFEPOINT;
 
+// Set once a fatal signal is being reported. The handler of such a signal must not
+// load libjulia-codegen, so it prints code locations with what is loaded.
+_Atomic(int) jl_reporting_fatal_signal = 0;
+
+// Print what the dynamic linker knows about `ip`, without debug info lookup.
+static void jl_fprint_native_codeloc_nodebuginfo(ios_t *s, uintptr_t ip) JL_NOTSAFEPOINT
+{
+    const char *func_name = NULL;
+    const char *file_name = NULL;
+#ifndef _OS_WINDOWS_
+    Dl_info dlinfo;
+    if (dladdr((void*)ip, &dlinfo) != 0) {
+        func_name = dlinfo.dli_sname;
+        file_name = dlinfo.dli_fname;
+    }
+#endif
+    if (func_name)
+        jl_safe_fprint_codeloc(s, func_name, file_name ? file_name : "(unknown file)", -1, 0, 0, 0);
+    else
+        jl_safe_fprintf(s, "unknown function (ip: %p) at %s\n", (void*)ip, file_name ? file_name : "(unknown file)");
+}
+
 // Print function, file and line containing native instruction pointer `ip` by
 // looking up debug info. Prints multiple such frames when `ip` points to
 // inlined code.
@@ -1091,8 +1119,17 @@ void jl_fprint_native_codeloc(ios_t *s, uintptr_t ip) JL_NOTSAFEPOINT
     // it can be called from an unmanaged thread on OSX.
     // it means calling getFunctionInfo with noInline = 1
     jl_frame_t *frames = NULL;
-    int n = jl_getFunctionInfo(&frames, ip, 0, 0);
+    int n = 0;
     int i;
+    // The lookup is in libjulia-codegen, which may not be loaded yet. Do not wait
+    // for it: this thread may have stopped the one that is loading it.
+    if (jl_atomic_load_relaxed(&jl_reporting_fatal_signal) || jl_load_codegen_debuginfo(0))
+        n = jl_getFunctionInfo(&frames, ip, 0, 0);
+    if (n == 0) {
+        // libjulia-codegen is not loaded (or not used at all)
+        jl_fprint_native_codeloc_nodebuginfo(s, ip);
+        return;
+    }
 
     // Like StackTraces.lookup: when DWARF gives a statement index for the outermost
     // frame, rebuild the inlined frames from the CodeInstance debuginfo, since image

@@ -586,4 +586,28 @@
     YY(JLJITGetIRCompileLayer) \
 
 
+// When libjulia-codegen is loaded on first use (see cli/loader_lib.c and
+// src/codegen-stubs.c), a call to one of the functions above loads it, except
+// for the two lists below. Those keep their fallback until the library is
+// there: they run in signal handlers or under runtime locks, where it cannot be
+// loaded, or they are queries that the runtime makes in every process.
+
+// Until the library is loaded and initialized:
+#define JL_CODEGEN_LAZY_INIT_FUNCS(LL) \
+    LL(jl_init_codegen) \
+    LL(jl_teardown_codegen) \
+    LL(jl_jit_register_ci) \
+    LL(jl_jit_unregister_ci) \
+    LL(jl_jit_link_deferred_stubs) \
+    LL(jl_jit_total_bytes) \
+    LL(jl_objcache_disabled_notice) \
+    LL(jl_set_debuginfo_source_paths) \
+
+// Until the library is loaded (the debug info registry needs no initialization):
+#define JL_CODEGEN_LAZY_LOAD_FUNCS(LL) \
+    LL(jl_getFunctionInfo) \
+    LL(jl_getUnwindInfo) \
+    LL(jl_register_fptrs) \
+
+
 // end of file

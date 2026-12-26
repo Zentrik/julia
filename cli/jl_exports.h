@@ -67,3 +67,38 @@ static anonfunc **const jl_codegen_exported_func_addrs[] = {
     NULL
 };
 #undef XX
+
+// Loading libjulia-codegen on first use needs a resolver in the trampolines
+#if defined(_OS_LINUX_) && defined(_CPU_X86_64_)
+#define JL_CODEGEN_LAZY_SUPPORTED
+
+// When each codegen function leaves its fallback for the library, by index in the
+// lists above: 0 = a call to it loads the library, 1 = once the library is
+// initialized, 2 = once the library is loaded
+#define XX(name)    jl_codegen_idx_##name,
+enum {
+    JL_CODEGEN_EXPORTED_FUNCS(XX)
+    jl_codegen_nfuncs
+};
+#undef XX
+static const unsigned char jl_codegen_lazy_class[jl_codegen_nfuncs] = {
+#define XX(name)    [jl_codegen_idx_##name] = 1,
+    JL_CODEGEN_LAZY_INIT_FUNCS(XX)
+#undef XX
+#define XX(name)    [jl_codegen_idx_##name] = 2,
+    JL_CODEGEN_LAZY_LOAD_FUNCS(XX)
+#undef XX
+};
+
+// The stub that a slot holds until then, which passes the slot to
+// `jl_codegen_lazy_resolve` (see arch/x86_64/trampolines.S)
+#define XX(name)    JL_HIDDEN void name##_lazy(void);
+JL_CODEGEN_EXPORTED_FUNCS(XX)
+#undef XX
+#define XX(name)    &name##_lazy,
+static anonfunc *const jl_codegen_lazy_stubs[] = {
+    JL_CODEGEN_EXPORTED_FUNCS(XX)
+    NULL
+};
+#undef XX
+#endif

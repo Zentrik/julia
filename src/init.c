@@ -602,7 +602,8 @@ static NOINLINE void _finish_jl_init_(jl_image_buf_t sysimage, jl_ptls_t ptls, j
     // Parse image, perform relocations, and init JIT targets, etc.
     jl_image_t parsed_image = jl_load_sysimg(sysimage, jl_options.cpu_target);
 
-    jl_init_codegen();
+    // unless libjulia-codegen is loaded on first use, see codegen-stubs.c
+    jl_init_codegen_or_defer();
 
     if (sysimage.kind != JL_IMAGE_KIND_NONE) {
         jl_restore_system_image(&parsed_image, sysimage);
