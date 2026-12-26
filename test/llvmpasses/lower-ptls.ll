@@ -16,12 +16,25 @@ target triple = "x86_64-unknown-linux-gnu"
 ; AOT: @jl_image_tls_offset = external hidden global i64
 
 declare ptr @julia.get_pgcstack()
+declare i32 @setjmp(ptr) returns_twice
 
 define ptr @getter() {
 top:
 ; CHECK-LABEL: @getter
+; CHECK: call ptr @llvm.thread.pointer.p0()
 ; CHECK: load ptr, ptr @jl_pgcstack_func_slot
   %pgcstack = call ptr @julia.get_pgcstack()
+  ret ptr %pgcstack
+}
+
+; The offset must stay hidden from LLVM here (#17288)
+define ptr @returns_twice(ptr %buf) {
+top:
+; CHECK-LABEL: @returns_twice
+; CHECK: call ptr asm "movq %fs:0, $0;\0Aaddq $1, $0"
+; CHECK: ret ptr
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %r = call i32 @setjmp(ptr %buf) returns_twice
   ret ptr %pgcstack
 }
 

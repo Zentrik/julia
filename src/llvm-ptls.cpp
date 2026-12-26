@@ -19,6 +19,7 @@
 #include <llvm/IR/Verifier.h>
 
 #include <llvm/IR/InlineAsm.h>
+#include <llvm/IR/Intrinsics.h>
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 
 #include "julia.h"
@@ -87,6 +88,11 @@ Instruction *LowerPTLS::emit_pgcstack_tp(Value *offset, Instruction *insertBefor
         auto tp = InlineAsm::get(FunctionType::get(PointerType::get(builder.getContext(), 0), {offset->getType()}, false),
                                  asm_str, "=&r,r,~{dirflag},~{fpsr},~{flags}", false);
         tls = builder.CreateCall(tp, {offset}, "pgcstack");
+    } else if (TargetTriple.isX86()) {
+        // Avoid inline assembly here: the asm printer sets up an assembly parser for every
+        // function that contains any, and LLVM can't fold it into the load below.
+        tls = builder.CreateIntrinsic(Intrinsic::thread_pointer, {builder.getPtrTy()}, {}, {}, "thread_ptr");
+        tls = builder.CreateInBoundsGEP(Type::getInt8Ty(builder.getContext()), tls, {offset}, "tls_ppgcstack");
     } else {
         // AArch64/ARM doesn't seem to have this issue.
         // (Possibly because there are many more registers and the offset is
@@ -104,10 +110,6 @@ Instruction *LowerPTLS::emit_pgcstack_tp(Value *offset, Instruction *insertBefor
             asm_str = "mrc p15, 0, $0, c13, c0, 3";
         } else if (TargetTriple.isRISCV()) {
             asm_str = "mv $0, tp";
-        } else if (TargetTriple.getArch() == Triple::x86_64) {
-            asm_str = "movq %fs:0, $0";
-        } else if (TargetTriple.getArch() == Triple::x86) {
-            asm_str = "movl %gs:0, $0";
         } else {
             llvm_unreachable("Cannot emit thread pointer for this architecture.");
         }
