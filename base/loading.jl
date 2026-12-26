@@ -275,6 +275,17 @@ struct PkgLoadSpec
     end
 end
 
+# Prototype switch: JULIA_LOAD_F=1 prefetches the .ji files of a package and its dependencies,
+# 2 also their .so files. It is read once per process, on first use (reset by `__init__`).
+const LOAD_PREFETCH = Ref{Int}(-1)
+function load_prefetch()
+    if LOAD_PREFETCH[] < 0
+        f = get(ENV, "JULIA_LOAD_F", "")
+        LOAD_PREFETCH[] = f == "1" ? 1 : f == "2" ? 2 : 0
+    end
+    return LOAD_PREFETCH[]
+end
+
 struct LoadingCache
     load_path::Vector{String}
     dummy_uuid::Dict{String, UUID}
@@ -2578,6 +2589,36 @@ function _tryrequire_from_serialized(pkg::PkgId, path::String, ocachepath::Union
     return loaded
 end
 
+# Ask the system to start reading the cache files that are about to be restored, in the
+# order of their use. With a cold page cache the reads then overlap the restoring of the
+# earlier images, instead of happening one page fault after the other.
+function prefetch_cachefiles(staledeps::Vector{Any}, path::String, ocachefile::Union{Nothing, String})
+    @static if Sys.islinux()
+        native = load_prefetch() == 2
+        for dep in staledeps
+            dep isa Module && continue
+            _, _, _, modpath, _, modocachepath = dep::Tuple{PkgLoadSpec, PkgId, UInt128, String, Vector{Any}, Union{Nothing, String}}
+            prefetch_file(modpath)
+            native && modocachepath !== nothing && prefetch_file(modocachepath)
+        end
+        prefetch_file(path)
+        native && ocachefile !== nothing && prefetch_file(ocachefile)
+    end
+    nothing
+end
+function prefetch_file(path::String)
+    @static if Sys.islinux()
+        file = try
+            Filesystem.open(path, Filesystem.JL_O_RDONLY)
+        catch
+            return nothing
+        end
+        ccall(:posix_fadvise, Cint, (RawFD, Int64, Int64, Cint), file.handle, 0, 0, 3 #= POSIX_FADV_WILLNEED =#)
+        close(file)
+    end
+    nothing
+end
+
 # returns `nothing` if require found a precompile cache for this sourcepath, but couldn't load it or it was stale
 # returns the set of modules restored if the cache load succeeded
 @constprop :none function _require_search_from_serialized(pkg::PkgId, sourcespec::PkgLoadSpec, build_id::UInt128, stalecheck::Bool; @nospecialize(reasons::Union{Dict{Symbol,Int},Nothing}=nothing), DEPOT_PATH::typeof(DEPOT_PATH)=DEPOT_PATH)
@@ -2685,6 +2726,7 @@ end
                 end
                 !trusted && checksums_invalid(path_to_try, ocachefile, newbuild_id, reasons; split_checksums = false) && continue next_path
                 stalecheck && tried > 1 && touch_cachefile(pkg, path_to_try)
+                load_prefetch() > 0 && prefetch_cachefiles(staledeps, path_to_try, ocachefile)
                 # finish loading module graph into staledeps
                 # n.b. this runs __init__ methods too early, so it is very unwise to have those, as they may see inconsistent loading state, causing them to fail unpredictably here
                 for i in eachindex(staledeps)
