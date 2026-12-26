@@ -275,6 +275,17 @@ struct PkgLoadSpec
     end
 end
 
+# Prototype switch: JULIA_LOAD_G is how many megabytes the heap may grow beyond the target of
+# the collector during a load. It is read once per process, on first use (reset by `__init__`).
+const LOAD_GC_ALLOWANCE = Ref{Int}(-1) # bytes, 0 for off
+function load_gc_allowance()
+    if LOAD_GC_ALLOWANCE[] < 0
+        mb = tryparse(Int, get(ENV, "JULIA_LOAD_G", ""))
+        LOAD_GC_ALLOWANCE[] = mb === nothing || mb <= 0 ? 0 : mb << 20
+    end
+    return LOAD_GC_ALLOWANCE[]
+end
+
 struct LoadingCache
     load_path::Vector{String}
     dummy_uuid::Dict{String, UUID}
@@ -3257,6 +3268,23 @@ end
 const _precompile_track_dep_load = Ref{Bool}(false)
 const _precompile_dep_load_ns = Ref{UInt64}(0)
 const _precompile_dep_load_depth = Ref{Int}(0)
+
+# Most of what a load allocates stays reachable (method tables, caches, edges), so a
+# collection during a load marks a lot and frees little. From the outermost `require`
+# until its end the heap may grow by an allowance beyond the target of the collector;
+# at the end the collector decides once.
+const LOAD_GC_DEPTH = Ref{Int}(0) # protected by require_lock
+function load_gc_enter()
+    allowance = load_gc_allowance()
+    allowance == 0 && return false
+    (LOAD_GC_DEPTH[] += 1) == 1 && ccall(:jl_gc_set_load_allowance, Cvoid, (UInt64,), allowance)
+    return true
+end
+function load_gc_exit()
+    (LOAD_GC_DEPTH[] -= 1) == 0 && ccall(:jl_gc_set_load_allowance, Cvoid, (UInt64,), 0)
+    nothing
+end
+
 function _require_prelocked(uuidkey::PkgId, env=nothing)
     assert_havelock(require_lock)
     track = _precompile_track_dep_load[]
@@ -3265,6 +3293,7 @@ function _require_prelocked(uuidkey::PkgId, env=nothing)
         _precompile_dep_load_depth[] == 0 && (t0 = time_ns())
         _precompile_dep_load_depth[] += 1
     end
+    gc_room = load_gc_enter()
     try
         m = start_loading(uuidkey, UInt128(0), true)
         if m === nothing
@@ -3283,6 +3312,7 @@ function _require_prelocked(uuidkey::PkgId, env=nothing)
         end
         return m
     finally
+        gc_room && load_gc_exit()
         if track
             _precompile_dep_load_depth[] -= 1
             _precompile_dep_load_depth[] == 0 && (_precompile_dep_load_ns[] = _precompile_dep_load_ns[] +% (time_ns() -% t0))

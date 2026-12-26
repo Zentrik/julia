@@ -164,6 +164,11 @@ JL_DLLEXPORT int gc_is_collector_thread(int tid) JL_NOTSAFEPOINT;
 JL_DLLEXPORT int jl_gc_enable_auto_full_collection(int on);
 // Returns whether automatic full (non-generational) collections are enabled.
 JL_DLLEXPORT int jl_gc_auto_full_collection_is_enabled(void);
+// Lets the heap grow `allowance` bytes beyond the target of the heuristics, until the
+// next call. A call that lowers the allowance runs a collection if the heap is over its
+// target then. The calls must be serialized by the caller. A GC without such a target
+// may ignore it.
+JL_DLLEXPORT void jl_gc_set_load_allowance(uint64_t allowance) JL_CANSAFEPOINT;
 // Returns which GC implementation is being used and possibly its version according to the list of supported GCs
 // NB: it should clearly identify the GC by including e.g. 'stock' or 'mmtk' as a substring.
 JL_DLLEXPORT const char* jl_gc_active_impl(void) JL_NOTSAFEPOINT;

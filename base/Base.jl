@@ -590,6 +590,9 @@ precompile(Tuple{typeof(redeliver!), CancellationTokenSource})
 # called only through `invokelatest`, so nothing else compiles them into the image.
 precompile(Tuple{typeof(wait_forever_handle_error), Any})
 precompile(Tuple{typeof(report_task_failure), Task})
+# Switched off while the image is built.
+precompile(Tuple{typeof(load_gc_enter)})
+precompile(Tuple{typeof(load_gc_exit)})
 
 function start_sigint_listener()
     cond = AsyncCondition()
@@ -636,6 +639,7 @@ function __init__()
     empty!(session_build_locks)
     atexit(release_cachefile_locks)
     empty!(checksums_valid)
+    LOAD_GC_ALLOWANCE[] = -1 # read the environment of this process
     for mod in loaded_modules_order
         push!(get!(Vector{Module}, loaded_precompiles, PkgId(mod)), mod)
     end
