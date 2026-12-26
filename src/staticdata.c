@@ -804,6 +804,21 @@ static int codeinst_may_be_runnable(jl_code_instance_t *ci, int incremental) {
     return jl_atomic_load_relaxed(&ci->min_world) <= jl_typeinf_world && jl_typeinf_world <= max_world;
 }
 
+// Experiment (JULIA_IMAGE_POLICY): the code that a package image leaves out of its native
+// code is compiled when it is first called, and keeps its source for that, unless
+// JULIA_IMAGE_KEEP_IR=0
+static int image_policy_keeps_source(void)
+{
+    static int keeps = -1;
+    if (keeps < 0) {
+        const char *policy = getenv("JULIA_IMAGE_POLICY");
+        const char *keep_ir = getenv("JULIA_IMAGE_KEEP_IR");
+        keeps = policy && (!strcmp(policy, "nothrowonly") || !strcmp(policy, "ranonly")) &&
+                !(keep_ir && !strcmp(keep_ir, "0"));
+    }
+    return keeps;
+}
+
 static int should_store_source(jl_code_instance_t *ci, jl_value_t *inferred, int incremental, int has_native) JL_CANSAFEPOINT
 {
     jl_method_instance_t *mi = jl_get_ci_mi(ci);
@@ -826,8 +841,17 @@ static int should_store_source(jl_code_instance_t *ci, jl_value_t *inferred, int
     if (has_native) {
         if (ci->owner != jl_nothing && ci->owner != (jl_value_t*)jl_trim_sym) // don't delete code for external interpreters
             return 1;
-        // delete the code now: if we thought it was worth keeping, it would have been converted to object code
-        return effects_foldable(jl_atomic_load_relaxed(&ci->ipo_purity_bits)); // don't delete code we may want for irinterp
+        int32_t invoke_id = 0, specptr_id = 0;
+        // the policy compresses the source of what it leaves out (see keep_skipped_source!)
+        if (incremental && jl_is_string(inferred) && image_policy_keeps_source())
+            jl_get_function_id(native_functions, ci, &invoke_id, &specptr_id);
+        else
+            invoke_id = 1;
+        if (invoke_id || specptr_id) {
+            // delete the code now: if we thought it was worth keeping, it would have been converted to object code
+            return effects_foldable(jl_atomic_load_relaxed(&ci->ipo_purity_bits)); // don't delete code we may want for irinterp
+        }
+        // no object code: keep it as an image without native code does
     }
     if (ci->owner != jl_nothing)
         return 1;

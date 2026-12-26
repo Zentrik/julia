@@ -708,6 +708,34 @@ void *jl_create_native_impl(jl_array_t *codeinfos, int external_linkage, int reu
                 }
             }
         }
+        // Experiment (JULIA_IMAGE_DUMP=<dir>): the functions emitted for each CodeInstance,
+        // with their size before optimization and their final names (to look up their
+        // size in the image)
+        const char *dumpdir = getenv("JULIA_IMAGE_DUMP");
+        if (dumpdir && *dumpdir) {
+            std::string path = std::string(dumpdir) + "/" + std::to_string(uv_os_getpid()) + ".llvm.tsv";
+            if (FILE *f = fopen(path.c_str(), "w")) {
+                size_t nfuncs = 0, ninsts = 0;
+                for (Function &F : M.functions()) {
+                    if (!F.isDeclaration()) {
+                        nfuncs++;
+                        ninsts += F.getInstructionCount();
+                    }
+                }
+                fprintf(f, "#module\t%zu\t%zu\t%s\n", nfuncs, ninsts,
+                        jl_options.outputo ? jl_options.outputo : "");
+                for (auto &[ci, ids] : data->jl_fvar_map) {
+                    int32_t id[2] = {(int32_t)std::get<0>(ids), (int32_t)std::get<1>(ids)};
+                    fprintf(f, "%zx", (size_t)ci);
+                    for (int i = 0; i < 2; i++) {
+                        auto F = id[i] > 0 ? dyn_cast<Function>(data->jl_sysimg_fvars[id[i] - 1]) : nullptr;
+                        fprintf(f, "\t%s\t%zu", F ? F->getName().str().c_str() : "", F ? (size_t)F->getInstructionCount() : (size_t)0);
+                    }
+                    fprintf(f, "\n");
+                }
+                fclose(f);
+            }
+        }
     });
 
     jl_typeinf_timing_end(start, 0);
