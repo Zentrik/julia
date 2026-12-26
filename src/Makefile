@@ -232,6 +232,10 @@ endif
 RT_LIBS += $(FRAMEHOPUNWIND)
 CG_LIBS += $(FRAMEHOPUNWIND)
 
+ifeq ($(USE_TPDE), 1)
+CG_LIBS := $(build_libdir)/libtpde_llvm.a $(build_libdir)/libtpde.a $(build_libdir)/libfadec.a $(build_libdir)/libdisarm64.a $(CG_LIBS)
+endif
+
 ifeq ($(USEGCC),1)
 ifeq ($(USE_RT_STATIC_LIBGCC),1)
 RT_LIBS += -static-libgcc

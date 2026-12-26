@@ -127,6 +127,10 @@ WITH_NVTX := 0
 WITH_TRACY := 0
 WITH_TRACY_CALLSTACKS := 0
 
+# Build the TPDE back-end, which compiles JIT code when `JULIA_TPDE=1` is set (experimental;
+# x86_64 Linux only). See deps/tpde.mk for the build requirements.
+USE_TPDE := 0
+
 # Enable Apple Instruments support
 WITH_APPLE_OSLOG := 0
 
@@ -1833,6 +1837,11 @@ endif
 # Threads
 ifneq ($(JULIA_THREADS), 0)
 JCPPFLAGS_COMMON += -DJULIA_NUM_THREADS=$(JULIA_THREADS)
+endif
+
+# TPDE back-end
+ifeq ($(USE_TPDE), 1)
+JCPPFLAGS_COMMON += -DJL_USE_TPDE
 endif
 
 # Intel VTune Amplifier

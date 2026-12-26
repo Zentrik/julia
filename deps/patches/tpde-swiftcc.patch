@@ -1,0 +1,266 @@
+TPDE: Support the Swift calling convention on x86-64
+
+Julia passes `pgcstack` to its specialized functions as the `swiftself`
+argument of a `swiftcc` function. TPDE rejected such functions and calls.
+
+On x86-64, swiftcc differs from the C convention in three ways that matter
+here: the swiftself argument is passed in R13, which stays callee-saved; the
+struct return pointer is passed in RAX; and up to four values per register bank
+are returned in registers (RAX, RDX, RCX, R8 and XMM0-3). Returns that do not fit make the assigner fail, as before, so LLVM
+compiles the module.
+
+A fixed assignment must not sit in R13 in a function that passes arguments in
+it, because the call builder evicts the argument registers. Fixed assignments
+therefore avoid R13 in functions that are swiftcc or contain a swiftcc call.
+
+swifterror and swiftasync are not handled. AArch64 is not done.
+
+Not upstream yet.
+---
+diff --git a/tpde-llvm/src/LLVMAdaptor.cpp b/tpde-llvm/src/LLVMAdaptor.cpp
+index b97a770..92c6ad8 100644
+--- a/tpde-llvm/src/LLVMAdaptor.cpp
++++ b/tpde-llvm/src/LLVMAdaptor.cpp
+@@ -207,6 +207,9 @@ llvm::Instruction *LLVMAdaptor::handle_inst_in_block(llvm::Instruction *inst) {
+     if (call->hasFnAttr(llvm::Attribute::ReturnsTwice)) [[unlikely]] {
+       func_calls_returns_twice = true;
+     }
++    if (call->getCallingConv() == llvm::CallingConv::Swift) {
++      func_uses_swiftcc = true;
++    }
+   }
+ 
+   // Check operands for constants; PHI nodes are handled by predecessors.
+@@ -277,6 +280,7 @@ bool LLVMAdaptor::switch_func(const IRFuncRef function) {
+   initial_stack_slot_indices.clear();
+   func_has_dynamic_alloca = false;
+   func_calls_returns_twice = false;
++  func_uses_swiftcc = function->getCallingConv() == llvm::CallingConv::Swift;
+   values.clear();
+ 
+   const size_t arg_count = function->arg_size();
+diff --git a/tpde-llvm/src/LLVMAdaptor.hpp b/tpde-llvm/src/LLVMAdaptor.hpp
+index a655170..a3098cd 100644
+--- a/tpde-llvm/src/LLVMAdaptor.hpp
++++ b/tpde-llvm/src/LLVMAdaptor.hpp
+@@ -224,6 +224,8 @@ struct LLVMAdaptor {
+   bool func_has_dynamic_alloca = false;
+   /// Whether the function contains a call marked returns_twice.
+   bool func_calls_returns_twice = false;
++  /// Whether the function or one of its calls uses the Swift convention.
++  bool func_uses_swiftcc = false;
+ 
+   tpde::util::SmallVector<BlockInfo, 128> blocks;
+   tpde::util::SmallVector<u32, 256> block_succ_indices;
+@@ -475,6 +477,12 @@ public:
+         cur_func->getParamByValType(idx));
+   }
+ 
++  bool cur_arg_is_swift_self(const u32 idx) const {
++    return func_uses_swiftcc &&
++           cur_func->hasParamAttribute(idx,
++                                       llvm::Attribute::AttrKind::SwiftSelf);
++  }
++
+   bool cur_arg_is_sret(const u32 idx) const {
+     return cur_func->hasParamAttribute(idx,
+                                        llvm::Attribute::AttrKind::StructRet);
+diff --git a/tpde-llvm/src/LLVMCompilerBase.hpp b/tpde-llvm/src/LLVMCompilerBase.hpp
+index dbda4f2..1b62cd4 100644
+--- a/tpde-llvm/src/LLVMCompilerBase.hpp
++++ b/tpde-llvm/src/LLVMCompilerBase.hpp
+@@ -4048,6 +4048,9 @@ bool LLVMCompilerBase<Adaptor, Derived, Config>::handle_call(
+         }
+       } else if (call->paramHasAttr(i, llvm::Attribute::AttrKind::StructRet)) {
+         arg.flag = CallArg::Flag::sret;
++      } else if (call->getCallingConv() == llvm::CallingConv::Swift &&
++                 call->paramHasAttr(i, llvm::Attribute::AttrKind::SwiftSelf)) {
++        arg.flag = CallArg::Flag::swift_self;
+       }
+       break;
+     case LLVMBasicValType::i8:
+diff --git a/tpde-llvm/src/x64/LLVMCompilerX64.cpp b/tpde-llvm/src/x64/LLVMCompilerX64.cpp
+index 19c32a2..b249030 100644
+--- a/tpde-llvm/src/x64/LLVMCompilerX64.cpp
++++ b/tpde-llvm/src/x64/LLVMCompilerX64.cpp
+@@ -46,7 +46,10 @@ struct LLVMCompilerX64 : tpde::x64::CompilerX64<LLVMAdaptor,
+ 
+   std::unique_ptr<LLVMAdaptor> adaptor;
+ 
+-  std::variant<std::monostate, tpde::x64::CCAssignerSysV> cc_assigners;
++  std::variant<std::monostate,
++               tpde::x64::CCAssignerSysV,
++               tpde::x64::CCAssignerSwift>
++      cc_assigners;
+ 
+   static constexpr std::array<AsmReg, 2> LANDING_PAD_RES_REGS = {AsmReg::AX,
+                                                                  AsmReg::DX};
+@@ -79,6 +82,13 @@ struct LLVMCompilerX64 : tpde::x64::CompilerX64<LLVMAdaptor,
+ 
+   void load_address_of_var_reference(AsmReg dst, tpde::AssignmentPartRef ap);
+ 
++  /// Calls with the Swift convention pass the context argument in R13.
++  u64 cur_func_fixed_assignment_exclude() const {
++    return this->adaptor->func_uses_swiftcc
++               ? (u64{1} << tpde::x64::AsmReg{tpde::x64::AsmReg::R13}.id())
++               : 0;
++  }
++
+   tpde::CCAssigner *get_ccassigner(llvm::CallingConv::ID cc,
+                                    llvm::FunctionType *ft);
+ 
+@@ -237,6 +247,9 @@ tpde::CCAssigner *LLVMCompilerX64::get_ccassigner(llvm::CallingConv::ID cc,
+     // x86_64_sysvcc.
+     cc_assigners = tpde::x64::CCAssignerSysV(var_arg);
+     return &std::get<tpde::x64::CCAssignerSysV>(cc_assigners);
++  case llvm::CallingConv::Swift:
++    cc_assigners = tpde::x64::CCAssignerSwift(var_arg);
++    return &std::get<tpde::x64::CCAssignerSwift>(cc_assigners);
+   default: return nullptr;
+   }
+ }
+diff --git a/tpde/include/tpde/CompilerBase.hpp b/tpde/include/tpde/CompilerBase.hpp
+index 117098c..4c85b55 100644
+--- a/tpde/include/tpde/CompilerBase.hpp
++++ b/tpde/include/tpde/CompilerBase.hpp
+@@ -53,6 +53,10 @@ struct CCAssignment {
+   /// explicitly copy the value.
+   bool byval : 1 = false;
+ 
++  /// Argument is the context argument of the Swift calling convention, which
++  /// has a dedicated callee-saved register.
++  bool swift_self : 1 = false;
++
+   /// Extend integer argument. Highest bit indicates signed-ness, lower bits
+   /// indicate the source width from which the argument should be extended.
+   u8 int_ext = 0;
+@@ -234,6 +238,7 @@ public:
+       sret,        ///< Struct return pointer.
+       byval,       ///< Value is copied into corresponding stack slot.
+       allow_split, ///< Value parts can be split across stack/registers.
++      swift_self,  ///< Context argument of the Swift calling convention.
+     };
+ 
+     explicit CallArg(IRValueRef value,
+@@ -732,6 +737,8 @@ void CompilerBase<Adaptor, Derived, Config>::CallBuilderBase<
+                        CCAssignment{
+                            .consecutive = u8(allow_split ? 0 : remaining),
+                            .sret = arg.flag == CallArg::Flag::sret,
++                           .swift_self =
++                               arg.flag == CallArg::Flag::swift_self,
+                            .int_ext = int_ext,
+                            .align = u8(part_idx == 0 ? align : 1),
+                        });
+@@ -1235,6 +1242,10 @@ void CompilerBase<Adaptor, Derived, Config>::prologue_assign_arg(
+         .bank = vp.bank(),
+         .size = vp.part_size(),
+     };
++    // Optional in the adaptor: only IRs with the Swift convention have it.
++    if constexpr (requires { adaptor->cur_arg_is_swift_self(arg_idx); }) {
++      cca.swift_self = adaptor->cur_arg_is_swift_self(arg_idx);
++    }
+     cc_assigner->assign_arg(cca);
+     derived()->prologue_assign_arg_part(std::move(vp), cca);
+   }
+diff --git a/tpde/include/tpde/x64/CompilerX64.hpp b/tpde/include/tpde/x64/CompilerX64.hpp
+index ff1c03a..cd9a1b0 100644
+--- a/tpde/include/tpde/x64/CompilerX64.hpp
++++ b/tpde/include/tpde/x64/CompilerX64.hpp
+@@ -147,12 +147,16 @@ public:
+       .red_zone_size = 128,
+   };
+ 
+-private:
++protected:
+   u32 gp_cnt = 0, xmm_cnt = 0, stack = 0;
+   // The next N assignments must go to the stack.
+   unsigned must_assign_stack = 0;
+   u32 ret_gp_cnt = 0, ret_xmm_cnt = 0;
+ 
++  CCAssignerSysV(const CCInfo &info, bool vararg) : CCAssigner(info) {
++    this->vararg = vararg;
++  }
++
+ public:
+   CCAssignerSysV(bool vararg = false) : CCAssigner(Info) {
+     this->vararg = vararg;
+@@ -242,6 +246,59 @@ public:
+   }
+ };
+ 
++/// Swift calling convention (LLVM's swiftcc): System V, except that the context
++/// argument (swiftself) is passed in R13, which stays callee-saved, that the
++/// struct return pointer is passed in RAX, and that up to four values per
++/// register bank are returned in registers.
++class CCAssignerSwift : public CCAssignerSysV {
++public:
++  static constexpr CCInfo Info{
++      .allocatable_regs = CCAssignerSysV::Info.allocatable_regs,
++      .callee_saved_regs = CCAssignerSysV::Info.callee_saved_regs,
++      .arg_regs = CCAssignerSysV::Info.arg_regs |
++                  create_bitmask({AsmReg::R13, AsmReg::AX}),
++      .red_zone_size = CCAssignerSysV::Info.red_zone_size,
++  };
++
++  CCAssignerSwift(bool vararg = false) : CCAssignerSysV(Info, vararg) {}
++
++  void assign_arg(CCAssignment &arg) override {
++    if (arg.swift_self) {
++      assert(arg.bank == RegBank{0} && !arg.byval);
++      arg.reg = Reg{AsmReg::R13};
++      return;
++    }
++    if (arg.sret) {
++      arg.reg = Reg{AsmReg::AX};
++      return;
++    }
++    CCAssignerSysV::assign_arg(arg);
++  }
++
++  void assign_ret(CCAssignment &arg) override {
++    assert(!arg.byval && !arg.sret);
++    if (arg.bank == RegBank{0}) {
++      static constexpr std::array<AsmReg, 4> gp_ret_regs{
++          AsmReg::AX, AsmReg::DX, AsmReg::CX, AsmReg::R8};
++      if (ret_gp_cnt + arg.consecutive < gp_ret_regs.size()) {
++        arg.reg = gp_ret_regs[ret_gp_cnt];
++        ret_gp_cnt += 1;
++      } else {
++        error = true;
++      }
++    } else if (arg.bank == RegBank{1}) {
++      if (ret_xmm_cnt + arg.consecutive < 4) {
++        arg.reg = Reg{AsmReg::XMM0 + ret_xmm_cnt};
++        ret_xmm_cnt += 1;
++      } else {
++        error = true;
++      }
++    } else {
++      error = true;
++    }
++  }
++};
++
+ struct PlatformConfig : CompilerConfigDefault {
+   using Assembler = tpde::elf::AssemblerElfX64;
+   using AsmReg = tpde::x64::AsmReg;
+@@ -444,6 +501,11 @@ struct CompilerX64 : BaseTy<Adaptor, Derived, Config> {
+ 
+   AsmReg select_fixed_assignment_reg(AssignmentPartRef, IRValueRef);
+ 
++  /// Registers that must not hold a fixed assignment in the current function,
++  /// e.g. because calls pass arguments in them. Derived compilers can shadow
++  /// this.
++  static u64 cur_func_fixed_assignment_exclude() { return 0; }
++
+   /// Jump conditions.
+   enum class Jump {
+     jo = 0, ///< Jump if overflow (OF=1).
+@@ -1325,6 +1387,7 @@ AsmReg
+   assert(bank.id() <= Config::NUM_BANKS);
+   auto reg_mask = this->register_file.bank_regs(bank);
+   reg_mask &= ~fixed_assignment_nonallocatable_mask;
++  reg_mask &= ~this->derived()->cur_func_fixed_assignment_exclude();
+ 
+   const auto find_possible_regs = [this,
+                                    reg_mask](const u64 preferred_regs) -> u64 {

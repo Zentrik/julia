@@ -91,6 +91,10 @@ endif
 
 DEP_LIBS += cpufeatures
 
+ifeq ($(USE_TPDE), 1)
+DEP_LIBS += tpde
+endif
+
 ifeq ($(USE_FRAMEHOP), 1)
 DEP_LIBS += framehopunwind
 endif
@@ -219,7 +223,7 @@ DEP_LIBS_STAGED_ALL := llvm llvm-tools clang llvmunwind unwind libuv pcre \
 	dsfmt blastrampoline openblas lapack gmp mpfr patchelf utf8proc \
 	objconv openssl libssh2 nghttp2 curl libgit2 libwhich zlib zstd lmdb p7zip libpicosat csl \
 	sanitizers libsuitesparse lld libtracyclient ittapi nvtx \
-	terminfo cpufeatures mimalloc framehopunwind
+	terminfo cpufeatures mimalloc framehopunwind tpde
 DEP_LIBS_ALL := $(DEP_LIBS_STAGED_ALL)
 
 ifneq ($(USE_BINARYBUILDER_OPENBLAS),0)
@@ -291,6 +295,9 @@ include $(SRCDIR)/gmp.mk
 include $(SRCDIR)/mpfr.mk
 include $(SRCDIR)/patchelf.mk
 include $(SRCDIR)/cpufeatures.mk
+ifeq ($(USE_TPDE), 1)
+include $(SRCDIR)/tpde.mk
+endif
 include $(SRCDIR)/framehopunwind.mk
 include $(SRCDIR)/openssl.mk
 include $(SRCDIR)/libssh2.mk
