@@ -298,7 +298,10 @@ function _at_eval_code(mc::MacroContext, mod_st::SyntaxTree, ex::SyntaxTree)
                 [:call at_eval_hook::value
                     mod_st
                     [:call _eval_fill_context::value
-                        trim_provenance(q, true) new_sc::value]
+                        trim_provenance(q, true)
+                        # The runtime interprets top-level loops that contain
+                        # `copyast`, since these evaluate code
+                        [:copyast [:inert new_sc::value]]]
                 ]
             ]
         ]

@@ -322,11 +322,12 @@ end
 2   (call core.svec %₁)
 3   (call core.svec %₂)
 4   (call JuliaLowering.interpolate_syntax (syntaxinert (call (syntaxunquote f) x y)) %₃)
-5   (call Base.JuliaLowering._eval_fill_context %₄ SyntaxContext(#=omitted=#))
-6   (= slot₁/eval_result (call Base.JuliaLowering.at_eval_hook TestMod %₅))
-7   latestworld
-8   slot₁/eval_result
-9   (return %₈)
+5   (copyast (inert SyntaxContext(#=omitted=#)))
+6   (call Base.JuliaLowering._eval_fill_context %₄ %₅)
+7   (= slot₁/eval_result (call Base.JuliaLowering.at_eval_hook TestMod %₆))
+8   latestworld
+9   slot₁/eval_result
+10  (return %₉)
 
 ########################################
 # @eval with module
@@ -337,11 +338,12 @@ end
 3   (call core.svec %₂)
 4   (call core.svec %₃)
 5   (call JuliaLowering.interpolate_syntax (syntaxinert (call (syntaxunquote f) x y)) %₄)
-6   (call Base.JuliaLowering._eval_fill_context %₅ SyntaxContext(#=omitted=#))
-7   (= slot₁/eval_result (call Base.JuliaLowering.at_eval_hook %₁ %₆))
-8   latestworld
-9   slot₁/eval_result
-10  (return %₉)
+6   (copyast (inert SyntaxContext(#=omitted=#)))
+7   (call Base.JuliaLowering._eval_fill_context %₅ %₆)
+8   (= slot₁/eval_result (call Base.JuliaLowering.at_eval_hook %₁ %₇))
+9   latestworld
+10  slot₁/eval_result
+11  (return %₁₀)
 
 ########################################
 # Juxtaposition
