@@ -113,6 +113,18 @@ struct Classification {
     }
 };
 
+// As for a C union, the members of an inline union are all classified at its offset.
+void classifyField(Classification& accum, jl_value_t *ty, uint64_t offset) const JL_CANSAFEPOINT
+{
+    if (jl_is_uniontype(ty)) {
+        classifyField(accum, ((jl_uniontype_t*)ty)->a, offset);
+        classifyField(accum, ((jl_uniontype_t*)ty)->b, offset);
+    }
+    else if (jl_is_datatype(ty)) { // otherwise `Type{Union{}}`, which has no size
+        classifyType(accum, (jl_datatype_t*)ty, offset);
+    }
+}
+
 /*else if (ty == jl_float80_type) { //if this is ever added
         accum.addField(offset, X87);
         accum.addField(offset+8, X87Up);
@@ -170,13 +182,12 @@ void classifyType(Classification& accum, jl_datatype_t *dt, uint64_t offset) con
             if (jl_field_size(dt, i) == 0)
                 continue;
             jl_value_t *ty = jl_field_type(dt, i);
+            size_t field_offset = offset + jl_field_offset(dt, i);
             if (jl_field_isptr(dt, i))
                 ty = (jl_value_t*)jl_voidpointer_type;
-            else if (!jl_is_datatype(ty)) { // inline union
-                accum.addField(offset, Memory);
-                continue;
-            }
-            classifyType(accum, (jl_datatype_t*)ty, offset + jl_field_offset(dt, i));
+            else if (jl_is_uniontype(ty)) // the selector byte follows the inline union
+                accum.addField(field_offset + jl_field_size(dt, i) - 1, Integer);
+            classifyField(accum, ty, field_offset);
         }
     }
     else {
