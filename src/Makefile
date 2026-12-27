@@ -373,12 +373,17 @@ endif
 # differences in emitted code (stack protector) are part of the module.
 # The preprocessor also writes the list of files it read to $@.d, so the hash is
 # regenerated when any of them changes.
-$(BUILDDIR)/jl_codegen_hash.inc: $(CODEGEN_SRCS_HASH) $(HEADERS) $(LLVM_CONFIG_ABSOLUTE) | $(BUILDDIR)
+ifeq ($(USE_TPDE), 1)
+# The headers of TPDE do not identify the version that generates the code.
+TPDE_HASH_FILES := $(JULIAHOME)/deps/tpde.version $(sort $(wildcard $(JULIAHOME)/deps/patches/tpde-*.patch))
+endif
+$(BUILDDIR)/jl_codegen_hash.inc: $(CODEGEN_SRCS_HASH) $(TPDE_HASH_FILES) $(HEADERS) $(LLVM_CONFIG_ABSOLUTE) | $(BUILDDIR)
 	@$(call PRINT_CC, TMPFILE=$$(mktemp $(abspath $@.XXXXXX)); \
 	for f in $(CODEGEN_SRCS_HASH); do \
 	    $(CXX) $(LLVM_CXXFLAGS) $(SHIPFLAGS) $(JCPPFLAGS) $(JCXXFLAGS) $(CXX_DISABLE_ASSERTION) -E -P -MD -MP -MT $@ -MF $$TMPFILE.d.tmp $$f >> $$TMPFILE.i || exit 1; \
 	    cat $$TMPFILE.d.tmp >> $$TMPFILE.d; \
 	done; \
+	cat $(TPDE_HASH_FILES) /dev/null >> $$TMPFILE.i; \
 	$(SHA256SUM) < $$TMPFILE.i | sed -E 's/^([0-9a-f]+).*/#define JL_CODEGEN_SRC_HASH "\1"/g' > $$TMPFILE; \
 	rm -f $$TMPFILE.i $$TMPFILE.d.tmp; \
 	mv $$TMPFILE.d $@.d; \
