@@ -50,7 +50,11 @@ $(TPDE_SRCDIR)/tpde-i128-ext.patch-applied: $(TPDE_SRCDIR)/tpde-fminimum.patch-a
 	cd $(dir $@) && patch -p1 -f < $(SRCDIR)/patches/tpde-i128-ext.patch
 	echo 1 > $@
 
-$(TPDE_BUILDDIR)/build-configured: $(TPDE_SRCDIR)/tpde-i128-ext.patch-applied | $(build_prefix)/manifest/llvm $(build_prefix)/manifest/llvm-tools $(build_prefix)/manifest/clang
+$(TPDE_SRCDIR)/tpde-debug-info.patch-applied: $(TPDE_SRCDIR)/tpde-i128-ext.patch-applied
+	cd $(dir $@) && patch -p1 -f < $(SRCDIR)/patches/tpde-debug-info.patch
+	echo 1 > $@
+
+$(TPDE_BUILDDIR)/build-configured: $(TPDE_SRCDIR)/tpde-debug-info.patch-applied | $(build_prefix)/manifest/llvm $(build_prefix)/manifest/llvm-tools $(build_prefix)/manifest/clang
 	mkdir -p $(dir $@)
 	cd $(dir $@) && $(CMAKE) $(TPDE_SRCDIR) $(TPDE_CMAKE_OPTS)
 	echo 1 > $@

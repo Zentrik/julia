@@ -741,7 +741,7 @@ static _Atomic(size_t) tpde_rejected{0};
 // cache's key.
 static void selectBackend(Module &M) JL_NOTSAFEPOINT
 {
-    // TPDE emits unwind info but no debug info, so `-g2` keeps LLVM's back-end.
+    // TPDE does not describe variables, so `-g2` keeps LLVM's back-end.
     if (jl_tpde_enabled() && jl_options.debug_level <= 1)
         M.addModuleFlag(Module::Warning, "julia.tpde", 1);
 }

@@ -1,0 +1,966 @@
+TPDE: Emit line tables, functions and inlined calls as DWARF
+
+TPDE emitted no debug info, so backtraces through its code had no file and line
+numbers, and no inlined functions. It now describes what Clang does with
+`-gline-tables-only`, from the locations of the IR instructions. Types and
+variables are left out.
+
+Not upstream yet.
+---
+diff --git a/docs/tpde-llvm/main.md b/docs/tpde-llvm/main.md
+index f24c866..5acfb48 100644
+--- a/docs/tpde-llvm/main.md
++++ b/docs/tpde-llvm/main.md
+@@ -45,6 +45,7 @@ Unsupported features currently include:
+ - IFuncs.
+ - Various forms of constant expressions in global initializers.
+ - Non-empty inline assembly.
++- Debug info for types and variables; only line tables, functions, and inlined calls are described (like `-gline-tables-only`).
+ - Several corner cases that we didn't encounter so far.
+ 
+ ## Vector Support
+diff --git a/tpde-llvm/CMakeLists.txt b/tpde-llvm/CMakeLists.txt
+index 159cfaf..4eae4ef 100644
+--- a/tpde-llvm/CMakeLists.txt
++++ b/tpde-llvm/CMakeLists.txt
+@@ -43,6 +43,7 @@ if (NOT LLVM_ENABLE_RTTI)
+ endif ()
+ 
+ target_sources(tpde_llvm_impl PRIVATE
++    src/DebugInfo.cpp
+     src/JITMapper.cpp
+     src/LLVMAdaptor.cpp
+     src/LLVMCompiler.cpp
+@@ -60,6 +61,7 @@ target_sources(tpde_llvm_impl PRIVATE
+     BASE_DIRS src
+     FILES
+         src/base.hpp
++        src/DebugInfo.hpp
+         src/JITMapper.hpp
+         src/LLVMAdaptor.hpp
+         src/LLVMCompilerBase.hpp
+diff --git a/tpde-llvm/src/DebugInfo.cpp b/tpde-llvm/src/DebugInfo.cpp
+new file mode 100644
+index 0000000..48eaa8f
+--- /dev/null
++++ b/tpde-llvm/src/DebugInfo.cpp
+@@ -0,0 +1,518 @@
++// SPDX-FileCopyrightText: 2026 Contributors to TPDE <https://tpde.org>
++//
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++
++#include "DebugInfo.hpp"
++
++#include <llvm/ADT/DenseMap.h>
++#include <llvm/ADT/DenseSet.h>
++#include <llvm/ADT/MapVector.h>
++#include <llvm/ADT/STLExtras.h>
++#include <llvm/ADT/StringRef.h>
++#include <llvm/BinaryFormat/Dwarf.h>
++
++#include "tpde/util/VectorWriter.hpp"
++
++namespace tpde_llvm {
++
++namespace dwarf = llvm::dwarf;
++using tpde::Assembler;
++using tpde::SecRef;
++using tpde::SectionKind;
++using tpde::util::VectorWriter;
++
++namespace {
++
++enum Abbrev : u8 {
++  AbbrevCU = 1,
++  AbbrevCURanges,
++  AbbrevFunc,
++  AbbrevAbstractFunc,
++  AbbrevInlined,
++  AbbrevInlinedRanges,
++};
++
++// Every entry is declared to have children, so that entries with and without
++// need no separate abbreviations. All constants are below 0x80 and thus encode
++// as a single ULEB128 byte.
++constexpr u8 ABBREVS[] = {
++    // clang-format off
++    AbbrevCU, dwarf::DW_TAG_compile_unit, dwarf::DW_CHILDREN_yes,
++      dwarf::DW_AT_producer, dwarf::DW_FORM_string,
++      dwarf::DW_AT_language, dwarf::DW_FORM_data2,
++      dwarf::DW_AT_name, dwarf::DW_FORM_string,
++      dwarf::DW_AT_comp_dir, dwarf::DW_FORM_string,
++      dwarf::DW_AT_stmt_list, dwarf::DW_FORM_sec_offset,
++      dwarf::DW_AT_low_pc, dwarf::DW_FORM_addr,
++      dwarf::DW_AT_high_pc, dwarf::DW_FORM_data4,
++      0, 0,
++    AbbrevCURanges, dwarf::DW_TAG_compile_unit, dwarf::DW_CHILDREN_yes,
++      dwarf::DW_AT_producer, dwarf::DW_FORM_string,
++      dwarf::DW_AT_language, dwarf::DW_FORM_data2,
++      dwarf::DW_AT_name, dwarf::DW_FORM_string,
++      dwarf::DW_AT_comp_dir, dwarf::DW_FORM_string,
++      dwarf::DW_AT_stmt_list, dwarf::DW_FORM_sec_offset,
++      dwarf::DW_AT_ranges, dwarf::DW_FORM_sec_offset,
++      0, 0,
++    AbbrevFunc, dwarf::DW_TAG_subprogram, dwarf::DW_CHILDREN_yes,
++      dwarf::DW_AT_name, dwarf::DW_FORM_string,
++      dwarf::DW_AT_low_pc, dwarf::DW_FORM_addr,
++      dwarf::DW_AT_high_pc, dwarf::DW_FORM_data4,
++      0, 0,
++    // Subprogram that inlined calls refer to. It might not have a symbol, so
++    // include the linkage name.
++    AbbrevAbstractFunc, dwarf::DW_TAG_subprogram, dwarf::DW_CHILDREN_yes,
++      dwarf::DW_AT_linkage_name, dwarf::DW_FORM_string,
++      dwarf::DW_AT_name, dwarf::DW_FORM_string,
++      dwarf::DW_AT_inline, dwarf::DW_FORM_data1,
++      0, 0,
++    AbbrevInlined, dwarf::DW_TAG_inlined_subroutine, dwarf::DW_CHILDREN_yes,
++      dwarf::DW_AT_abstract_origin, dwarf::DW_FORM_ref4,
++      dwarf::DW_AT_call_file, dwarf::DW_FORM_udata,
++      dwarf::DW_AT_call_line, dwarf::DW_FORM_udata,
++      dwarf::DW_AT_call_column, dwarf::DW_FORM_udata,
++      dwarf::DW_AT_low_pc, dwarf::DW_FORM_addr,
++      dwarf::DW_AT_high_pc, dwarf::DW_FORM_data4,
++      0, 0,
++    AbbrevInlinedRanges, dwarf::DW_TAG_inlined_subroutine, dwarf::DW_CHILDREN_yes,
++      dwarf::DW_AT_abstract_origin, dwarf::DW_FORM_ref4,
++      dwarf::DW_AT_call_file, dwarf::DW_FORM_udata,
++      dwarf::DW_AT_call_line, dwarf::DW_FORM_udata,
++      dwarf::DW_AT_call_column, dwarf::DW_FORM_udata,
++      dwarf::DW_AT_ranges, dwarf::DW_FORM_sec_offset,
++      0, 0,
++    0,
++    // clang-format on
++};
++
++// Parameters of the line number program, same as LLVM.
++constexpr int LINE_BASE = -5;
++constexpr int LINE_RANGE = 14;
++constexpr int OPCODE_BASE = 13;
++
++struct Range {
++  SecRef sec;
++  u32 begin;
++  u32 end;
++};
++
++/// A list of address ranges, adjacent ranges are merged.
++struct RangeList : llvm::SmallVector<Range, 1> {
++  void add(Range range) {
++    if (!empty() && back().sec == range.sec && back().end == range.begin) {
++      back().end = range.end;
++    } else {
++      push_back(range);
++    }
++  }
++};
++
++/// An inlined call, i.e. a callee and the location it is inlined at.
++using InlinedCall =
++    std::pair<const llvm::DISubprogram *, const llvm::DILocation *>;
++
++/// The inlined calls of a function with their code.
++struct Scope {
++  RangeList ranges;
++  llvm::SmallVector<InlinedCall, 2> children;
++};
++using ScopeMap = llvm::DenseMap<InlinedCall, Scope>;
++
++class DwarfWriter {
++  using Func = DebugInfo::Func;
++  using Row = DebugInfo::Row;
++
++  Assembler &assembler;
++  std::span<const Row> rows;
++
++  SecRef info_sec, line_sec, ranges_sec, abbrev_sec;
++  VectorWriter info, line, ranges;
++
++  /// Registers of the line number program.
++  struct LineState {
++    u32 off;
++    u32 file = 1;
++    u32 line = 1;
++    u32 col = 0;
++  };
++
++  // State of the current compile unit.
++  u32 unit_off = 0;
++  /// Files used in the unit. File numbers start at one.
++  llvm::MapVector<const llvm::DIFile *, u32> files;
++  /// Inlined subprograms and the unit offset of their abstract entry.
++  llvm::MapVector<const llvm::DISubprogram *, u32> abstract_funcs;
++
++public:
++  DwarfWriter(Assembler &assembler, std::span<const Row> rows)
++      : assembler(assembler),
++        rows(rows),
++        info_sec(assembler.get_default_section(SectionKind::DebugInfo)),
++        line_sec(assembler.get_default_section(SectionKind::DebugLine)),
++        ranges_sec(assembler.get_default_section(SectionKind::DebugRanges)),
++        abbrev_sec(assembler.get_default_section(SectionKind::DebugAbbrev)),
++        info(assembler.get_section(info_sec).data),
++        line(assembler.get_section(line_sec).data),
++        ranges(assembler.get_section(ranges_sec).data) {
++    VectorWriter(assembler.get_section(abbrev_sec).data).write(ABBREVS);
++  }
++
++  void write_unit(const llvm::DICompileUnit *cu, std::span<const Func> funcs);
++
++private:
++  static void write_str(VectorWriter &w, llvm::StringRef str) {
++    w.write({reinterpret_cast<const u8 *>(str.data()), str.size()});
++    w.write<u8>(0);
++  }
++
++  /// Write offset into section, patched when objects are linked.
++  void write_sec_offset(VectorWriter &w, SecRef sec, SecRef target, u32 off) {
++    assembler.reloc_abs32(
++        sec, assembler.section_symbol(target), u32(w.size()), off);
++    w.write<u32>(0);
++  }
++
++  void write_addr(VectorWriter &w, SecRef sec, SecRef target, u32 off) {
++    assembler.reloc_abs(
++        sec, assembler.section_symbol(target), u32(w.size()), off);
++    w.write<u64>(0);
++  }
++
++  /// Write the length of a unit, whose length field is at off.
++  static void patch_length(VectorWriter &w, u32 off) {
++    u32 len = u32(w.size()) - off - 4;
++    std::memcpy(w.data() + off, &len, sizeof(len));
++  }
++
++  std::span<const Row> func_rows(const Func &func) const {
++    return rows.subspan(func.row_begin, func.row_end - func.row_begin);
++  }
++
++  void collect(std::span<const Func> funcs);
++  void write_line_program(const llvm::DICompileUnit *cu,
++                          std::span<const Func> funcs);
++  void write_line_row(LineState &cur, const LineState &next);
++  void write_line_sequence(const Func &func);
++  void write_pc(const RangeList &list);
++  void write_func(const Func &func);
++  void write_inlined(const ScopeMap &scopes, InlinedCall call);
++};
++
++/// Determine the files and inlined subprograms that the functions refer to.
++void DwarfWriter::collect(std::span<const Func> funcs) {
++  files.clear();
++  abstract_funcs.clear();
++
++  llvm::DenseSet<const llvm::DILocation *> seen;
++  for (const Func &func : funcs) {
++    files.insert({func.sp->getFile(), files.size() + 1});
++    for (const Row &row : func_rows(func)) {
++      for (auto *loc = row.loc; loc && seen.insert(loc).second;
++           loc = loc->getInlinedAt()) {
++        files.insert({loc->getFile(), files.size() + 1});
++        if (loc->getInlinedAt()) {
++          abstract_funcs.insert({loc->getScope()->getSubprogram(), 0});
++        }
++      }
++    }
++  }
++}
++
++void DwarfWriter::write_line_row(LineState &cur, const LineState &next) {
++  if (next.file != cur.file) {
++    line.write<u8>(dwarf::DW_LNS_set_file);
++    line.write_uleb(next.file);
++  }
++  if (next.col != cur.col) {
++    line.write<u8>(dwarf::DW_LNS_set_column);
++    line.write_uleb(next.col);
++  }
++
++  // Try to advance line and address with a single opcode.
++  i64 line_delta = i64(next.line) - i64(cur.line);
++  if (line_delta < LINE_BASE || line_delta >= LINE_BASE + LINE_RANGE) {
++    line.write<u8>(dwarf::DW_LNS_advance_line);
++    line.write_sleb(line_delta);
++    line_delta = 0;
++  }
++  i64 off_delta = next.off - cur.off;
++  i64 opcode = OPCODE_BASE + (line_delta - LINE_BASE) + LINE_RANGE * off_delta;
++  if (opcode > 255) {
++    line.write<u8>(dwarf::DW_LNS_advance_pc);
++    line.write_uleb(off_delta);
++    opcode = OPCODE_BASE + (line_delta - LINE_BASE);
++  }
++  line.write<u8>(opcode);
++  cur = next;
++}
++
++void DwarfWriter::write_line_sequence(const Func &func) {
++  line.write<u8>(0);
++  line.write_uleb(9);
++  line.write<u8>(dwarf::DW_LNE_set_address);
++  write_addr(line, line_sec, func.sec, func.begin);
++
++  LineState cur{.off = func.begin};
++  const auto fn_rows = func_rows(func);
++  if (fn_rows.empty() || fn_rows.front().off != func.begin) {
++    write_line_row(cur,
++                   {.off = func.begin,
++                    .file = files.lookup(func.sp->getFile()),
++                    .line = func.sp->getScopeLine()});
++  }
++  for (const Row &row : fn_rows) {
++    LineState next{.off = row.off, .file = cur.file, .line = 0};
++    if (row.loc) {
++      next.file = files.lookup(row.loc->getFile());
++      next.line = row.loc->getLine();
++      next.col = row.loc->getColumn();
++    }
++    write_line_row(cur, next);
++  }
++
++  line.write<u8>(dwarf::DW_LNS_advance_pc);
++  line.write_uleb(func.end - cur.off);
++  line.write<u8>(0);
++  line.write_uleb(1);
++  line.write<u8>(dwarf::DW_LNE_end_sequence);
++}
++
++void DwarfWriter::write_line_program(const llvm::DICompileUnit *cu,
++                                     std::span<const Func> funcs) {
++  u32 length_off = line.size();
++  line.write<u32>(0); // unit_length, patched below
++  line.write<u16>(4); // version
++  u32 header_length_off = line.size();
++  line.write<u32>(0); // header_length, patched below
++  line.write<u8>(1);  // minimum_instruction_length
++  line.write<u8>(1);  // maximum_operations_per_instruction
++  line.write<u8>(1);  // default_is_stmt
++  line.write<i8>(LINE_BASE);
++  line.write<u8>(LINE_RANGE);
++  line.write<u8>(OPCODE_BASE);
++  static constexpr u8 standard_opcode_lengths[OPCODE_BASE - 1] = {
++      0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1};
++  line.write(standard_opcode_lengths);
++
++  // Directory zero is the compilation directory.
++  llvm::MapVector<llvm::StringRef, u32> dirs;
++  dirs.insert({cu->getDirectory(), 0});
++  dirs.insert({"", 0});
++  u32 dir_count = 0;
++  for (const auto &[file, _] : files) {
++    llvm::StringRef dir = file ? file->getDirectory() : "";
++    if (dirs.insert({dir, dir_count + 1}).second) {
++      ++dir_count;
++      write_str(line, dir);
++    }
++  }
++  line.write<u8>(0);
++  for (const auto &[file, _] : files) {
++    llvm::StringRef name = file ? file->getFilename() : "";
++    write_str(line, name.empty() ? "<unknown>" : name);
++    line.write_uleb(dirs.lookup(file ? file->getDirectory() : ""));
++    line.write_uleb(0); // modification time
++    line.write_uleb(0); // file length
++  }
++  line.write<u8>(0);
++  patch_length(line, header_length_off);
++
++  for (const Func &func : funcs) {
++    write_line_sequence(func);
++  }
++  patch_length(line, length_off);
++}
++
++/// Write either low_pc and high_pc or, for multiple ranges, the offset of a
++/// range list. The abbreviation must have been chosen accordingly.
++void DwarfWriter::write_pc(const RangeList &list) {
++  if (list.size() == 1) {
++    write_addr(info, info_sec, list[0].sec, list[0].begin);
++    info.write<u32>(list[0].end - list[0].begin);
++    return;
++  }
++
++  write_sec_offset(info, info_sec, ranges_sec, ranges.size());
++  SecRef base;
++  for (const Range &range : list) {
++    if (range.sec != base) {
++      // Following offsets are relative to the start of this section.
++      ranges.write<u64>(~u64{0});
++      write_addr(ranges, ranges_sec, range.sec, 0);
++      base = range.sec;
++    }
++    ranges.write<u64>(range.begin);
++    ranges.write<u64>(range.end);
++  }
++  ranges.zero(16);
++}
++
++void DwarfWriter::write_inlined(const ScopeMap &scopes, InlinedCall call) {
++  const Scope &scope = scopes.at(call);
++  const auto &[sp, call_loc] = call;
++  info.write<u8>(scope.ranges.size() == 1 ? AbbrevInlined
++                                          : AbbrevInlinedRanges);
++  info.write<u32>(abstract_funcs.lookup(sp));
++  info.write_uleb(files.lookup(call_loc->getFile()));
++  info.write_uleb(call_loc->getLine());
++  info.write_uleb(call_loc->getColumn());
++  write_pc(scope.ranges);
++  for (InlinedCall child : scope.children) {
++    write_inlined(scopes, child);
++  }
++  info.write<u8>(0);
++}
++
++void DwarfWriter::write_func(const Func &func) {
++  ScopeMap scopes;
++  llvm::SmallVector<InlinedCall, 8> top_level;
++
++  const auto fn_rows = func_rows(func);
++  for (size_t i = 0; i < fn_rows.size(); ++i) {
++    const llvm::DILocation *loc = fn_rows[i].loc;
++    if (!loc || !loc->getInlinedAt()) {
++      continue;
++    }
++    u32 end = i + 1 < fn_rows.size() ? fn_rows[i + 1].off : func.end;
++    Range range{func.sec, fn_rows[i].off, end};
++
++    // Add the range to all enclosing inlined calls.
++    InlinedCall child{};
++    for (; const auto *call_loc = loc->getInlinedAt(); loc = call_loc) {
++      InlinedCall call{loc->getScope()->getSubprogram(), call_loc};
++      auto [it, is_new] = scopes.try_emplace(call);
++      it->second.ranges.add(range);
++      if (child.first) {
++        it->second.children.push_back(child);
++      }
++      child = is_new ? call : InlinedCall{};
++    }
++    if (child.first) {
++      top_level.push_back(child);
++    }
++  }
++
++  info.write<u8>(AbbrevFunc);
++  write_str(info, func.sp->getName());
++  write_addr(info, info_sec, func.sec, func.begin);
++  info.write<u32>(func.end - func.begin);
++  for (InlinedCall call : top_level) {
++    write_inlined(scopes, call);
++  }
++  info.write<u8>(0);
++}
++
++void DwarfWriter::write_unit(const llvm::DICompileUnit *cu,
++                             std::span<const Func> funcs) {
++  collect(funcs);
++
++  RangeList unit_ranges;
++  for (const Func &func : funcs) {
++    unit_ranges.add({func.sec, func.begin, func.end});
++  }
++
++  unit_off = info.size();
++  info.write<u32>(0); // unit_length, patched below
++  info.write<u16>(4); // version
++  write_sec_offset(info, info_sec, abbrev_sec, 0);
++  info.write<u8>(8); // address_size
++
++  info.write<u8>(unit_ranges.size() == 1 ? AbbrevCU : AbbrevCURanges);
++  write_str(info, cu->getProducer());
++  info.write<u16>(cu->getSourceLanguage().getUnversionedName());
++  write_str(info, cu->getFilename());
++  write_str(info, cu->getDirectory());
++  write_sec_offset(info, info_sec, line_sec, line.size());
++  write_pc(unit_ranges);
++
++  for (auto &[sp, off] : abstract_funcs) {
++    off = info.size() - unit_off;
++    info.write<u8>(AbbrevAbstractFunc);
++    llvm::StringRef linkage_name = sp->getLinkageName();
++    write_str(info, linkage_name.empty() ? sp->getName() : linkage_name);
++    write_str(info, sp->getName());
++    info.write<u8>(dwarf::DW_INL_inlined);
++    info.write<u8>(0);
++  }
++  for (const Func &func : funcs) {
++    write_func(func);
++  }
++  info.write<u8>(0);
++  patch_length(info, unit_off);
++
++  write_line_program(cu, funcs);
++}
++
++} // namespace
++
++void DebugInfo::reset() {
++  rows.clear();
++  funcs.clear();
++}
++
++void DebugInfo::begin_func(const llvm::Function &func) {
++  cur_block = nullptr;
++  cur_row_begin = rows.size();
++  cur_sp = func.getSubprogram();
++  if (cur_sp) {
++    const llvm::DICompileUnit *cu = cur_sp->getUnit();
++    if (!cu || cu->getEmissionKind() == llvm::DICompileUnit::NoDebug) {
++      cur_sp = nullptr;
++    }
++  }
++}
++
++void DebugInfo::add_row(const llvm::Instruction *inst, u32 off) {
++  const llvm::DILocation *loc = inst->getDebugLoc();
++  const bool new_block = inst->getParent() != cur_block;
++  cur_block = inst->getParent();
++  // An instruction without location belongs to the preceding one, if any.
++  if (!loc && !new_block) {
++    return;
++  }
++
++  if (rows.size() > cur_row_begin) {
++    if (rows.back().off == off) {
++      rows.back().loc = loc; // no code since the last row
++      return;
++    }
++    if (rows.back().loc == loc) {
++      return;
++    }
++  }
++  rows.push_back({off, loc});
++}
++
++void DebugInfo::end_func(tpde::SecRef sec, u32 begin, u32 end, u32 skew) {
++  if (!cur_sp) {
++    return;
++  }
++
++  for (u32 i = cur_row_begin; i < rows.size(); ++i) {
++    rows[i].off -= skew;
++  }
++  // The last instructions might not have generated code.
++  if (rows.size() > cur_row_begin && rows.back().off == end) {
++    rows.pop_back();
++  }
++  funcs.push_back({cur_sp, sec, begin, end, cur_row_begin, u32(rows.size())});
++}
++
++void DebugInfo::emit(Assembler &assembler) const {
++  if (funcs.empty()) {
++    return;
++  }
++
++  llvm::MapVector<const llvm::DICompileUnit *, llvm::SmallVector<Func, 0>>
++      units;
++  for (const Func &func : funcs) {
++    units[func.sp->getUnit()].push_back(func);
++  }
++
++  DwarfWriter writer(assembler, {rows.data(), rows.size()});
++  for (const auto &[cu, unit_funcs] : units) {
++    writer.write_unit(cu, unit_funcs);
++  }
++}
++
++} // namespace tpde_llvm
+diff --git a/tpde-llvm/src/DebugInfo.hpp b/tpde-llvm/src/DebugInfo.hpp
+new file mode 100644
+index 0000000..7a64ff6
+--- /dev/null
++++ b/tpde-llvm/src/DebugInfo.hpp
+@@ -0,0 +1,70 @@
++// SPDX-FileCopyrightText: 2026 Contributors to TPDE <https://tpde.org>
++//
++// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++#pragma once
++
++#include <llvm/IR/DebugInfoMetadata.h>
++#include <llvm/IR/Function.h>
++#include <llvm/IR/Instruction.h>
++
++#include "tpde/Assembler.hpp"
++#include "tpde/util/SmallVector.hpp"
++
++#include "base.hpp"
++
++namespace tpde_llvm {
++
++/// Records which source location the emitted code belongs to and describes it
++/// in DWARF 4: line tables, functions, and inlined calls, which is about what
++/// Clang emits for -gline-tables-only. Types and variables are not described.
++class DebugInfo {
++public:
++  /// Code from off to the offset of the next row belongs to loc. Without a
++  /// location, the code is attributed to line 0.
++  struct Row {
++    u32 off;
++    const llvm::DILocation *loc;
++  };
++
++  struct Func {
++    const llvm::DISubprogram *sp;
++    tpde::SecRef sec;
++    u32 begin;
++    u32 end;
++    u32 row_begin;
++    u32 row_end;
++  };
++
++private:
++  tpde::util::SmallVector<Row, 0> rows;
++  tpde::util::SmallVector<Func, 0> funcs;
++
++  /// Subprogram of the current function, null if it has no debug info.
++  const llvm::DISubprogram *cur_sp = nullptr;
++  const llvm::BasicBlock *cur_block = nullptr;
++  u32 cur_row_begin = 0;
++
++public:
++  void reset();
++
++  void begin_func(const llvm::Function &func);
++
++  /// Code for inst starts at the specified section offset.
++  void begin_inst(const llvm::Instruction *inst, u32 off) {
++    if (cur_sp) {
++      add_row(inst, off);
++    }
++  }
++
++  /// Finish function at [begin, end) in section. The offsets passed to
++  /// begin_inst are too large by skew.
++  void end_func(tpde::SecRef sec, u32 begin, u32 end, u32 skew);
++
++  /// Write the debug sections.
++  void emit(tpde::Assembler &assembler) const;
++
++private:
++  void add_row(const llvm::Instruction *inst, u32 off);
++};
++
++} // namespace tpde_llvm
+diff --git a/tpde-llvm/src/LLVMCompilerBase.hpp b/tpde-llvm/src/LLVMCompilerBase.hpp
+index 200bb87..141cf81 100644
+--- a/tpde-llvm/src/LLVMCompilerBase.hpp
++++ b/tpde-llvm/src/LLVMCompilerBase.hpp
+@@ -32,6 +32,7 @@
+ #include "tpde/util/SmallVector.hpp"
+ #include "tpde/util/misc.hpp"
+ 
++#include "DebugInfo.hpp"
+ #include "JITMapper.hpp"
+ #include "LLVMAdaptor.hpp"
+ #include "tpde-llvm/LLVMCompiler.hpp"
+@@ -170,6 +171,8 @@ struct LLVMCompilerBase : public LLVMCompiler,
+ 
+   tpde::util::SmallVector<std::pair<IRValueRef, SymRef>, 16> type_info_syms;
+ 
++  DebugInfo debug_info;
++
+   enum class LibFunc {
+     divti3,
+     udivti3,
+@@ -457,10 +460,18 @@ public:
+       this->text_writer.switch_section(this->assembler.get_section(sec));
+     }
+ 
++    debug_info.begin_func(*func);
++
+     // We might encounter types that are unsupported during compilation, which
+     // cause the flag in the adaptor to be set. In such cases, return false.
+     const bool res =
+         (Base::compile_func(func, idx) && !this->adaptor->func_unsupported);
++    if (res) {
++      debug_info.end_func(sec,
++                          this->text_writer.func_begin_offset(),
++                          this->text_writer.offset(),
++                          this->text_writer.removed_prologue_size());
++    }
+ 
+     // end the TPDE_CodeGen time trace entry
+     if (time_entry) {
+@@ -1403,10 +1414,12 @@ bool LLVMCompilerBase<Adaptor, Derived, Config>::compile(llvm::Module &mod) {
+   global_syms.clear();
+   group_secs.clear();
+   libfunc_syms.fill({});
++  debug_info.reset();
+ 
+   if (!Base::compile()) {
+     return false;
+   }
++  debug_info.emit(this->assembler);
+ 
+   // copy alias symbol definitions
+   for (auto it = this->adaptor->mod->alias_begin();
+@@ -1523,6 +1536,7 @@ bool LLVMCompilerBase<Adaptor, Derived, Config>::compile_inst(
+ 
+   const ValInfo &val_info = this->adaptor->val_info(i);
+   assert(i->getOpcode() < fns.size());
++  debug_info.begin_inst(i, this->text_writer.offset());
+   const auto [compile_fn, arg] = fns[i->getOpcode()];
+   return (derived()->*compile_fn)(i, val_info, arg);
+ }
+diff --git a/tpde-llvm/test/elf/debug-info.ll b/tpde-llvm/test/elf/debug-info.ll
+new file mode 100644
+index 0000000..fc43c3f
+--- /dev/null
++++ b/tpde-llvm/test/elf/debug-info.ll
+@@ -0,0 +1,132 @@
++; NOTE: Do not autogenerate
++; SPDX-FileCopyrightText: 2026 Contributors to TPDE <https://tpde.org>
++; SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
++
++; RUN: rm -rf %t && mkdir %t
++; RUN: tpde-llc --target=x86_64 -o %t/x64.o %s
++; RUN: llvm-dwarfdump --verify --quiet %t/x64.o
++; RUN: llvm-dwarfdump --debug-info --debug-line %t/x64.o | FileCheck %s
++; RUN: tpde-llc --target=aarch64 -o %t/a64.o %s
++; RUN: llvm-dwarfdump --verify --quiet %t/a64.o
++; RUN: llvm-dwarfdump --debug-info --debug-line %t/a64.o | FileCheck %s
++
++; CHECK:      DW_TAG_compile_unit
++; CHECK:        DW_AT_name ("a.c")
++; CHECK-NEXT:   DW_AT_comp_dir ("/src")
++; CHECK:        DW_AT_ranges
++
++; CHECK:      [[INNER:0x[0-9a-f]+]]: DW_TAG_subprogram
++; CHECK-NEXT:   DW_AT_linkage_name ("_inner")
++; CHECK-NEXT:   DW_AT_name ("inner")
++; CHECK-NEXT:   DW_AT_inline (DW_INL_inlined)
++; CHECK:      [[MIDDLE:0x[0-9a-f]+]]: DW_TAG_subprogram
++; CHECK-NEXT:   DW_AT_linkage_name ("middle")
++; CHECK-NEXT:   DW_AT_name ("middle")
++
++; The two calls inlined at the same location stay apart, and the code of the
++; first one is split in two.
++; CHECK:      DW_TAG_subprogram
++; CHECK-NEXT:   DW_AT_name ("outer")
++; CHECK-NEXT:   DW_AT_low_pc
++; CHECK-NEXT:   DW_AT_high_pc
++; CHECK:        DW_TAG_inlined_subroutine
++; CHECK-NEXT:     DW_AT_abstract_origin ([[MIDDLE]]
++; CHECK-NEXT:     DW_AT_call_file ("/src{{/|\\}}a.c")
++; CHECK-NEXT:     DW_AT_call_line (11)
++; CHECK-NEXT:     DW_AT_call_column (5)
++; CHECK-NEXT:     DW_AT_ranges
++; CHECK:          DW_TAG_inlined_subroutine
++; CHECK-NEXT:       DW_AT_abstract_origin ([[INNER]]
++; CHECK-NEXT:       DW_AT_call_file ("/inc{{/|\\}}b.h")
++; CHECK-NEXT:       DW_AT_call_line (21)
++; CHECK-NEXT:       DW_AT_call_column (0)
++; CHECK-NEXT:       DW_AT_low_pc
++; CHECK-NEXT:       DW_AT_high_pc
++; CHECK:        DW_TAG_inlined_subroutine
++; CHECK-NEXT:     DW_AT_abstract_origin ([[INNER]]
++; CHECK-NEXT:     DW_AT_call_file ("/src{{/|\\}}a.c")
++; CHECK-NEXT:     DW_AT_call_line (11)
++; CHECK-NEXT:     DW_AT_call_column (5)
++; CHECK-NEXT:     DW_AT_low_pc
++; CHECK-NEXT:     DW_AT_high_pc
++
++; CHECK-NOT:    "no_debug_info"
++; CHECK:      DW_TAG_subprogram
++; CHECK-NEXT:   DW_AT_name ("other")
++
++; CHECK:      include_directories[ 1] = "/inc"
++; CHECK-NEXT: file_names[ 1]:
++; CHECK-NEXT:   name: "a.c"
++; CHECK-NEXT:   dir_index: 0
++; CHECK:      file_names[ 2]:
++; CHECK-NEXT:   name: "b.h"
++; CHECK-NEXT:   dir_index: 1
++
++;                             Line  Col  File
++; CHECK:      0x0000000000000000 10   0    1
++; CHECK-NEXT: 0x{{[0-9a-f]+}}    30   3    2
++; CHECK-NEXT: 0x{{[0-9a-f]+}}    22   4    2
++; CHECK-NEXT: 0x{{[0-9a-f]+}}    31   3    2
++; CHECK-NEXT: 0x{{[0-9a-f]+}}    23   4    2
++; An instruction without location continues the previous line, except at the
++; start of a block.
++; CHECK-NEXT: 0x{{[0-9a-f]+}}    12   1    1
++; CHECK-NEXT: 0x{{[0-9a-f]+}}    0    0    1
++; CHECK-NEXT: 0x{{[0-9a-f]+}}    1000 2    1
++; CHECK-NEXT: 0x{{[0-9a-f]+}}    1000 2    1 {{.*}} end_sequence
++; CHECK-NEXT: 0x0000000000000000 40   0    1
++; CHECK-NEXT: 0x{{[0-9a-f]+}}    41   7    1
++; CHECK-NEXT: 0x{{[0-9a-f]+}}    41   7    1 {{.*}} end_sequence
++
++declare void @ext(i32)
++
++define void @outer(i1 %c) !dbg !10 {
++  call void @ext(i32 0), !dbg !20
++  call void @ext(i32 1), !dbg !21
++  call void @ext(i32 2), !dbg !22
++  call void @ext(i32 3), !dbg !23
++  call void @ext(i32 4), !dbg !24
++  call void @ext(i32 5)
++  br i1 %c, label %then, label %end, !dbg !24
++then:
++  call void @ext(i32 6)
++  br label %end
++end:
++  ret void, !dbg !25
++}
++
++define void @no_debug_info() {
++  call void @ext(i32 0)
++  ret void
++}
++
++define void @other() section "other" !dbg !13 {
++  call void @ext(i32 0), !dbg !26
++  ret void, !dbg !26
++}
++
++!llvm.dbg.cu = !{!0}
++!llvm.module.flags = !{!3}
++
++!0 = distinct !DICompileUnit(language: DW_LANG_C11, file: !1, producer: "test", isOptimized: true, runtimeVersion: 0, emissionKind: LineTablesOnly)
++!1 = !DIFile(filename: "a.c", directory: "/src")
++!2 = !DIFile(filename: "b.h", directory: "/inc")
++!3 = !{i32 2, !"Debug Info Version", i32 3}
++!4 = !DISubroutineType(types: !5)
++!5 = !{}
++
++!10 = distinct !DISubprogram(name: "outer", scope: !1, file: !1, line: 9, type: !4, scopeLine: 10, spFlags: DISPFlagDefinition, unit: !0)
++!11 = distinct !DISubprogram(name: "middle", scope: !2, file: !2, line: 20, type: !4, scopeLine: 20, spFlags: DISPFlagDefinition, unit: !0)
++!12 = distinct !DISubprogram(name: "inner", linkageName: "_inner", scope: !2, file: !2, line: 29, type: !4, scopeLine: 29, spFlags: DISPFlagDefinition, unit: !0)
++!13 = distinct !DISubprogram(name: "other", scope: !1, file: !1, line: 40, type: !4, scopeLine: 40, spFlags: DISPFlagDefinition, unit: !0)
++
++!14 = !DILocation(line: 11, column: 5, scope: !10)
++!15 = !DILocation(line: 21, scope: !11, inlinedAt: !14)
++
++!20 = !DILocation(line: 30, column: 3, scope: !12, inlinedAt: !15)
++!21 = !DILocation(line: 22, column: 4, scope: !11, inlinedAt: !14)
++!22 = !DILocation(line: 31, column: 3, scope: !12, inlinedAt: !14)
++!23 = !DILocation(line: 23, column: 4, scope: !11, inlinedAt: !14)
++!24 = !DILocation(line: 12, column: 1, scope: !10)
++!25 = !DILocation(line: 1000, column: 2, scope: !10)
++!26 = !DILocation(line: 41, column: 7, scope: !13)
+diff --git a/tpde/include/tpde/Assembler.hpp b/tpde/include/tpde/Assembler.hpp
+index 28a775e..fe94036 100644
+--- a/tpde/include/tpde/Assembler.hpp
++++ b/tpde/include/tpde/Assembler.hpp
+@@ -53,15 +53,19 @@ struct Relocation {
+ 
+ /// Section kinds, lowered to file-format specific flags.
+ enum class SectionKind : u8 {
+-  Text,       ///< Text section, executable code (ELF .text)
+-  ReadOnly,   ///< Read-only data section (ELF .rodata)
+-  EHFrame,    ///< EH Frame section (ELF .eh_frame)
+-  LSDA,       ///< LSDA section (ELF .gcc_except_table)
+-  Data,       ///< Writable data section (ELF .data)
+-  DataRelRO,  ///< Read-only data section with relocations (ELF .data.rel.ro)
+-  BSS,        ///< Zero-initialized data section (ELF .bss)
+-  ThreadData, ///< Initialized thread-local data section (ELF .tdata)
+-  ThreadBSS,  ///< Zero-initialized thread-local data section (ELF .tbss)
++  Text,        ///< Text section, executable code (ELF .text)
++  ReadOnly,    ///< Read-only data section (ELF .rodata)
++  EHFrame,     ///< EH Frame section (ELF .eh_frame)
++  LSDA,        ///< LSDA section (ELF .gcc_except_table)
++  Data,        ///< Writable data section (ELF .data)
++  DataRelRO,   ///< Read-only data section with relocations (ELF .data.rel.ro)
++  BSS,         ///< Zero-initialized data section (ELF .bss)
++  ThreadData,  ///< Initialized thread-local data section (ELF .tdata)
++  ThreadBSS,   ///< Zero-initialized thread-local data section (ELF .tbss)
++  DebugAbbrev, ///< DWARF abbreviations (ELF .debug_abbrev)
++  DebugInfo,   ///< DWARF debugging entries (ELF .debug_info)
++  DebugLine,   ///< DWARF line number programs (ELF .debug_line)
++  DebugRanges, ///< DWARF range lists (ELF .debug_ranges)
+ 
+   Max
+ };
+@@ -170,6 +174,8 @@ public:
+ 
+     /// The relocation type for 32-bit pc-relative offsets.
+     u32 reloc_pc32;
++    /// The relocation type for 32-bit absolute addresses.
++    u32 reloc_abs32;
+     /// The relocation type for 64-bit absolute addresses.
+     u32 reloc_abs64;
+ 
+@@ -267,6 +273,10 @@ public:
+     reloc_sec(sec, sym, target_info.reloc_pc32, offset, addend);
+   }
+ 
++  void reloc_abs32(SecRef sec, SymRef sym, u32 offset, i64 addend) {
++    reloc_sec(sec, sym, target_info.reloc_abs32, offset, addend);
++  }
++
+   void reloc_abs(SecRef sec, SymRef sym, u32 offset, i64 addend) {
+     reloc_sec(sec, sym, target_info.reloc_abs64, offset, addend);
+   }
+diff --git a/tpde/include/tpde/FunctionWriter.hpp b/tpde/include/tpde/FunctionWriter.hpp
+index ca56524..66a9142 100644
+--- a/tpde/include/tpde/FunctionWriter.hpp
++++ b/tpde/include/tpde/FunctionWriter.hpp
+@@ -156,6 +156,13 @@ public:
+   /// Get the current offset into the section.
+   size_t offset() const { return data_cur - data_begin; }
+ 
++  /// Get the section offset at which the current function begins.
++  u32 func_begin_offset() const { return func_begin; }
++
++  /// Get the size of the code removed from the prologue of the current
++  /// function; code emitted before the removal moved down by this much.
++  u32 removed_prologue_size() const { return label_skew; }
++
+   /// Get the current allocated size of the section.
+   size_t allocated_size() const { return data_reserve_end - data_begin; }
+ 
+diff --git a/tpde/src/AssemblerElf.cpp b/tpde/src/AssemblerElf.cpp
+index 87fc041..4415785 100644
+--- a/tpde/src/AssemblerElf.cpp
++++ b/tpde/src/AssemblerElf.cpp
+@@ -39,6 +39,10 @@ constexpr static std::span<const char> SHSTRTAB = {
+     ".rela.gcc_except_table\0"
+     ".rela.init_array\0"
+     ".rela.fini_array\0"
++    ".debug_abbrev\0"
++    ".rela.debug_info\0"
++    ".rela.debug_line\0"
++    ".rela.debug_ranges\0"
+     ".group\0"
+     ".symtab_shndx\0"};
+ 
+@@ -522,6 +526,23 @@ static consteval auto get_elf_section_flags() {
+                    .name = sec_off(".tbss"),
+                    .has_relocs = false,
+                    .is_bss = true};
++  section_flags[u8(SectionKind::DebugAbbrev)] =
++      SectionFlags{.type = SHT_PROGBITS,
++                   .flags = 0,
++                   .name = sec_off(".debug_abbrev"),
++                   .has_relocs = false};
++  section_flags[u8(SectionKind::DebugInfo)] =
++      SectionFlags{.type = SHT_PROGBITS,
++                   .flags = 0,
++                   .name = sec_off(".rela.debug_info") + 5};
++  section_flags[u8(SectionKind::DebugLine)] =
++      SectionFlags{.type = SHT_PROGBITS,
++                   .flags = 0,
++                   .name = sec_off(".rela.debug_line") + 5};
++  section_flags[u8(SectionKind::DebugRanges)] =
++      SectionFlags{.type = SHT_PROGBITS,
++                   .flags = 0,
++                   .name = sec_off(".rela.debug_ranges") + 5};
+   return section_flags;
+ }
+ 
+@@ -534,6 +555,7 @@ static constexpr auto elf_section_flags = get_elf_section_flags();
+ const AssemblerElf::TargetInfoElf AssemblerElfA64::TARGET_INFO{
+   {
+     .reloc_pc32 = R_AARCH64_PREL32,
++    .reloc_abs32 = R_AARCH64_ABS32,
+     .reloc_abs64 = R_AARCH64_ABS64,
+ 
+     .section_flags = elf_section_flags,
+@@ -546,6 +568,7 @@ const AssemblerElf::TargetInfoElf AssemblerElfA64::TARGET_INFO{
+ const AssemblerElf::TargetInfoElf AssemblerElfX64::TARGET_INFO{
+   {
+     .reloc_pc32 = R_X86_64_PC32,
++    .reloc_abs32 = R_X86_64_32,
+     .reloc_abs64 = R_X86_64_64,
+ 
+     .section_flags = elf_section_flags,
