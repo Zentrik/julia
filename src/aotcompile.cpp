@@ -44,6 +44,11 @@
 #include <llvm/Support/FormatAdapters.h>
 #include <llvm/Linker/Linker.h>
 #include <llvm/Support/TimeProfiler.h>
+#ifdef JL_USE_TPDE
+#include <llvm/IR/InstIterator.h>
+#include <llvm/Transforms/Utils/Cloning.h>
+#include <tpde-llvm/LLVMCompiler.hpp>
+#endif
 
 using namespace llvm;
 
@@ -1632,6 +1637,7 @@ struct ShardTimers {
 namespace {
 struct AOTOutputs {
     SmallVector<char, 0> unopt, opt, obj, asm_;
+    SmallVector<char, 0> obj_llvm; // with TPDE, what it left to LLVM
 };
 }  // anonymous namespace
 
@@ -1657,6 +1663,165 @@ static void emit_native(Module &M, TargetMachine &TM, SmallVectorImpl<char> &buf
                        asm_ ? "assembly" : "object");
     emitter.run(M);
 }
+
+#ifdef JL_USE_TPDE
+// Whether TPDE compiles the code of images (`JULIA_TPDE_IMAGES` set to anything but 0; off by
+// default). Unlike `JULIA_TPDE`, this trades slower code for a faster build of the image.
+static bool tpde_images_enabled() JL_NOTSAFEPOINT
+{
+    const char *s = getenv("JULIA_TPDE_IMAGES");
+    // TPDE emits unwind info but no debug info, so `-g2` keeps LLVM's back-end.
+    return s && *s && strcmp(s, "0") != 0 && jl_options.debug_level <= 1;
+}
+
+// The number of registers that a value of type `T` takes, or 1000 if TPDE does not support it.
+static unsigned tpde_leaves(Type *T) JL_NOTSAFEPOINT
+{
+    if (auto *ST = dyn_cast<StructType>(T)) {
+        unsigned n = 0;
+        for (Type *E : ST->elements())
+            n += tpde_leaves(E);
+        return std::min(n, 1000u);
+    }
+    if (auto *AT = dyn_cast<ArrayType>(T))
+        return std::min<uint64_t>(AT->getNumElements() * tpde_leaves(AT->getElementType()), 1000);
+    if (T->isIntegerTy())
+        return T->getIntegerBitWidth() <= 64 ? 1 : T->getIntegerBitWidth() <= 128 ? 2 : 1000;
+    return T->isVoidTy() || T->isPointerTy() || T->isFloatTy() || T->isDoubleTy() ? 1 : 1000;
+}
+
+// TPDE rejects a module if it does not support one function, so find those in advance.
+static bool tpde_supports(const Function &F) JL_NOTSAFEPOINT
+{
+    // At most four registers return a value.
+    if (F.hasFnAttribute(Attribute::Naked) || F.isVarArg() || tpde_leaves(F.getReturnType()) > 4)
+        return false;
+    for (auto &A : F.args())
+        if (tpde_leaves(A.getType()) >= 1000)
+            return false;
+    for (auto &I : instructions(F)) {
+        if (tpde_leaves(I.getType()) >= 1000)
+            return false;
+        for (const Use &U : I.operands())
+            if (!isa<BasicBlock>(U) && !U->getType()->isMetadataTy() && tpde_leaves(U->getType()) >= 1000)
+                return false;
+        if (isa<AddrSpaceCastInst>(I))
+            return false;
+        if (auto *CB = dyn_cast<CallBase>(&I))
+            if (CB->isInlineAsm() || CB->isMustTailCall() || tpde_leaves(CB->getType()) > 4)
+                return false;
+        if (auto *II = dyn_cast<IntrinsicInst>(&I)) // a three-way comparison with a result over 64 bits
+            if (is_contained({Intrinsic::scmp, Intrinsic::ucmp}, II->getIntrinsicID()) && tpde_leaves(I.getType()) != 1)
+                return false;
+    }
+    return true;
+}
+
+// Whether one of the two objects defines `G` and the other uses it.
+static bool used_across(const GlobalValue &G, const DenseSet<const GlobalValue *> &theirs) JL_NOTSAFEPOINT
+{
+    bool defined_by_them = theirs.contains(&G);
+    SmallVector<const User *, 8> worklist(G.users());
+    SmallPtrSet<const User *, 8> seen;
+    while (!worklist.empty()) {
+        const User *U = worklist.pop_back_val();
+        if (!seen.insert(U).second)
+            continue;
+        const GlobalValue *in = dyn_cast<GlobalValue>(U);
+        if (auto *I = dyn_cast<Instruction>(U))
+            in = I->getFunction();
+        if (!in)
+            worklist.append(U->user_begin(), U->user_end()); // part of a constant
+        else if (theirs.contains(in) != defined_by_them)
+            return true;
+    }
+    return false;
+}
+
+// Compile the functions that TPDE supports with it, and the rest of `M` with LLVM.
+static void emit_native_tpde(Module &M, TargetMachine &TM, AOTOutputs &out)
+{
+    static const char *log = getenv("JULIA_TPDE_LOG");
+    SmallVector<Function *, 0> ours;
+    DenseSet<const GlobalValue *> theirs;
+    for (auto &F : M) {
+        if (F.isDeclaration())
+            continue;
+        if (tpde_supports(F))
+            ours.push_back(&F);
+        else
+            theirs.insert(&F);
+    }
+    if (ours.empty()) {
+        emit_native(M, TM, out.obj, false);
+        return;
+    }
+    for (auto &G : M.global_values())
+        if (!isa<Function>(G) && !G.isDeclaration())
+            theirs.insert(&G);
+    // What both objects use needs a name that is unique in the image.
+    std::string suffix = "." + M.getModuleIdentifier();
+    if (auto *S = dyn_cast_or_null<MDString>(M.getModuleFlag("julia.mv.suffix")))
+        suffix += S->getString();
+    for (auto &G : M.global_values()) {
+        if (G.isDeclaration() || !G.hasLocalLinkage() || !used_across(G, theirs))
+            continue;
+        G.setName((G.hasName() ? G.getName() : "unnamed") + suffix);
+        G.setLinkage(GlobalValue::ExternalLinkage);
+        G.setVisibility(GlobalValue::HiddenVisibility);
+        G.setDSOLocal(true);
+    }
+    ValueToValueMapTy VMap;
+    auto Rest = CloneModule(M, VMap, [&](const GlobalValue *G) { return theirs.contains(G); });
+    for (auto &F : M)
+        if (theirs.contains(&F))
+            F.deleteBody();
+    for (auto &G : make_early_inc_range(M.aliases())) {
+        auto *D = cast<GlobalValue>(isa<FunctionType>(G.getValueType()) ?
+            (Value*)Function::Create(cast<FunctionType>(G.getValueType()), GlobalValue::ExternalLinkage, "", M) :
+            (Value*)new GlobalVariable(M, G.getValueType(), false, GlobalValue::ExternalLinkage, nullptr, ""));
+        D->takeName(&G);
+        G.replaceAllUsesWith(D);
+        G.eraseFromParent();
+    }
+    for (auto &G : make_early_inc_range(M.globals())) {
+        if (G.isDeclaration())
+            continue;
+        if (G.hasAppendingLinkage()) { // llvm.used and the like, which `Rest` has
+            G.eraseFromParent();
+            continue;
+        }
+        G.setInitializer(nullptr);
+        G.setLinkage(GlobalValue::ExternalLinkage);
+        G.setComdat(nullptr);
+    }
+    for (auto &F : make_early_inc_range(M))
+        if (F.isDeclaration() && F.use_empty())
+            F.eraseFromParent();
+    for (auto &G : make_early_inc_range(M.globals()))
+        if (G.isDeclaration() && G.use_empty())
+            G.eraseFromParent();
+    emit_native(*Rest, TM, out.obj_llvm, false);
+    size_t nours = ours.size(), ntheirs = theirs.size();
+    std::vector<uint8_t> Buf;
+    auto TPDE = tpde_llvm::LLVMCompiler::create(TM.getTargetTriple());
+    bool ok = TPDE && TPDE->compile_to_elf(M, Buf);
+    // `JULIA_TPDE_DUMP_REJECTED=<dir>` keeps each module that TPDE rejects, to find out why.
+    static const char *rejdir = getenv("JULIA_TPDE_DUMP_REJECTED");
+    if (!ok && rejdir) {
+        std::error_code EC;
+        raw_fd_ostream OS((Twine(rejdir) + "/" + Twine((unsigned)uv_os_getpid()) + "-" + M.getModuleIdentifier() + ".image.bc").str(), EC);
+        if (!EC)
+            WriteBitcodeToFile(M, OS);
+    }
+    if (ok)
+        out.obj.assign(Buf.begin(), Buf.end());
+    else
+        emit_native(M, TM, out.obj, false);
+    if (log)
+        jl_safe_printf("tpde image: %s, %zu functions, %zu other symbols left to LLVM\n", ok ? "compiled" : "REJECTED", nours, ntheirs);
+}
+#endif
 
 // Perform the actual optimization and emission of the output files
 static AOTOutputs add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimers &timers,
@@ -1700,6 +1865,11 @@ static AOTOutputs add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimer
         options.sanitize_memory = jl_options.target_sanitize_memory;
         options.sanitize_thread = jl_options.target_sanitize_thread;
         options.sanitize_address = jl_options.target_sanitize_address;
+#ifdef JL_USE_TPDE
+        // The inline thread-pointer read is inline assembly, which TPDE does not compile.
+        if (tpde_images_enabled())
+            options.tls_getters = true;
+#endif
         NewPM optimizer{std::move(PMTM), getOptLevel(jl_options.opt_level), options};
         {
             TimeTraceScope OptimizeScope("AOT Optimize", M.getModuleIdentifier());
@@ -1778,6 +1948,11 @@ static AOTOutputs add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimer
     if (obj) {
         timers.obj.startTimer();
         TimeTraceScope EmitScope("AOT Emit Object", M.getModuleIdentifier());
+#ifdef JL_USE_TPDE
+        if (tpde_images_enabled())
+            emit_native_tpde(M, *TM, out);
+        else
+#endif
         emit_native(M, *TM, out.obj, false);
         timers.obj.stopTimer();
     }
@@ -2631,6 +2806,14 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
         buffers.push_back(StringRef(metadata_outputs[0].field.data(), metadata_outputs[0].field.size())); \
         filenames.push_back("sysimg" prefix suffix); \
         buffers.push_back(StringRef(sysimg_outputs[0].field.data(), sysimg_outputs[0].field.size())); \
+        for (auto *outputs : {&data_outputs, &metadata_outputs, &sysimg_outputs}) { \
+            for (auto &output : *outputs) { \
+                if ((void*)&output.field != (void*)&output.obj || output.obj_llvm.empty()) \
+                    continue; \
+                filenames.push_back(("llvm#" + Twine(filenames.size()) + suffix).str()); \
+                buffers.push_back(StringRef(output.obj_llvm.data(), output.obj_llvm.size())); \
+            } \
+        } \
         for (size_t i = 0; i < filenames.size(); i++) { \
             archive.push_back(NewArchiveMember(MemoryBufferRef(buffers[i], filenames[i]))); \
         } \
