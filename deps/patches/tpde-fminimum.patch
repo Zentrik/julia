@@ -1,19 +1,20 @@
-TPDE: Support llvm.minimum and llvm.maximum on float and double
+Date: Sun, 27 Dec 2026 09:28:44 +0000
+Subject: [PATCH] [LLVM] Implement minimum/maximum for f32/f64
 
-Julia's `min` and `max` on floats lower to these intrinsics. TPDE rejects a
-whole module for one unsupported instruction, so every module that reached
-either of them was compiled by LLVM instead.
+Clang exposes llvm.minimum/maximum as __builtin_elementwise_minimum and
+__builtin_elementwise_maximum, which also accept scalars.
 
-TPDE's other float min/max intrinsics are C snippets built on Clang builtins.
-The snippets for these two are commented out upstream until Clang has builtins
-that lower to them, which Clang 23 still does not, so they are written in LLVM
-IR instead, next to the snippets that are already in IR.
+Assisted-by: Claude Code (Opus 5.6)
+---
+ tpde-llvm/src/LLVMCompilerBase.hpp | 6 ++++++
+ tpde-llvm/src/encode_template.c    | 9 ++++-----
+ 2 files changed, 10 insertions(+), 5 deletions(-)
 
 diff --git a/tpde-llvm/src/LLVMCompilerBase.hpp b/tpde-llvm/src/LLVMCompilerBase.hpp
-index 1b62cd4..93c0f2c 100644
+index 88b40a0..0df0358 100644
 --- a/tpde-llvm/src/LLVMCompilerBase.hpp
 +++ b/tpde-llvm/src/LLVMCompilerBase.hpp
-@@ -5099,6 +5099,8 @@ bool LLVMCompilerBase<Adaptor, Derived, Config>::compile_intrin(
+@@ -5092,6 +5092,8 @@ bool LLVMCompilerBase<Adaptor, Derived, Config>::compile_intrin(
    }
    case llvm::Intrinsic::minnum:
    case llvm::Intrinsic::maxnum:
@@ -22,7 +23,7 @@ index 1b62cd4..93c0f2c 100644
    case llvm::Intrinsic::minimumnum:
    case llvm::Intrinsic::maximumnum:
    case llvm::Intrinsic::copysign: {
-@@ -5113,6 +5115,8 @@ bool LLVMCompilerBase<Adaptor, Derived, Config>::compile_intrin(
+@@ -5106,6 +5108,8 @@ bool LLVMCompilerBase<Adaptor, Derived, Config>::compile_intrin(
          using enum llvm::Intrinsic::IndependentIntrinsics;
        case minnum: fn = &Derived::encode_minnumf32; break;
        case maxnum: fn = &Derived::encode_maxnumf32; break;
@@ -31,7 +32,7 @@ index 1b62cd4..93c0f2c 100644
        case minimumnum: fn = &Derived::encode_minimumnumf32; break;
        case maximumnum: fn = &Derived::encode_maximumnumf32; break;
        case copysign: fn = &Derived::encode_copysignf32; break;
-@@ -5124,6 +5128,8 @@ bool LLVMCompilerBase<Adaptor, Derived, Config>::compile_intrin(
+@@ -5117,6 +5121,8 @@ bool LLVMCompilerBase<Adaptor, Derived, Config>::compile_intrin(
          using enum llvm::Intrinsic::IndependentIntrinsics;
        case minnum: fn = &Derived::encode_minnumf64; break;
        case maxnum: fn = &Derived::encode_maxnumf64; break;
@@ -40,17 +41,23 @@ index 1b62cd4..93c0f2c 100644
        case minimumnum: fn = &Derived::encode_minimumnumf64; break;
        case maximumnum: fn = &Derived::encode_maximumnumf64; break;
        case copysign: fn = &Derived::encode_copysignf64; break;
-diff --git a/tpde-llvm/src/encode_template.ll b/tpde-llvm/src/encode_template.ll
-index 5961c64..73a4dd9 100644
---- a/tpde-llvm/src/encode_template.ll
-+++ b/tpde-llvm/src/encode_template.ll
-@@ -9,3 +9,9 @@ define {i128, i1} @of_sub_i128(i128 %a, i128 %b) { %r = call {i128, i1} @llvm.ss
- define {i128, i1} @of_sub_u128(i128 %a, i128 %b) { %r = call {i128, i1} @llvm.usub.with.overflow(i128 %a, i128 %b) ret {i128, i1} %r}
- define {i128, i1} @of_mul_i128(i128 %a, i128 %b) { %r = call {i128, i1} @llvm.smul.with.overflow(i128 %a, i128 %b) ret {i128, i1} %r}
- define {i128, i1} @of_mul_u128(i128 %a, i128 %b) { %r = call {i128, i1} @llvm.umul.with.overflow(i128 %a, i128 %b) ret {i128, i1} %r}
-+
-+; Clang has no builtins that lower to llvm.minimum/llvm.maximum.
-+define float @minimumf32(float %a, float %b) { %r = call float @llvm.minimum(float %a, float %b) ret float %r}
-+define double @minimumf64(double %a, double %b) { %r = call double @llvm.minimum(double %a, double %b) ret double %r}
-+define float @maximumf32(float %a, float %b) { %r = call float @llvm.maximum(float %a, float %b) ret float %r}
-+define double @maximumf64(double %a, double %b) { %r = call double @llvm.maximum(double %a, double %b) ret double %r}
+diff --git a/tpde-llvm/src/encode_template.c b/tpde-llvm/src/encode_template.c
+index 998d035..080cb29 100644
+--- a/tpde-llvm/src/encode_template.c
++++ b/tpde-llvm/src/encode_template.c
+@@ -536,11 +536,10 @@ float TARGET_V1 minnumf32(float a, float b) { return __builtin_fminf(a, b); }
+ double TARGET_V1 minnumf64(double a, double b) { return __builtin_fmin(a, b); }
+ float TARGET_V1 maxnumf32(float a, float b) { return __builtin_fmaxf(a, b); }
+ double TARGET_V1 maxnumf64(double a, double b) { return __builtin_fmax(a, b); }
+-// TODO: enable when Clang exposes llvm.minimum/maximum
+-//float TARGET_V1 minimumf32(float a, float b) { return __builtin_fminimumf(a, b); }
+-//double TARGET_V1 minimumf64(double a, double b) { return __builtin_fminimum(a, b); }
+-//float TARGET_V1 maximumf32(float a, float b) { return __builtin_fmaximumf(a, b); }
+-//double TARGET_V1 maximumf64(double a, double b) { return __builtin_fmaximum(a, b); }
++float TARGET_V1 minimumf32(float a, float b) { return __builtin_elementwise_minimum(a, b); }
++double TARGET_V1 minimumf64(double a, double b) { return __builtin_elementwise_minimum(a, b); }
++float TARGET_V1 maximumf32(float a, float b) { return __builtin_elementwise_maximum(a, b); }
++double TARGET_V1 maximumf64(double a, double b) { return __builtin_elementwise_maximum(a, b); }
+ float TARGET_V1 minimumnumf32(float a, float b) { return __builtin_fminimum_numf(a, b); }
+ double TARGET_V1 minimumnumf64(double a, double b) { return __builtin_fminimum_num(a, b); }
+ float TARGET_V1 maximumnumf32(float a, float b) { return __builtin_fmaximum_numf(a, b); }

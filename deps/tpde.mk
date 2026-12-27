@@ -5,7 +5,7 @@
 # the clang that `install-clang` provides serves as both.
 include $(SRCDIR)/tpde.version
 
-# tpde-swiftcc.patch, which nearly all of Julia's functions need, only covers x86-64
+# Not tried on other platforms. TPDE itself also supports AArch64, but only writes ELF.
 ifneq ($(OS)-$(ARCH),Linux-x86_64)
 $(error USE_TPDE=1 is only supported on x86_64 Linux)
 endif
@@ -33,16 +33,8 @@ $(TPDE_SRCDIR)/source-extracted:
 	git -C $(TPDE_SRCDIR) submodule -q update --init --depth 1 deps/fadec deps/disarm
 	echo 1 > $@
 
-# Patches that are not upstream yet, see the header of each.
-$(TPDE_SRCDIR)/tpde-returns-twice.patch-applied: $(TPDE_SRCDIR)/source-extracted
-	cd $(dir $@) && patch -p1 -f < $(SRCDIR)/patches/tpde-returns-twice.patch
-	echo 1 > $@
-
-$(TPDE_SRCDIR)/tpde-swiftcc.patch-applied: $(TPDE_SRCDIR)/tpde-returns-twice.patch-applied
-	cd $(dir $@) && patch -p1 -f < $(SRCDIR)/patches/tpde-swiftcc.patch
-	echo 1 > $@
-
-$(TPDE_SRCDIR)/tpde-fminimum.patch-applied: $(TPDE_SRCDIR)/tpde-swiftcc.patch-applied
+# Patches that are not upstream yet; see the header of each. Their tests are left out.
+$(TPDE_SRCDIR)/tpde-fminimum.patch-applied: $(TPDE_SRCDIR)/source-extracted
 	cd $(dir $@) && patch -p1 -f < $(SRCDIR)/patches/tpde-fminimum.patch
 	echo 1 > $@
 
@@ -50,7 +42,15 @@ $(TPDE_SRCDIR)/tpde-i128-ext.patch-applied: $(TPDE_SRCDIR)/tpde-fminimum.patch-a
 	cd $(dir $@) && patch -p1 -f < $(SRCDIR)/patches/tpde-i128-ext.patch
 	echo 1 > $@
 
-$(TPDE_BUILDDIR)/build-configured: $(TPDE_SRCDIR)/tpde-i128-ext.patch-applied | $(build_prefix)/manifest/llvm $(build_prefix)/manifest/llvm-tools $(build_prefix)/manifest/clang
+$(TPDE_SRCDIR)/tpde-returns-twice.patch-applied: $(TPDE_SRCDIR)/tpde-i128-ext.patch-applied
+	cd $(dir $@) && patch -p1 -f < $(SRCDIR)/patches/tpde-returns-twice.patch
+	echo 1 > $@
+
+$(TPDE_SRCDIR)/tpde-swiftcc.patch-applied: $(TPDE_SRCDIR)/tpde-returns-twice.patch-applied
+	cd $(dir $@) && patch -p1 -f < $(SRCDIR)/patches/tpde-swiftcc.patch
+	echo 1 > $@
+
+$(TPDE_BUILDDIR)/build-configured: $(TPDE_SRCDIR)/tpde-swiftcc.patch-applied | $(build_prefix)/manifest/llvm $(build_prefix)/manifest/llvm-tools $(build_prefix)/manifest/clang
 	mkdir -p $(dir $@)
 	cd $(dir $@) && $(CMAKE) $(TPDE_SRCDIR) $(TPDE_CMAKE_OPTS)
 	echo 1 > $@
