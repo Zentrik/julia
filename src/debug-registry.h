@@ -152,7 +152,7 @@ public:
 
     libc_frames_t libc_frames{};
 
-    jl_code_instance_t *lookupCodeInstance(size_t pointer) JL_NOTSAFEPOINT;
+    jl_code_instance_t *lookupCodeInstance(size_t pointer, size_t *start = nullptr) JL_NOTSAFEPOINT;
     void registerJITObject(const llvm::object::ObjectFile &Object,
                            std::function<uint64_t(const llvm::StringRef &)> getLoadAddress,
                            const jl_linker_info_t &Info) JL_NOTSAFEPOINT;

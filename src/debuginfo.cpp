@@ -86,14 +86,18 @@ static void processFDEs(const char *EHFrameAddr, size_t EHFrameSize, callback f)
 }
 #endif
 
-jl_code_instance_t *JITDebugInfoRegistry::lookupCodeInstance(size_t pointer)
+// `start`, if given, receives the address of the function that contains `pointer`.
+jl_code_instance_t *JITDebugInfoRegistry::lookupCodeInstance(size_t pointer, size_t *start)
 {
     if (!jl_lock_profile_rd())
         return nullptr;
     auto region = cimap.lower_bound(pointer);
     jl_code_instance_t *linfo = NULL;
-    if (region != cimap.end() && pointer < region->first + region->second.first)
+    if (region != cimap.end() && pointer < region->first + region->second.first) {
         linfo = region->second.second;
+        if (start)
+            *start = region->first;
+    }
     jl_unlock_profile();
     return linfo;
 }
@@ -1335,8 +1339,30 @@ extern "C" JL_DLLEXPORT_CODEGEN int jl_getFunctionInfo_impl(jl_frame_t **frames_
     uint64_t slide;
     uint64_t symsize;
     if (jl_DI_for_fptr(pointer, &symsize, &slide, &Section, &context)) {
-        frames[0].ci = getJITDebugRegistry().lookupCodeInstance(pointer);
+        size_t start = 0;
+        frames[0].ci = getJITDebugRegistry().lookupCodeInstance(pointer, &start);
         int nf = lookup_pointer(Section, context, frames_out, pointer, slide, true, noInline);
+        // Code from a back-end that emits no line tables (TPDE) has no DWARF to name the
+        // frame: describe it by its method, at the line of the definition, rather than
+        // dropping it from the backtrace as a C frame. The `jfptr` wrapper of a function
+        // with a specialized signature stays hidden, as it is when LLVM compiles it.
+        jl_frame_t *frame = &(*frames_out)[nf - 1];
+        bool wrapper = frame->ci != NULL &&
+            (jl_atomic_load_relaxed(&frame->ci->flags) & JL_CI_FLAGS_SPECPTR_SPECIALIZED) &&
+            start != (size_t)jl_atomic_load_relaxed(&frame->ci->specptr.fptr);
+        if (frame->func_name == NULL && frame->ci != NULL && !wrapper) {
+            jl_method_instance_t *mi = jl_get_ci_mi(frame->ci);
+            if (jl_is_method(mi->def.value)) {
+                jl_method_t *m = mi->def.method;
+                frame->func_name = strdup(jl_symbol_name(m->name));
+                frame->file_name = strdup(jl_symbol_name(m->file));
+                frame->line = m->line;
+            }
+            else {
+                frame->func_name = strdup("top-level scope");
+            }
+            frame->fromC = 0;
+        }
         return nf;
     }
     return jl_getDylibFunctionInfo(frames_out, pointer, skipC, noInline);

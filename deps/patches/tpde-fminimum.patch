@@ -1,0 +1,63 @@
+Date: Sun, 27 Dec 2026 09:28:44 +0000
+Subject: [PATCH] [LLVM] Implement minimum/maximum for f32/f64
+
+Clang exposes llvm.minimum/maximum as __builtin_elementwise_minimum and
+__builtin_elementwise_maximum, which also accept scalars.
+
+Assisted-by: Claude Code (Opus 5.6)
+---
+ tpde-llvm/src/LLVMCompilerBase.hpp | 6 ++++++
+ tpde-llvm/src/encode_template.c    | 9 ++++-----
+ 2 files changed, 10 insertions(+), 5 deletions(-)
+
+diff --git a/tpde-llvm/src/LLVMCompilerBase.hpp b/tpde-llvm/src/LLVMCompilerBase.hpp
+index 88b40a0..0df0358 100644
+--- a/tpde-llvm/src/LLVMCompilerBase.hpp
++++ b/tpde-llvm/src/LLVMCompilerBase.hpp
+@@ -5092,6 +5092,8 @@ bool LLVMCompilerBase<Adaptor, Derived, Config>::compile_intrin(
+   }
+   case llvm::Intrinsic::minnum:
+   case llvm::Intrinsic::maxnum:
++  case llvm::Intrinsic::minimum:
++  case llvm::Intrinsic::maximum:
+   case llvm::Intrinsic::minimumnum:
+   case llvm::Intrinsic::maximumnum:
+   case llvm::Intrinsic::copysign: {
+@@ -5106,6 +5108,8 @@ bool LLVMCompilerBase<Adaptor, Derived, Config>::compile_intrin(
+         using enum llvm::Intrinsic::IndependentIntrinsics;
+       case minnum: fn = &Derived::encode_minnumf32; break;
+       case maxnum: fn = &Derived::encode_maxnumf32; break;
++      case minimum: fn = &Derived::encode_minimumf32; break;
++      case maximum: fn = &Derived::encode_maximumf32; break;
+       case minimumnum: fn = &Derived::encode_minimumnumf32; break;
+       case maximumnum: fn = &Derived::encode_maximumnumf32; break;
+       case copysign: fn = &Derived::encode_copysignf32; break;
+@@ -5117,6 +5121,8 @@ bool LLVMCompilerBase<Adaptor, Derived, Config>::compile_intrin(
+         using enum llvm::Intrinsic::IndependentIntrinsics;
+       case minnum: fn = &Derived::encode_minnumf64; break;
+       case maxnum: fn = &Derived::encode_maxnumf64; break;
++      case minimum: fn = &Derived::encode_minimumf64; break;
++      case maximum: fn = &Derived::encode_maximumf64; break;
+       case minimumnum: fn = &Derived::encode_minimumnumf64; break;
+       case maximumnum: fn = &Derived::encode_maximumnumf64; break;
+       case copysign: fn = &Derived::encode_copysignf64; break;
+diff --git a/tpde-llvm/src/encode_template.c b/tpde-llvm/src/encode_template.c
+index 998d035..080cb29 100644
+--- a/tpde-llvm/src/encode_template.c
++++ b/tpde-llvm/src/encode_template.c
+@@ -536,11 +536,10 @@ float TARGET_V1 minnumf32(float a, float b) { return __builtin_fminf(a, b); }
+ double TARGET_V1 minnumf64(double a, double b) { return __builtin_fmin(a, b); }
+ float TARGET_V1 maxnumf32(float a, float b) { return __builtin_fmaxf(a, b); }
+ double TARGET_V1 maxnumf64(double a, double b) { return __builtin_fmax(a, b); }
+-// TODO: enable when Clang exposes llvm.minimum/maximum
+-//float TARGET_V1 minimumf32(float a, float b) { return __builtin_fminimumf(a, b); }
+-//double TARGET_V1 minimumf64(double a, double b) { return __builtin_fminimum(a, b); }
+-//float TARGET_V1 maximumf32(float a, float b) { return __builtin_fmaximumf(a, b); }
+-//double TARGET_V1 maximumf64(double a, double b) { return __builtin_fmaximum(a, b); }
++float TARGET_V1 minimumf32(float a, float b) { return __builtin_elementwise_minimum(a, b); }
++double TARGET_V1 minimumf64(double a, double b) { return __builtin_elementwise_minimum(a, b); }
++float TARGET_V1 maximumf32(float a, float b) { return __builtin_elementwise_maximum(a, b); }
++double TARGET_V1 maximumf64(double a, double b) { return __builtin_elementwise_maximum(a, b); }
+ float TARGET_V1 minimumnumf32(float a, float b) { return __builtin_fminimum_numf(a, b); }
+ double TARGET_V1 minimumnumf64(double a, double b) { return __builtin_fminimum_num(a, b); }
+ float TARGET_V1 maximumnumf32(float a, float b) { return __builtin_fmaximum_numf(a, b); }

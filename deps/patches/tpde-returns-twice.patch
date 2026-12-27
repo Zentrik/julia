@@ -1,0 +1,118 @@
+Date: Sun, 27 Dec 2026 09:28:44 +0000
+Subject: [PATCH] [TPDE,LLVM] Do not reuse stack slots after returns_twice
+ calls
+
+A value that is live at a call to setjmp can be read after setjmp returns
+for the second time. The liveness analysis has no edge for that, so the
+stack slot of the value could be reused between the two returns and the
+value was overwritten.
+
+Do not reuse stack slots in functions with calls to returns_twice
+functions; LLVM likewise disables stack coloring for them. Registers need no
+change: only callee-saved registers can hold values across the call, and
+longjmp restores these.
+
+Assisted-by: Claude Code (Opus 5.6)
+---
+ tpde-llvm/src/LLVMAdaptor.cpp      |  7 +++++++
+ tpde-llvm/src/LLVMAdaptor.hpp      |  2 ++
+ tpde-llvm/src/LLVMCompilerBase.hpp |  4 ++++
+ tpde/include/tpde/CompilerBase.hpp | 11 +++++++++++
+ 4 files changed, 24 insertions(+)
+
+diff --git a/tpde-llvm/src/LLVMAdaptor.cpp b/tpde-llvm/src/LLVMAdaptor.cpp
+index a766575..b97a770 100644
+--- a/tpde-llvm/src/LLVMAdaptor.cpp
++++ b/tpde-llvm/src/LLVMAdaptor.cpp
+@@ -203,6 +203,12 @@ llvm::Instruction *LLVMAdaptor::handle_inst_in_block(llvm::Instruction *inst) {
+     func_has_dynamic_alloca = true;
+   }
+ 
++  if (const auto *call = llvm::dyn_cast<llvm::CallBase>(inst)) {
++    if (call->hasFnAttr(llvm::Attribute::ReturnsTwice)) [[unlikely]] {
++      func_calls_returns_twice = true;
++    }
++  }
++
+   // Check operands for constants; PHI nodes are handled by predecessors.
+   if (!llvm::isa<llvm::PHINode>(inst)) {
+     for (llvm::Use &use : inst->operands()) {
+@@ -270,6 +276,7 @@ bool LLVMAdaptor::switch_func(const IRFuncRef function) {
+   block_succ_ranges.clear();
+   initial_stack_slot_indices.clear();
+   func_has_dynamic_alloca = false;
++  func_calls_returns_twice = false;
+   values.clear();
+ 
+   const size_t arg_count = function->arg_size();
+diff --git a/tpde-llvm/src/LLVMAdaptor.hpp b/tpde-llvm/src/LLVMAdaptor.hpp
+index 3ab7728..3763109 100644
+--- a/tpde-llvm/src/LLVMAdaptor.hpp
++++ b/tpde-llvm/src/LLVMAdaptor.hpp
+@@ -222,6 +222,8 @@ struct LLVMAdaptor {
+   llvm::Function *cur_func = nullptr;
+   bool func_unsupported = false;
+   bool func_has_dynamic_alloca = false;
++  /// Whether the function calls a function that can return twice (setjmp).
++  bool func_calls_returns_twice = false;
+ 
+   tpde::util::SmallVector<BlockInfo, 128> blocks;
+   tpde::util::SmallVector<u32, 256> block_succ_indices;
+diff --git a/tpde-llvm/src/LLVMCompilerBase.hpp b/tpde-llvm/src/LLVMCompilerBase.hpp
+index 10db476..eca8e6e 100644
+--- a/tpde-llvm/src/LLVMCompilerBase.hpp
++++ b/tpde-llvm/src/LLVMCompilerBase.hpp
+@@ -289,6 +289,10 @@ struct LLVMCompilerBase : public LLVMCompiler,
+   // TODO(ts): check if it helps to check this
+   static bool cur_func_may_emit_calls() { return true; }
+ 
++  bool cur_func_calls_returns_twice() const {
++    return this->adaptor->func_calls_returns_twice;
++  }
++
+   SymRef cur_personality_func() const;
+ 
+   static bool try_force_fixed_assignment(IRValueRef) { return false; }
+diff --git a/tpde/include/tpde/CompilerBase.hpp b/tpde/include/tpde/CompilerBase.hpp
+index cd6429d..ad36e4a 100644
+--- a/tpde/include/tpde/CompilerBase.hpp
++++ b/tpde/include/tpde/CompilerBase.hpp
+@@ -138,6 +138,8 @@ struct CompilerBase {
+     /// can be converted into dynamic allocas, this is only valid after static
+     /// allocas were processed.
+     bool has_dynamic_alloca;
++    /// Whether freed stack slots can be reused for other values.
++    bool reuse_slots;
+     /// Whether the function is guaranteed to be a leaf function. Throughout the
+     /// entire function, the compiler may assume the absence of function calls.
+     bool is_leaf_function;
+@@ -370,6 +372,12 @@ public:
+     init_variable_ref(adaptor->val_local_idx(value), var_ref_data);
+   }
+ 
++  /// Whether the current function calls a function that can return twice, e.g.
++  /// setjmp. Values live at such a call can be read after the second return.
++  /// The liveness analysis doesn't model this, so their stack slots must not be
++  /// reused. Derived compilers can shadow this.
++  static bool cur_func_calls_returns_twice() { return false; }
++
+   /// \name Stack Slots
+   /// @{
+ 
+@@ -1158,6 +1166,8 @@ void CompilerBase<Adaptor, Derived, Config>::free_stack_slot(i32 slot,
+   if (size == 0) [[unlikely]] {
+     assert(slot == 0 && "unexpected slot for zero-sized stack-slot?");
+     // Do nothing.
++  } else if (!stack.reuse_slots) [[unlikely]] {
++    // Do nothing.
+   } else if (size <= 16) [[likely]] {
+     u32 free_list_idx = size == 1 ? 0 : 32 - util::cnt_lz<u32>(size - 1);
+     stack.fixed_free_lists[free_list_idx].push_back(slot);
+@@ -2337,6 +2347,7 @@ bool CompilerBase<Adaptor, Derived, Config>::compile_func(const IRFuncRef func,
+   // TODO: sort out the inconsistency about adaptor vs. compiler methods.
+   stack.has_dynamic_alloca = this->adaptor->cur_has_dynamic_alloca();
+   stack.is_leaf_function = !derived()->cur_func_may_emit_calls();
++  stack.reuse_slots = !derived()->cur_func_calls_returns_twice();
+   stack.generated_call = false;
+   stack.frame_used = false;
+ 

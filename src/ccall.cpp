@@ -307,22 +307,12 @@ static GlobalVariable *emit_plt_thunk(
     ret->setAttributes(attrs);
     if (cc != CallingConv::C)
         ret->setCallingConv(cc);
-    // NoReturn function can trigger LLVM verifier error when declared as
-    // MustTail since other passes might replace the `ret` with
-    // `unreachable` (LLVM should probably accept `unreachable`).
     if (attrs.hasFnAttr(Attribute::NoReturn)) {
         irbuilder.CreateUnreachable();
     }
     else {
-        // musttail support is very bad on ARM, PPC, PPC64 (as of LLVM 3.9)
-        // Known failures includes vararg (not needed here) and sret.
-        if (ctx.emission_context.TargetTriple.isX86() || (ctx.emission_context.TargetTriple.isAArch64() && !ctx.emission_context.TargetTriple.isOSDarwin())) {
-            // Ref https://bugs.llvm.org/show_bug.cgi?id=47058
-            // LLVM, as of 10.0.1 emits wrong/worse code when musttail is set
-            // Apple silicon macs give an LLVM ERROR if musttail is set here #44107.
-            if (!attrs.hasAttrSomewhere(Attribute::ByVal))
-                ret->setTailCallKind(CallInst::TCK_MustTail);
-        }
+        // Not `musttail`, which TPDE and some of LLVM's targets do not support (#44107).
+        ret->setTailCall();
         if (functype->getReturnType() == getVoidTy(irbuilder.getContext())) {
             irbuilder.CreateRetVoid();
         }
@@ -342,8 +332,7 @@ static Value *emit_plt(
         CallingConv::ID cc, const native_sym_arg_t &symarg) JL_CANSAFEPOINT
 {
     ++PLT;
-    // Don't do this for vararg functions so that the `musttail` is only
-    // an optimization and is not required to function correctly.
+    // Don't do this for vararg functions: passing on their arguments takes a `musttail` call.
     assert(!functype->isVarArg());
     GlobalVariable *libptrgv;
     GlobalVariable *llvmgv;

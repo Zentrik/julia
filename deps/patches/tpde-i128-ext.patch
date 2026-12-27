@@ -1,0 +1,30 @@
+Date: Sun, 27 Dec 2026 09:28:44 +0000
+Subject: [PATCH] [LLVM] Accept zeroext/signext on i128 call arguments
+
+The attributes ask for the unused high bits of the last register to be
+filled. That is not implemented for i65 to i127, but an i128 has no unused
+bits, so there is nothing to do. Julia puts one of the attributes on all
+integer arguments.
+
+Assisted-by: Claude Code (Opus 5.6)
+---
+ tpde-llvm/src/LLVMCompilerBase.hpp | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/tpde-llvm/src/LLVMCompilerBase.hpp b/tpde-llvm/src/LLVMCompilerBase.hpp
+index 0df0358..10db476 100644
+--- a/tpde-llvm/src/LLVMCompilerBase.hpp
++++ b/tpde-llvm/src/LLVMCompilerBase.hpp
+@@ -4063,8 +4063,10 @@ bool LLVMCompilerBase<Adaptor, Derived, Config>::handle_call(
+       break;
+     case LLVMBasicValType::i128:
+       arg.byval_align = 16;
+-      if (call->paramHasAttr(i, llvm::Attribute::AttrKind::ZExt) ||
+-          call->paramHasAttr(i, llvm::Attribute::AttrKind::SExt)) {
++      // An i128 needs no extension; extending i65..i127 is not implemented.
++      if (op->getType()->getIntegerBitWidth() != 128 &&
++          (call->paramHasAttr(i, llvm::Attribute::AttrKind::ZExt) ||
++           call->paramHasAttr(i, llvm::Attribute::AttrKind::SExt))) {
+         return false;
+       }
+       break;
