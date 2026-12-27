@@ -1191,10 +1191,13 @@ ABI_VA_BASIC(S_f, abi_S_f)
 ABI_VA_BASIC(S_ff, abi_S_ff)
 ABI_VA_BASIC(S_fi, abi_S_fi)
 ABI_VA_I128(A16, abi_A16)
-// Unions and pointer fields use the integer convention.
-typedef struct { double x; int32_t y; uint8_t sel; } abi_SU;
+// A selector byte follows an inline union.
+typedef struct { double x; union { int32_t i; float f; } y; uint8_t sel; } abi_S_du;
+typedef struct { union { double d; } x; uint8_t sel; } abi_S_u;
+ABI_BASIC(S_du, abi_S_du)
+ABI_BASIC(S_u, abi_S_u)
+// Pointer fields use the integer convention.
 typedef struct { double x; void *y; } abi_SA;
-DLLEXPORT double test_abi_union(abi_SU s) { memcpy(abi_probe.buf, &s, sizeof(s)); return s.x; }
 DLLEXPORT double test_abi_boxed(abi_SA s) { abi_probe.s1 = (int64_t)(uintptr_t)s.y; return s.x; }
 #endif
 // These bit-copying probes are also used for `BFloat16`.

@@ -1464,7 +1464,8 @@ struct ABI_S_bf; x::Core.BFloat16; end
 struct ABI_S_bfbf; a::Core.BFloat16; b::Core.BFloat16; end
 struct ABI_S_bfd; a::Core.BFloat16; b::Float64; end
 struct ABI_S_bfi; a::Core.BFloat16; b::Int32; end
-struct ABI_SU; x::Float64; y::Union{Int32,Float32}; end
+struct ABI_S_du; x::Float64; y::Union{Int32,Float32}; end
+struct ABI_S_u; x::Union{Nothing,Float64}; end
 struct ABI_SA; x::Float64; y::Any; end
 # Must match `abi_probe_t`.
 struct ABIProbe
@@ -1484,6 +1485,8 @@ if Sys.ARCH === :riscv64 || (Sys.ARCH === :x86_64 && Sys.islinux()) || Sys.ARCH 
     abi_val(::Type{T}, s) where {T<:Union{Float16,Float32,Float64}} = T(s) + T(0.25) - T(50)
     abi_val(::Type{Core.BFloat16}, s) = Core.Intrinsics.bitcast(Core.BFloat16, UInt16(0x4000 + s))
     abi_val(::Type{Ptr{Cvoid}}, s) = Ptr{Cvoid}(hash(s) % UInt)
+    abi_val(::Type{Union{Int32,Float32}}, s) = abi_val(Int32, s)
+    abi_val(::Type{Union{Nothing,Float64}}, s) = abi_val(Float64, s)
     function abi_val(::Type{T}, s) where {T}
         vals = ntuple(i -> abi_val(fieldtype(T, i), 7s + i), fieldcount(T))
         return T <: Tuple ? convert(T, vals) : T(vals...)
@@ -1509,6 +1512,8 @@ if Sys.ARCH === :riscv64 || (Sys.ARCH === :x86_64 && Sys.islinux()) || Sys.ARCH 
         (ABI_S_ve, :S_l, ((0, 0),), nothing, ()),
         (ABI_M_dl, :M_dl, ((0, 0),), nothing, ()),
         (ABI_S_fp, :S_fp, ((0, 0),), nothing, ()),
+        (ABI_S_du, :S_du, ((0, 0),), nothing, ()),
+        (ABI_S_u, :S_u, ((0, 0),), nothing, ()),
         (V2xF64, :V2d, ((0, 0),), nothing, ()),
         (V2xF32, :V2f, ((0, 0),), nothing, ()),
         (V2xI32, :V2i, ((0, 0),), nothing, ()),
@@ -1603,10 +1608,8 @@ if Sys.ARCH === :riscv64 || (Sys.ARCH === :x86_64 && Sys.islinux()) || Sys.ARCH 
         @test abi_cb_got[] === (cleads, Int64(-77))
     end
 
-    # Inline unions and boxed fields are not flattened.
-    let su = ABI_SU(abi_val(Float64, 7), Int32(-123456)), sa = ABI_SA(abi_val(Float64, 8), abi_cb_got)
-        @test ccall((:test_abi_union, libccalltest), Float64, (ABI_SU,), su) === su.x
-        @test unsafe_load(abi_buf_ptr(Float64)) === su.x
+    # Boxed fields are not flattened.
+    let sa = ABI_SA(abi_val(Float64, 8), abi_cb_got)
         @test ccall((:test_abi_boxed, libccalltest), Float64, (ABI_SA,), sa) === sa.x
         @test abi_probe().s1 === Int64(pointer_from_objref(sa.y))
     end
